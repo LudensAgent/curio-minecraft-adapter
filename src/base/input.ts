@@ -270,6 +270,98 @@ export function readArray(
   return value;
 }
 
+export interface MinecraftBaseDriveInput {
+  /** Ordered caller-supplied waypoints; mutually exclusive with direction + distance. */
+  readonly route?: readonly {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+  }[];
+  /** Caller-supplied compass bearing; requires distance. */
+  readonly direction?: MinecraftBaseDirection;
+  /** Bearing distance in blocks (1-256); requires direction. */
+  readonly distance?: number;
+  readonly arrivalRadius?: number;
+  readonly maxDurationMs?: number;
+  readonly maxActions?: number;
+}
+
+/**
+ * Accepts exactly one target form: an ordered route or one caller-supplied
+ * compass bearing plus distance. The reader never fills in a missing direction
+ * or distance, and it rejects a request that supplies both forms or neither.
+ */
+export function readDriveVehicleInput(
+  inputs: Readonly<Record<string, unknown>>
+): MinecraftBaseDriveInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    [
+      "route",
+      "direction",
+      "distance",
+      "arrivalRadius",
+      "maxDurationMs",
+      "maxActions",
+    ],
+    []
+  );
+  const hasRoute = raw.route !== undefined;
+  const hasDirection = raw.direction !== undefined;
+  const hasDistance = raw.distance !== undefined;
+  if (hasRoute && (hasDirection || hasDistance)) {
+    inputFail(
+      "inputs",
+      "route and direction + distance are mutually exclusive; provide exactly one"
+    );
+  }
+  const arrivalRadius =
+    raw.arrivalRadius === undefined
+      ? undefined
+      : readFiniteNumber(raw.arrivalRadius, "inputs.arrivalRadius", 0.5, 4);
+  const maxDurationMs =
+    raw.maxDurationMs === undefined
+      ? undefined
+      : readInteger(raw.maxDurationMs, "inputs.maxDurationMs", 1_000, 120_000);
+  const maxActions =
+    raw.maxActions === undefined
+      ? undefined
+      : readInteger(raw.maxActions, "inputs.maxActions", 1, 200);
+  if (hasRoute) {
+    return {
+      route: readArray(raw.route, "inputs.route", 1, 32).map((entry, index) =>
+        readVec3(entry, `inputs.route[${index}]`)
+      ),
+      ...(arrivalRadius === undefined ? {} : { arrivalRadius }),
+      ...(maxDurationMs === undefined ? {} : { maxDurationMs }),
+      ...(maxActions === undefined ? {} : { maxActions }),
+    };
+  }
+  if (!hasDirection) {
+    inputFail(
+      hasDistance ? "inputs.direction" : "inputs",
+      hasDistance
+        ? "is required with distance"
+        : "provide either route or direction + distance"
+    );
+  }
+  if (!hasDistance) {
+    inputFail("inputs.distance", "is required with direction");
+  }
+  return {
+    direction: readEnumString(
+      raw.direction,
+      "inputs.direction",
+      DIRECTIONS
+    ) as MinecraftBaseDirection,
+    distance: readFiniteNumber(raw.distance, "inputs.distance", 1, 256),
+    ...(arrivalRadius === undefined ? {} : { arrivalRadius }),
+    ...(maxDurationMs === undefined ? {} : { maxDurationMs }),
+    ...(maxActions === undefined ? {} : { maxActions }),
+  };
+}
+
 export function readSlotRef(
   value: unknown,
   field: string

@@ -1,13 +1,20 @@
 /**
- * B10 vehicle capabilities: explicit mount and caller-supplied route driving.
+ * B10 vehicle capabilities: explicit mount and caller-supplied route or
+ * bearing driving.
  *
  * Mount and vehicle identity are measured from the B04 snapshot (`self.vehicle`
- * plus the entity sample). Driving uses bounded B05 steering calls. The
- * capability never places or crafts a boat, selects a route, or
- * dismounts on its own; dismount remains an explicit B05 action.
+ * plus the entity sample). Driving uses bounded B05 steering calls toward a
+ * caller-supplied route or a single caller-supplied bearing endpoint. The
+ * capability never places or crafts a boat, selects a route or direction, or
+ * dismounts on its own; dismount remains an explicit B05 action. When a drive
+ * stops at a shoreline or completes a bearing drive, observed nearby dry-shore
+ * cells are reported as facts so the Agent can decide the next step.
  */
 
-import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
+import { COMPASS_BEARINGS } from "../navigation/coordinates.ts";
+import type { MinecraftCompassDirection } from "../navigation/types.ts";
 import type {
   MinecraftCapabilityStatus,
   MinecraftCapabilityVec3,
@@ -36,6 +43,10 @@ import {
   entityById,
   entityMatchesName,
   feetOf,
+  isLavaBlock,
+  isPassableBlock,
+  isSupportBlock,
+  isWaterBlock,
   onGroundOf,
   vehicleOf,
   type MinecraftVehicleView,
@@ -45,6 +56,124 @@ const MOUNT_POLL_MS = 200;
 const DRIVE_BLOCK_MS = 250;
 /** Wall-time budget used when the caller supplies none. */
 export const DEFAULT_DRIVE_MAX_DURATION_MS = 30_000;
+
+const DRIVE_DIRECTIONS: readonly string[] = Object.keys(COMPASS_BEARINGS);
+
+const DRIVE_DRY_SHORE_STOP_REASONS: ReadonlySet<string> = new Set([
+  "vehicle_obstructed",
+  "vehicle_unsupported_surface",
+  "vehicle_terrain_unknown",
+]);
+
+const DRIVE_DRY_SHORE_RADIUS = 4;
+const DRIVE_DRY_SHORE_MAX_RESULTS = 6;
+/** `body.readBlocks` accepts at most 32 positions per call. */
+const BLOCK_READ_CHUNK = 32;
+
+function isDriveDirection(value: unknown): value is MinecraftCompassDirection {
+  return (
+    typeof value === "string" &&
+    Object.prototype.hasOwnProperty.call(COMPASS_BEARINGS, value)
+  );
+}
+
+/**
+ * One frozen endpoint from the measured start and the caller-supplied
+ * direction/distance, yawed along the shared compass convention. Bearing mode
+ * never chooses a heading; it only measures where that heading lands.
+ */
+function bearingEndpoint(
+  start: MinecraftCapabilityVec3,
+  direction: MinecraftCompassDirection,
+  distanceValue: number
+): MinecraftCapabilityVec3 {
+  const unit = COMPASS_BEARINGS[direction];
+  return Object.freeze({
+    x: start.x + unit.x * distanceValue,
+    y: start.y,
+    z: start.z + unit.z * distanceValue,
+  });
+}
+
+/**
+ * Fact-only read-only scan around a stop position for observed dry solid
+ * support cells with passable feet and headroom. Never chooses or dispatches
+ * movement; it only reports observed coordinates from `body.readBlocks`. A
+ * failed read yields no hint and never changes the drive result.
+ */
+function nearbyDryShoreHint(
+  body: MinecraftCapabilityDependencies["body"],
+  center: MinecraftCapabilityVec3,
+  radius = DRIVE_DRY_SHORE_RADIUS,
+  maxResults = DRIVE_DRY_SHORE_MAX_RESULTS
+): string {
+  const bx = Math.floor(center.x);
+  const by = Math.floor(center.y + 0.15);
+  const bz = Math.floor(center.z);
+  const positions: MinecraftBlockPosition[] = [];
+  const seen = new Set<string>();
+  for (let dy = -2; dy <= 5; dy += 1) {
+    for (let dx = -radius; dx <= radius; dx += 1) {
+      for (let dz = -radius; dz <= radius; dz += 1) {
+        const key = `${bx + dx},${by + dy},${bz + dz}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        positions.push({ x: bx + dx, y: by + dy, z: bz + dz });
+      }
+    }
+  }
+  const factByKey = new Map<string, MinecraftBlockReadFact>();
+  try {
+    for (let offset = 0; offset < positions.length; offset += BLOCK_READ_CHUNK) {
+      const chunk = positions.slice(offset, offset + BLOCK_READ_CHUNK);
+      for (const fact of body.readBlocks(chunk).facts) {
+        factByKey.set(
+          `${fact.position.x},${fact.position.y},${fact.position.z}`,
+          fact
+        );
+      }
+    }
+  } catch {
+    return "";
+  }
+  const factAt = (x: number, y: number, z: number): MinecraftBlockReadFact | undefined =>
+    factByKey.get(`${x},${y},${z}`);
+  const matches: Array<{ x: number; y: number; z: number; dist: number }> = [];
+  for (let dy = -1; dy <= 4; dy += 1) {
+    for (let dx = -radius; dx <= radius; dx += 1) {
+      for (let dz = -radius; dz <= radius; dz += 1) {
+        if (dx === 0 && dy === 0 && dz === 0) continue;
+        const x = bx + dx;
+        const y = by + dy;
+        const z = bz + dz;
+        const feet = factAt(x, y, z);
+        const head = factAt(x, y + 1, z);
+        if (feet === undefined || head === undefined) continue;
+        if (feet.status !== "observed" || head.status !== "observed") continue;
+        const support = factAt(x, y - 1, z);
+        if (
+          support !== undefined &&
+          support.status === "observed" &&
+          isSupportBlock(support) &&
+          !isWaterBlock(feet) &&
+          !isLavaBlock(feet) &&
+          !isLavaBlock(head) &&
+          isPassableBlock(feet) &&
+          isPassableBlock(head)
+        ) {
+          matches.push({ x, y, z, dist: Math.hypot(dx, dy, dz) });
+        }
+      }
+    }
+  }
+  if (matches.length === 0) return "";
+  matches.sort((a, b) => a.dist - b.dist || b.y - a.y);
+  const sample = matches
+    .slice(0, maxResults)
+    .map((match) => `(${match.x},${match.y},${match.z})`)
+    .join(", ");
+  return `; observed nearby dry_shore cells: ${sample}`;
+}
 
 function vehicleFields(snapshot: MinecraftObservationSnapshot | null): {
   view: MinecraftVehicleView;
@@ -233,6 +362,7 @@ export async function driveVehicle(
   const context = createCapabilityContext(deps.body, deps);
   let before: MinecraftObservationSnapshot | null = null;
   const actions: ReturnType<typeof actionRef>[] = [];
+  let waypointsTotal = 0;
 
   function finish(
     status: MinecraftCapabilityStatus,
@@ -264,17 +394,56 @@ export async function driveVehicle(
       position: fields.position,
       waypointIndex: fields.waypointIndex,
       waypointsReached: fields.waypointsReached,
-      waypointsTotal: Array.isArray(request.route) ? request.route.length : 0,
+      waypointsTotal,
       distanceTravelled: fields.distanceTravelled,
     });
   }
 
   try {
-    if (!Array.isArray(request.route) || request.route.length < 1 || request.route.length > 32) {
-      throw new TypeError("route must contain between 1 and 32 waypoints");
+    const route = request.route;
+    const direction = request.direction;
+    const distanceValue = request.distance;
+    const hasRoute = route !== undefined;
+    const hasDirection = direction !== undefined;
+    const hasDistance = distanceValue !== undefined;
+    if (hasRoute && (hasDirection || hasDistance)) {
+      throw new TypeError("route and direction + distance are mutually exclusive; provide exactly one");
     }
-    for (const waypoint of request.route) {
-      assertFiniteVec3(waypoint, "route waypoint");
+    let bearing: { direction: MinecraftCompassDirection; distance: number } | null = null;
+    if (route !== undefined) {
+      if (!Array.isArray(route) || route.length < 1 || route.length > 32) {
+        throw new TypeError("route must contain between 1 and 32 waypoints");
+      }
+      for (const waypoint of route) {
+        assertFiniteVec3(waypoint, "route waypoint");
+      }
+      waypointsTotal = route.length;
+    } else {
+      if (direction === undefined) {
+        throw new TypeError(
+          distanceValue !== undefined
+            ? "direction is required with distance"
+            : "provide either route or direction + distance"
+        );
+      }
+      if (distanceValue === undefined) {
+        throw new TypeError("distance is required with direction");
+      }
+      if (!isDriveDirection(direction)) {
+        throw new TypeError(
+          `direction must be one of ${DRIVE_DIRECTIONS.join(", ")}`
+        );
+      }
+      if (
+        typeof distanceValue !== "number" ||
+        !Number.isFinite(distanceValue) ||
+        distanceValue < 1 ||
+        distanceValue > 256
+      ) {
+        throw new TypeError("distance must be a finite number between 1 and 256 blocks");
+      }
+      bearing = { direction, distance: distanceValue };
+      waypointsTotal = 1;
     }
     const arrivalRadius = boundedNumber(request.arrivalRadius, "arrivalRadius", 0.5, 4, 1.5);
     const maxDurationMs = boundedInteger(
@@ -309,6 +478,11 @@ export async function driveVehicle(
       }, before);
     }
     const vehicleEntityId = initial.view.vehicle.entityId;
+    // Resolve the effective waypoint list now that the start position is measured.
+    const waypoints: readonly MinecraftCapabilityVec3[] =
+      bearing === null
+        ? (route as readonly MinecraftCapabilityVec3[])
+        : [bearingEndpoint(start, bearing.direction, bearing.distance)];
     const deadline = context.now() + maxDurationMs;
     let waypointIndex = 0;
     let travelled = 0;
@@ -349,24 +523,31 @@ export async function driveVehicle(
         travelled += moved;
         stillChunks = actions.length > 0 && moved < 0.02 ? stillChunks + 1 : 0;
         lastPosition = position;
-        while (waypointIndex < request.route.length && horizontalDistance(position, request.route[waypointIndex]) <= arrivalRadius) {
+        while (waypointIndex < waypoints.length && horizontalDistance(position, waypoints[waypointIndex]) <= arrivalRadius) {
           waypointIndex += 1;
         }
       }
-      if (waypointIndex >= request.route.length &&
+      if (waypointIndex >= waypoints.length &&
         (steeringStop === null || steeringStop === "time_limit" || steeringStop === "vehicle_corrected")) {
-        return finishDrive("completed", null, "drive reached every caller-supplied waypoint; the body remains mounted", true);
+        const completionSummary =
+          bearing === null
+            ? "drive reached every caller-supplied waypoint; the body remains mounted"
+            : `drive reached the caller-supplied ${bearing.direction} bearing endpoint${nearbyDryShoreHint(deps.body, lastPosition)}; the body remains mounted`;
+        return finishDrive("completed", null, completionSummary, true);
       }
       if (steeringStop !== null) {
         const status = steeringStop === "movement_unknown" || steeringStop === "scope_changed" ? "unknown"
           : steeringStop === "time_limit" || waypointIndex > 0 || travelled > 0 ? "partial" : "blocked";
-        return finishDrive(status,
-          steeringStop, `drive stopped during steering (${steeringStop})`, true);
+        const stopSummary =
+          DRIVE_DRY_SHORE_STOP_REASONS.has(steeringStop)
+            ? `drive stopped during steering (${steeringStop})${nearbyDryShoreHint(deps.body, lastPosition)}`
+            : `drive stopped during steering (${steeringStop})`;
+        return finishDrive(status, steeringStop, stopSummary, true);
       }
       const remainingMs = deadline - context.now();
       const budget = actions.length >= maxActions ? "action_budget" : remainingMs < 50 ? "time_limit" : null;
       if (budget !== null) {
-        return finishDrive("partial", budget, `drive ended with ${request.route.length - waypointIndex} waypoints remaining`, true);
+        return finishDrive("partial", budget, `drive ended with ${waypoints.length - waypointIndex} waypoints remaining`, true);
       }
       if (stillChunks >= 8) {
         return finishDrive("blocked", "no_progress", "the vehicle did not move over the last action window", true);
@@ -375,7 +556,7 @@ export async function driveVehicle(
         await sleep(Math.min(DRIVE_BLOCK_MS, remainingMs), request.signal);
         continue;
       }
-      const waypoint = request.route[waypointIndex];
+      const waypoint = waypoints[waypointIndex];
       const blockedBeforeSteering = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
       if (blockedBeforeSteering !== null) {
         return finishDrive(blockedBeforeSteering.status, blockedBeforeSteering.stopReason, "drive stopped before steering", null);

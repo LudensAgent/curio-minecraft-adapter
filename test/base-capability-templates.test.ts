@@ -6,7 +6,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import {
+  readContractDefinition,
+  validateDataValue,
+} from "@ludens/capabilities/validation/contracts";
+
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
+import { readBaseAssets } from "./fixtures/base-assets.ts";
 import {
   capabilityActionStatus,
   capabilityReceipt,
@@ -774,6 +780,16 @@ test("capability readers accept every optional field", async () => {
       },
     ],
     [
+      "minecraft-mineflayer/base/drive_vehicle",
+      {
+        direction: "NE",
+        distance: 8,
+        arrivalRadius: 2,
+        maxDurationMs: 1_000,
+        maxActions: 4,
+      },
+    ],
+    [
       "minecraft-mineflayer/base/activate_portal",
       {
         frame: position,
@@ -843,6 +859,116 @@ test("capability readers accept every optional field", async () => {
     });
   }
   assert.deepEqual(slot, { namespace: "player", slot: 9 });
+});
+
+test("drive_vehicle accepts exactly one of route or direction + distance under its reader and contract", async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const template = createMinecraftBaseTemplates({
+    actions: {} as never,
+    capabilities: () =>
+      ({
+        async driveVehicle(request: Record<string, unknown>) {
+          calls.push(request);
+          return capabilityResult({
+            waypointsReached: 1,
+            waypointsTotal: 1,
+            distanceTravelled: 2,
+            position: { x: 1, y: 64, z: 2 },
+          });
+        },
+      }) as never,
+    environment: () => ENVIRONMENT,
+    now: () => NOW,
+  }).find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/drive_vehicle"
+  )!;
+
+  const assets = await readBaseAssets();
+  const ref = {
+    id: "ludens.minecraft.java.contract.vehicle.drive.input",
+    version: "1",
+  };
+  const value = assets.contractValues.find(
+    (candidate) =>
+      (candidate as { ref: { id: string } }).ref.id === ref.id
+  );
+  assert.ok(value, "drive contract asset");
+  const contract = readContractDefinition(value, ref);
+
+  const waypoint = { x: 1, y: 64, z: 2 };
+  const accepted = [
+    { route: [waypoint] },
+    {
+      route: [waypoint],
+      arrivalRadius: 2,
+      maxDurationMs: 1_000,
+      maxActions: 4,
+    },
+    { direction: "NE", distance: 8 },
+  ];
+  for (const inputs of accepted) {
+    assert.doesNotThrow(
+      () => validateDataValue(contract.input, inputs, "inputs"),
+      `contract accepts ${JSON.stringify(inputs)}`
+    );
+    assert.deepEqual(
+      template.validateInputs?.(inputs),
+      { ok: true },
+      `reader accepts ${JSON.stringify(inputs)}`
+    );
+  }
+
+  // The structural contract cannot express "exactly one target form"; the
+  // reader owns that rule and must reject every mixture or omission.
+  for (const inputs of [
+    { route: [waypoint], direction: "N", distance: 2 },
+    { route: [waypoint], distance: 2 },
+    { route: [waypoint], direction: "N" },
+    { direction: "N" },
+    { distance: 2 },
+    {},
+  ]) {
+    assert.doesNotThrow(
+      () => validateDataValue(contract.input, inputs, "inputs"),
+      `contract stays structural for ${JSON.stringify(inputs)}`
+    );
+    assert.equal(
+      template.validateInputs?.(inputs).ok,
+      false,
+      `reader rejects ${JSON.stringify(inputs)}`
+    );
+  }
+
+  for (const inputs of [
+    { direction: "X", distance: 2 },
+    { direction: "N", distance: 0 },
+    { direction: "N", distance: 257 },
+    { route: Array.from({ length: 33 }, () => waypoint) },
+    { route: [waypoint], unexpected: true },
+  ]) {
+    assert.throws(
+      () => validateDataValue(contract.input, inputs, "inputs"),
+      `contract rejects ${JSON.stringify(inputs)}`
+    );
+    assert.equal(
+      template.validateInputs?.(inputs).ok,
+      false,
+      `reader rejects ${JSON.stringify(inputs)}`
+    );
+  }
+
+  for (const [inputs, expected] of [
+    [{ route: [waypoint], arrivalRadius: 2 }, { route: [waypoint], arrivalRadius: 2 }],
+    [{ direction: "NE", distance: 8 }, { direction: "NE", distance: 8 }],
+  ] as const) {
+    const before = calls.length;
+    await template.invoke({
+      operationId: `drive-${before}`,
+      inputs,
+      reservedEffects: [],
+    });
+    assert.deepEqual(calls[before], expected);
+  }
 });
 
 test("inspect_box accepts room and corridor volumes up to 1024 cells and explains invalid bounds", () => {

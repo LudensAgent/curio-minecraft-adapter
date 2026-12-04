@@ -1645,8 +1645,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/drive-vehicle.input.contract.json",
-        "sha256": "sha256:9365a70db7c3eaf29f48f05da0dfb29cf126a75db857cdeffe3f8fac8e646c45",
-        "bytes": 1237
+        "sha256": "sha256:01fbd50b36894049834e5687c1bab6d60de66e87e66ab9729a3f1331cedcc0ac",
+        "bytes": 1787
       },
       {
         "path": "contracts/minecraft-java-1.20.1/drive-vehicle.output.contract.json",

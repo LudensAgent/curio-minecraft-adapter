@@ -47,6 +47,7 @@ import type {
   MinecraftVec3,
 } from "../perception/snapshot.ts";
 import type {
+  MinecraftCompassDirection,
   MinecraftNavigationBudget,
   MinecraftTravelArrival,
   MinecraftTravelRequest,
@@ -364,8 +365,15 @@ export interface MinecraftVehicleResult extends MinecraftCapabilityResultBase {
 }
 
 export interface MinecraftDriveVehicleRequest {
-  /** Ordered caller-supplied waypoints; the adapter never chooses a route. */
-  readonly route: readonly MinecraftCapabilityVec3[];
+  /** Ordered caller-supplied waypoints; mutually exclusive with direction + distance. */
+  readonly route?: readonly MinecraftCapabilityVec3[];
+  /**
+   * Frozen compass bearing; mutually exclusive with route. Combined with
+   * distance it drives toward a single measured endpoint, never a chosen route.
+   */
+  readonly direction?: MinecraftCompassDirection;
+  /** Bearing distance in blocks (1-256); required with direction. */
+  readonly distance?: number;
   /** Horizontal arrival tolerance per waypoint (0.5-4, default 1.5). */
   readonly arrivalRadius?: number;
   readonly maxDurationMs?: number;

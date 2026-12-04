@@ -347,10 +347,15 @@ test("every Base template enforces its contract constraints", async () => {
       true,
       `${binding}: reader accepts the fixture`
     );
-    // Each build step kind owns different fields, including mutually exclusive coordinate forms.
-    const variants = binding === "minecraft-mineflayer/base/build_apply_batch" && Array.isArray(inputs.steps)
-      ? inputs.steps.map(step => ({ ...inputs, steps: [step] }))
-      : [inputs];
+    // Each build step kind owns different fields, including mutually exclusive
+    // coordinate forms. Drive owns two mutually exclusive target forms, so both
+    // variants must be probed to cover the route and bearing constraints.
+    const variants =
+      binding === "minecraft-mineflayer/base/build_apply_batch" && Array.isArray(inputs.steps)
+        ? inputs.steps.map((step) => ({ ...inputs, steps: [step] }))
+        : binding === "minecraft-mineflayer/base/drive_vehicle"
+          ? [inputs, { direction: "E", distance: 4 }]
+          : [inputs];
     assert.deepEqual(
       constrainedPaths(contract.input, []).filter(
         (path) => !variants.some(variant => hasPath(variant, path))

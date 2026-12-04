@@ -25,7 +25,20 @@
             }
           }
         },
-        "maxItems": 32
+        "maxItems": 32,
+        "description": "Ordered caller-supplied waypoints; mutually exclusive with direction + distance"
+      },
+      "direction": {
+        "type": "string",
+        "enum": ["N", "NE", "E", "SE", "S", "SW", "W", "NW"],
+        "description": "Caller-supplied compass bearing; requires distance"
+      },
+      "distance": {
+        "type": "number",
+        "minimum": 1,
+        "maximum": 256,
+        "unit": "block",
+        "description": "Bearing distance in blocks; requires direction"
       },
       "arrivalRadius": {
         "type": "number",
@@ -48,6 +61,9 @@
       }
     },
     "optional": [
+      "route",
+      "direction",
+      "distance",
       "arrivalRadius",
       "maxDurationMs",
       "maxActions"

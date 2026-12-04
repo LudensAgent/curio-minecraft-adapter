@@ -10,6 +10,7 @@ import {
   MinecraftBaseTemplateInputError,
   readArray,
   readContainer,
+  readDriveVehicleInput,
   readInteger,
   readEnumString,
   readItemConstraint,
@@ -109,6 +110,52 @@ test("slot, item and container readers validate their closed shape", () => {
     ),
     { position: { x: 0, y: 64, z: 0 }, expectedBlock: "chest" }
   );
+});
+
+test("drive reader accepts exactly one target form and rejects every mixture", () => {
+  const waypoint = { x: 1, y: 64, z: 2 };
+  assert.deepEqual(
+    readDriveVehicleInput({
+      route: [waypoint],
+      arrivalRadius: 1,
+      maxDurationMs: 2_000,
+      maxActions: 4,
+    }),
+    {
+      route: [waypoint],
+      arrivalRadius: 1,
+      maxDurationMs: 2_000,
+      maxActions: 4,
+    }
+  );
+  for (const direction of ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]) {
+    assert.deepEqual(readDriveVehicleInput({ direction, distance: 4 }), {
+      direction,
+      distance: 4,
+    });
+  }
+
+  const rejected: Array<[string, Record<string, unknown>]> = [
+    ["inputs", { route: [waypoint], direction: "E", distance: 4 }],
+    ["inputs", { route: [waypoint], distance: 4 }],
+    ["inputs", { route: [waypoint], direction: "E" }],
+    ["inputs", {}],
+    ["inputs.distance", { direction: "E" }],
+    ["inputs.direction", { distance: 4 }],
+    ["inputs.direction", { direction: "X", distance: 4 }],
+    ["inputs.distance", { direction: "E", distance: 0 }],
+    ["inputs.distance", { direction: "E", distance: 257 }],
+    ["inputs.distance", { direction: "E", distance: Number.NaN }],
+    ["inputs.route", { route: [] }],
+    ["inputs.route", { route: "E" }],
+    ["inputs.route[0].x", { route: [{ x: Number.NaN, y: 64, z: 0 }] }],
+    ["inputs.arrivalRadius", { direction: "E", distance: 4, arrivalRadius: 0.4 }],
+    ["inputs.maxActions", { direction: "E", distance: 4, maxActions: 201 }],
+    ["inputs.unexpected", { direction: "E", distance: 4, unexpected: true }],
+  ];
+  for (const [field, inputs] of rejected) {
+    throwsField(() => readDriveVehicleInput(inputs), field);
+  }
 });
 
 test("array, integer and boolean readers reject out-of-range values", () => {

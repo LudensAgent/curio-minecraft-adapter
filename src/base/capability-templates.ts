@@ -44,6 +44,7 @@ import {
   inputFail,
   optional,
   readArray,
+  readDriveVehicleInput,
   readFiniteNumber,
   readInteger,
   readObject,
@@ -2034,52 +2035,6 @@ function readMountInput(
   };
 }
 
-interface DriveInput {
-  readonly route: readonly { readonly x: number; readonly y: number; readonly z: number }[];
-  readonly arrivalRadius?: number;
-  readonly maxDurationMs?: number;
-  readonly maxActions?: number;
-}
-
-function readDriveInput(inputs: Readonly<Record<string, unknown>>): DriveInput {
-  const raw = readObject(
-    inputs,
-    "inputs",
-    ["route", "arrivalRadius", "maxDurationMs", "maxActions"],
-    ["route"]
-  );
-  return {
-    route: readArray(raw.route, "inputs.route", 1, 32).map((entry, index) =>
-      readVec3(entry, `inputs.route[${index}]`)
-    ),
-    ...(raw.arrivalRadius === undefined
-      ? {}
-      : {
-          arrivalRadius: readFiniteNumber(
-            raw.arrivalRadius,
-            "inputs.arrivalRadius",
-            0.5,
-            4
-          ),
-        }),
-    ...(raw.maxDurationMs === undefined
-      ? {}
-      : {
-          maxDurationMs: readInteger(
-            raw.maxDurationMs,
-            "inputs.maxDurationMs",
-            1_000,
-            120_000
-          ),
-        }),
-    ...(raw.maxActions === undefined
-      ? {}
-      : {
-          maxActions: readInteger(raw.maxActions, "inputs.maxActions", 1, 200),
-        }),
-  };
-}
-
 interface ActivatePortalInput {
   readonly frame: MinecraftBasePosition;
   readonly expectedFrameBlock: string;
@@ -3171,31 +3126,37 @@ export function createCapabilityTemplates(
     capabilityTemplate(body, {
       bindingKey: "minecraft-mineflayer/base/drive_vehicle",
       implementationId: "minecraft.base.drive_vehicle",
-      operationName: "Drive or row a mounted vehicle along exact waypoints",
+      operationName: "Drive or row a mounted vehicle along exact waypoints or one caller-supplied bearing",
       noun: "drive",
       seam: "capabilities",
       preconditions: [
-        "the ordered route is caller-supplied",
+        "exactly one of an ordered route or a caller-supplied direction + distance",
         "the body is riding the vehicle",
       ],
       inputConstraints: {
-        route: "1–32 ordered vec3 waypoints",
+        route: "1–32 ordered vec3 waypoints; mutually exclusive with direction + distance",
+        direction: "N | NE | E | SE | S | SW | W | NW; requires distance",
+        distance: "1–256 blocks; requires direction",
         arrivalRadius: "0.5–4 blocks",
         maxDurationMs: "1–120000 ms",
-        maxActions: "1–128",
+        maxActions: "1–200",
       },
       evidence: [
         "per-waypoint measured progress and vehicle readback",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
-      read: readDriveInput,
+      read: readDriveVehicleInput,
       run: async (surface, input, request) => {
         const result = await withNearEnd(
           request,
           input.maxDurationMs ?? DEFAULT_DRIVE_MAX_DURATION_MS,
           "drive_vehicle delegation",
           (surface as MinecraftCapabilities).driveVehicle({
-            route: input.route,
+            ...(input.route === undefined ? {} : { route: input.route }),
+            ...(input.direction === undefined
+              ? {}
+              : { direction: input.direction }),
+            ...(input.distance === undefined ? {} : { distance: input.distance }),
             ...(input.arrivalRadius === undefined
               ? {}
               : { arrivalRadius: input.arrivalRadius }),
