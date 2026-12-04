@@ -1242,7 +1242,7 @@ export function createActionTemplates(
       preconditions: ["the body is connected and its view is readable"],
       inputConstraints: {
         yaw: "finite radians",
-        pitch: "radians in [-PI/2, PI/2]",
+        pitch: "radians in [-PI/2, PI/2] (negative looks down, positive looks up)",
         timeoutMs: TIMEOUT(8_000),
       },
       evidence: [

@@ -842,19 +842,86 @@ test("surface recovers breath despite a low or unknown oxygen floor and holds ju
   }
 });
 
-test("water-point swimming holds jump at the same height and allows a deeper target", async (t) => {
-  for (const [targetY, stroke] of [[62, "press:forward,jump"], [59, "press:forward"]] as const) {
+test("water-point swimming holds jump at the same height and dives with sprint", async (t) => {
+  const cases = [
+    { targetY: 62, maxActions: 1, calls: ["press:forward,jump"] },
+    // A dive first pitches the view down, then sprints forward to swim down.
+    { targetY: 59, maxActions: 2, calls: ["look", "press:forward,sprint"] },
+  ] as const;
+  for (const { targetY, maxActions, calls } of cases) {
     await t.test(`target Y=${targetY}`, async () => {
       const body = createCapabilityBody({
         position: { x: 0.5, y: 62, z: 0.5 }, inWater: true, yaw: -Math.PI / 2,
         blockAt: (_x, y) => y <= 62 ? "water" : "air",
       });
       await capabilities(body).swim({
-        mode: "water_point", target: { x: 5.5, y: targetY, z: 0.5 }, maxActions: 1,
+        mode: "water_point", target: { x: 5.5, y: targetY, z: 0.5 }, maxActions,
       });
-      assert.deepEqual(body.calls, [stroke]);
+      assert.deepEqual(body.calls, [...calls]);
+      if (targetY === 59) {
+        assert.ok(body.state.pitch < -0.35 && body.state.pitch > -1.35,
+          `expected a steep downward dive pitch, got ${body.state.pitch}`);
+      }
     });
   }
+});
+
+test("swim pitches by target height using Mineflayer's sign (positive up, negative down)", async (t) => {
+  const cases = [
+    { label: "rises toward a higher target", targetY: 65, expectedPitch: 0.5 },
+    { label: "levels toward a same-height target", targetY: 62, expectedPitch: -0.2 },
+  ] as const;
+  for (const { label, targetY, expectedPitch } of cases) {
+    await t.test(label, async () => {
+      const body = createCapabilityBody({
+        position: { x: 0.5, y: 62, z: 0.5 }, inWater: true, yaw: 0,
+        blockAt: () => "water",
+      });
+      await capabilities(body).swim({
+        mode: "water_point", target: { x: 5.5, y: targetY, z: 0.5 }, maxActions: 1,
+      });
+      assert.deepEqual(body.calls, ["look"]);
+      assert.equal(body.state.pitch, expectedPitch);
+    });
+  }
+});
+
+test("a straight-down dive keeps the current yaw and pitches steeply down", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 }, inWater: true, yaw: 1,
+    blockAt: (_x, y) => y <= 62 ? "water" : "air",
+  });
+  await capabilities(body).swim({
+    mode: "water_point", target: { x: 0.5, y: 58, z: 0.5 }, maxActions: 1,
+  });
+  assert.deepEqual(body.calls, ["look"]);
+  assert.equal(body.state.yaw, 1, "a zero horizontal vector must not twitch the yaw");
+  assert.equal(body.state.pitch, -1.35);
+});
+
+test("a pitch-blind dive harness receives exactly one dive look", async () => {
+  const base = createCapabilityBody({
+    position: { x: 0.5, y: 62, z: 0.5 }, inWater: true, yaw: -Math.PI / 2,
+    blockAt: (_x, y) => y <= 62 ? "water" : "air",
+  });
+  const body = {
+    ...base,
+    captureSnapshot: () => {
+      const snapshot = base.captureSnapshot();
+      return {
+        ...snapshot,
+        observations: snapshot.observations.filter((entry) => entry.key !== "self.pitch"),
+      };
+    },
+  };
+  await capabilities(body).swim({
+    mode: "water_point", target: { x: 5.5, y: 59, z: 0.5 }, maxActions: 3,
+  });
+  assert.equal(body.calls.filter((call) => call === "look").length, 1);
+  assert.deepEqual(
+    body.calls.filter((call) => call.startsWith("press:")),
+    ["press:forward,sprint", "press:forward,sprint"]
+  );
 });
 
 test("swim applies the requested posture on water and dry finishes", async (t) => {

@@ -2110,6 +2110,9 @@ export async function swim(
     let lastOnGround: boolean | null = onGroundOf(before);
     let lastOxygen: number | null = startOxygen;
     let endEvidence = "";
+    // A dive look is dispatched at most once per dive when the observation
+    // does not expose self.pitch, so a pitch-blind harness cannot spam looks.
+    let divePitchLooked = false;
 
     while (true) {
       // Take one final observation after the last authorized action.
@@ -2404,10 +2407,60 @@ export async function swim(
         continue;
       }
 
+      const waterAboveFeet =
+        waterFeet &&
+        isWaterBlock(
+          deps.body.readBlocks([{ x: feetCell.x, y: feetCell.y + 1, z: feetCell.z }]).facts[0]
+        );
+      const wantRise =
+        !ceilingBlocked &&
+        (request.mode === "surface" ||
+          (steerTarget !== null &&
+            (steerTarget.y > lastPosition.y + 0.2 ||
+              (waterFeet && steerTarget.y >= lastPosition.y - 0.15) ||
+              (waterFeet &&
+                hasClimbableStepAheadInWater(deps.body, lastPosition, feetCell, steerTarget)))));
+      const wantDive =
+        request.mode === "water_point" &&
+        waterFeet &&
+        !wantRise &&
+        steerTarget !== null &&
+        steerTarget.y < lastPosition.y - 0.5;
+
       if (steerTarget !== null) {
-        const yaw = yawToward(lastPosition, steerTarget);
         const currentYaw = readYaw(last);
-        if (currentYaw === null || Math.abs(angleDelta(currentYaw, yaw)) > 0.18) {
+        const currentPitch = readPitch(last);
+        const computedYaw = yawToward(lastPosition, steerTarget);
+        const horizontal = targetDistance ?? horizontalDistance(lastPosition, steerTarget);
+        // Nearly straight down: keep the current heading so a zero-length
+        // horizontal vector cannot flip the yaw on every tick.
+        const yaw = wantDive && horizontal < 0.15 ? (currentYaw ?? computedYaw) : computedYaw;
+        // Mineflayer pitch: positive looks up (+y), negative looks down (-y).
+        const desiredPitch = wantDive
+          ? Math.max(
+              -1.35,
+              Math.min(
+                -0.35,
+                Math.atan2(
+                  steerTarget.y - lastPosition.y,
+                  Math.max(0.25, horizontal)
+                )
+              )
+            )
+          : steerTarget.y > lastPosition.y + 0.5
+            ? 0.5
+            : -0.2;
+        if (!wantDive) divePitchLooked = false;
+        const divePitchMismatch =
+          wantDive &&
+          (currentPitch !== null
+            ? Math.abs(currentPitch - desiredPitch) > 0.25
+            : !divePitchLooked);
+        if (
+          currentYaw === null ||
+          Math.abs(angleDelta(currentYaw, yaw)) > 0.18 ||
+          divePitchMismatch
+        ) {
           const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
           if (blockedBeforeLook !== null) {
             return finish(blockedBeforeLook.status, blockedBeforeLook.stopReason, "swim stopped before the look dispatch", {
@@ -2417,7 +2470,7 @@ export async function swim(
           }
           const look = await deps.body.actions.look({
             yaw,
-            pitch: steerTarget.y > lastPosition.y + 0.5 ? -0.5 : 0.2,
+            pitch: desiredPitch,
             ...(request.signal === undefined ? {} : { signal: request.signal }),
           });
           actions.push(actionRef(look));
@@ -2433,23 +2486,11 @@ export async function swim(
               dryFooting, oxygen: lastOxygen, enteredWater, distanceToTarget: targetDistance,
             }, null);
           }
+          if (wantDive) divePitchLooked = true;
         }
       }
 
       if (actions.length >= maxActions) continue;
-      const waterAboveFeet =
-        waterFeet &&
-        isWaterBlock(
-          deps.body.readBlocks([{ x: feetCell.x, y: feetCell.y + 1, z: feetCell.z }]).facts[0]
-        );
-      const wantRise =
-        !ceilingBlocked &&
-        (request.mode === "surface" ||
-          (steerTarget !== null &&
-            (steerTarget.y > lastPosition.y + 0.2 ||
-              (waterFeet && steerTarget.y >= lastPosition.y - 0.15) ||
-              (waterFeet &&
-                hasClimbableStepAheadInWater(deps.body, lastPosition, feetCell, steerTarget)))));
       const riseFirst =
         steerTarget !== null &&
         waterFeet &&
@@ -2469,7 +2510,11 @@ export async function swim(
         keys:
           steerTarget === null || riseFirst
             ? { jump: true }
-            : { forward: true, ...(wantRise ? { jump: true } : {}) },
+            : {
+                forward: true,
+                ...(wantRise ? { jump: true } : {}),
+                ...(wantDive ? { sprint: true } : {}),
+              },
         durationMs: SWIM_BLOCK_MS,
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
@@ -2553,6 +2598,10 @@ export async function swim(
 
 function readYaw(snapshot: MinecraftObservationSnapshot): number | null {
   return numberValue(snapshot, "self.yaw");
+}
+
+function readPitch(snapshot: MinecraftObservationSnapshot): number | null {
+  return numberValue(snapshot, "self.pitch");
 }
 
 function angleDelta(left: number, right: number): number {

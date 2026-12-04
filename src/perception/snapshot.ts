@@ -372,6 +372,24 @@ function recordOf(value: unknown): Record<string, unknown> | null {
   return isRecord(value) ? value : null;
 }
 
+/**
+ * Read the normalized potion effect id from an item's NBT, e.g.
+ * `minecraft:water_breathing` becomes `water_breathing`. Accepts the
+ * prismarine-nbt compound shape and simplified `{ Potion: ... }` shapes.
+ * Returns null when the item carries no readable potion effect.
+ */
+export function potionEffectOf(item: unknown): string | null {
+  const record = recordOf(item);
+  const nbt = record === null ? null : recordOf(record.nbt);
+  if (nbt === null) return null;
+  const container = recordOf(nbt.value) ?? nbt;
+  const raw = container.Potion;
+  const value = recordOf(raw)?.value ?? raw;
+  if (typeof value !== "string") return null;
+  const normalized = value.replace(/^minecraft:/, "").trim();
+  return normalized.length > 0 ? normalized : null;
+}
+
 function effectiveEntityAttribute(
   entity: Record<string, unknown> | null,
   name: string,
@@ -594,6 +612,7 @@ function heldItemObservation(
   const slotIndex = inventorySlotIndex(record?.slot);
   const enchanted = record?.enchants;
   const customName = nonEmptyStringOrNull(record?.customName);
+  const potion = potionEffectOf(held);
   return observation(
     {
       ...base,
@@ -610,6 +629,7 @@ function heldItemObservation(
             ? { enchanted: enchanted.length }
             : {}),
           ...(customName === null ? {} : { customName }),
+          ...(potion === null ? {} : { potion }),
         },
       },
     },
@@ -617,9 +637,14 @@ function heldItemObservation(
   );
 }
 
-function heldItemDetails(name: string, durability: string | undefined, blockingLabel: string | undefined): string {
-  const details = [durability, name === "shield" ? blockingLabel : undefined]
-    .filter((detail) => detail !== undefined)
+function heldItemDetails(
+  name: string,
+  durability: string | undefined,
+  blockingLabel: string | undefined,
+  potion?: string | null
+): string {
+  const details = [potion, durability, name === "shield" ? blockingLabel : undefined]
+    .filter((detail) => detail !== undefined && detail !== null)
     .join(", ");
   return details === "" ? "" : ` (${details})`;
 }
@@ -667,7 +692,7 @@ function heldItemSummaryObservation(
     durabilityUsed !== null && maxDurability !== null
       ? `durability ${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability}`
       : undefined;
-  const details = heldItemDetails(name, durability, blockingLabel);
+  const details = heldItemDetails(name, durability, blockingLabel, potionEffectOf(held));
   const slotIndex = inventorySlotIndex(record?.slot);
   const slot = slotIndex === null ? "" : ` [s${slotIndex}, in inventory]`;
   const offHandSuffix = readOffHandSummarySuffix(bot, blockingLabel);
@@ -697,7 +722,7 @@ function readOffHandSummarySuffix(bot: MinecraftSnapshotBotView, blockingLabel: 
     offUsed !== null && offMax !== null && offMax > 0
       ? `durability ${Math.max(0, offMax - offUsed)}/${offMax}`
       : undefined;
-  return `; off-hand: ${offName} x${offCount}${heldItemDetails(offName, offDur, blockingLabel)}`;
+  return `; off-hand: ${offName} x${offCount}${heldItemDetails(offName, offDur, blockingLabel, potionEffectOf(offHand))}`;
 }
 
 /**
@@ -2359,11 +2384,13 @@ function inventoryObservations(
       maxDurability !== null && maxDurability > 0 && durabilityUsed !== null
         ? ` (${Math.max(0, maxDurability - durabilityUsed)}/${maxDurability})`
         : "";
+    const potion = potionEffectOf(slot);
+    const potionNote = potion === null ? "" : ` (${potion})`;
     if (index >= 9 && status?.foods && Object.hasOwn(status.foods, name)) {
       edibleItems.push(buildCarriedEdibleEntry(index, name, count, status.foods));
     }
     const slotLabel = index === 45 ? `s${index} off-hand` : `s${index}`;
-    summaryParts.push(`${name} x${count}${durabilityNote} [${slotLabel}]`);
+    summaryParts.push(`${name} x${count}${potionNote}${durabilityNote} [${slotLabel}]`);
     const enchanted = slot.enchants;
     const customName = nonEmptyStringOrNull(slot.customName);
     observations.push(
@@ -2386,6 +2413,7 @@ function inventoryObservations(
                 ? { enchanted: enchanted.length }
                 : {}),
               ...(customName === null ? {} : { customName }),
+              ...(potion === null ? {} : { potion }),
             },
           },
         },

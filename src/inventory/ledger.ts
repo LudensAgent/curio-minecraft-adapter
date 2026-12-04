@@ -190,6 +190,9 @@ function parseObservedItem(raw: unknown): MinecraftObservedItem | null {
         ? raw.maxDurability
         : null,
     customName: typeof raw.customName === "string" ? raw.customName : null,
+    ...(typeof raw.potion === "string" && raw.potion.length > 0
+      ? { potion: raw.potion }
+      : {}),
     enchants,
     slot: typeof raw.slot === "number" && Number.isInteger(raw.slot) ? raw.slot : null,
   });

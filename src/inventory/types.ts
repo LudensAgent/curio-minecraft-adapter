@@ -24,6 +24,8 @@ export interface MinecraftObservedItem {
   readonly durabilityUsed: number | null;
   readonly maxDurability: number | null;
   readonly customName: string | null;
+  /** Normalized potion effect id (e.g. `water_breathing`) when the NBT has one. */
+  readonly potion?: string | null;
   /** Normalized enchantment ids, when the SDK exposes them. */
   readonly enchants: readonly string[] | null;
   /** Adapter slot index the item was observed in, when it has one. */

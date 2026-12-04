@@ -284,12 +284,22 @@ function backpackMatchesOf(
   snapshot: ReturnType<MinecraftCapabilityDependencies["body"]["captureSnapshot"]>,
   normalizedQuery: string,
   relatedTotals: Map<string, number>
-): { readonly readable: boolean; readonly total: number; readonly matches: readonly MinecraftFindItemBackpackMatch[] } {
+): {
+  readonly readable: boolean;
+  readonly total: number;
+  readonly matches: readonly MinecraftFindItemBackpackMatch[];
+  readonly potionCounts: readonly {
+    readonly name: string;
+    readonly potion: string;
+    readonly count: number;
+  }[];
+} {
   const readableObs = observationOf(snapshot, "inventory.empty_slots");
   if (readableObs === null || readableObs.status !== "observed") {
-    return { readable: false, total: 0, matches: Object.freeze([]) };
+    return { readable: false, total: 0, matches: Object.freeze([]), potionCounts: Object.freeze([]) };
   }
   const byItem = new Map<string, { count: number; slots: number[] }>();
+  const potionTotals = new Map<string, { name: string; potion: string; count: number }>();
   let total = 0;
   for (const observation of snapshot.observations) {
     const match = /^inventory\.slot\.(\d+)$/.exec(observation.key);
@@ -317,6 +327,13 @@ function backpackMatchesOf(
     entry.slots.push(slot);
     byItem.set(record.name, entry);
     total += record.count;
+    if (typeof record.potion === "string" && record.potion.length > 0) {
+      const key = `${record.name}\u0000${record.potion}`;
+      const potionEntry =
+        potionTotals.get(key) ?? { name: record.name, potion: record.potion, count: 0 };
+      potionEntry.count += record.count;
+      potionTotals.set(key, potionEntry);
+    }
   }
   const matches = [...byItem.entries()]
     .sort((left, right) => right[1].count - left[1].count || left[0].localeCompare(right[0]))
@@ -327,7 +344,20 @@ function backpackMatchesOf(
         slots: Object.freeze([...data.slots].sort((a, b) => a - b)),
       })
     );
-  return { readable: true, total, matches: Object.freeze(matches) };
+  const potionCounts = [...potionTotals.values()]
+    .sort(
+      (left, right) =>
+        right.count - left.count ||
+        left.name.localeCompare(right.name) ||
+        left.potion.localeCompare(right.potion)
+    )
+    .map((entry) => Object.freeze({ ...entry }));
+  return {
+    readable: true,
+    total,
+    matches: Object.freeze(matches),
+    potionCounts: Object.freeze(potionCounts),
+  };
 }
 
 export async function findItem(
@@ -388,6 +418,10 @@ export async function findItem(
 
     const observedContainerKeys = new Set<string>();
     const matchedContainers: MinecraftFindItemContainerMatch[] = [];
+    const containerPotionTotals = new Map<
+      string,
+      readonly { readonly name: string; readonly potion: string; readonly count: number }[]
+    >();
     let verifiedContainerTotal = 0;
     let unverifiedContainerTotal = 0;
     let otherDimensionContainerTotal = 0;
@@ -400,6 +434,7 @@ export async function findItem(
       observedContainerKeys.add(key);
 
       const itemTotals = new Map<string, { count: number; slots: number[] }>();
+      const potionTotals = new Map<string, { name: string; potion: string; count: number }>();
       let containerCount = 0;
       let anyWindowItem = false;
       for (const slot of fact.slots) {
@@ -421,6 +456,13 @@ export async function findItem(
         total.slots.push(slot.slot);
         itemTotals.set(slot.item.name, total);
         containerCount += slot.item.count;
+        if (typeof slot.item.potion === "string" && slot.item.potion.length > 0) {
+          const potionKey = `${slot.item.name}\u0000${slot.item.potion}`;
+          const potionEntry =
+            potionTotals.get(potionKey) ?? { name: slot.item.name, potion: slot.item.potion, count: 0 };
+          potionEntry.count += slot.item.count;
+          potionTotals.set(potionKey, potionEntry);
+        }
       }
       if (!anyWindowItem && fact.dimension === currentDim) {
         confirmedEmptyCount += 1;
@@ -446,6 +488,21 @@ export async function findItem(
       const items = [...itemTotals.entries()]
         .sort((left, right) => right[1].count - left[1].count || left[0].localeCompare(right[0]))
         .map(([item, { count, slots }]) => Object.freeze({ item, count, slots: Object.freeze([...new Set(slots)].sort((a, b) => a - b)) }));
+      if (potionTotals.size > 0) {
+        containerPotionTotals.set(
+          key,
+          Object.freeze(
+            [...potionTotals.values()]
+              .sort(
+                (left, right) =>
+                  right.count - left.count ||
+                  left.name.localeCompare(right.name) ||
+                  left.potion.localeCompare(right.potion)
+              )
+              .map((entry) => Object.freeze({ ...entry }))
+          )
+        );
+      }
       matchedContainers.push(
         Object.freeze({
           blockName: fact.blockName,
@@ -622,11 +679,20 @@ export async function findItem(
     }
 
     let backpackText = backpack.readable ? `${backpack.total}` : "unknown";
-    if (!isWildcard && backpack.readable && backpack.matches.some((match) => match.item !== normalizedQuery)) {
-      const items = backpack.matches.slice(0, 6).map(({ item, count }) => `${item} x${count}`);
-      const more = backpack.matches.length - items.length;
-      if (more > 0) items.push(`+${more}`);
-      backpackText += ` [${items.join(", ")}]`;
+    if (!isWildcard && backpack.readable) {
+      const potionItems = backpack.potionCounts
+        .slice(0, 6)
+        .map(({ name, potion, count }) => `${name}(${potion}) x${count}`);
+      const potionMore = backpack.potionCounts.length - potionItems.length;
+      if (potionMore > 0) potionItems.push(`+${potionMore}`);
+      if (potionItems.length > 0) {
+        backpackText += ` [${potionItems.join(", ")}]`;
+      } else if (backpack.matches.some((match) => match.item !== normalizedQuery)) {
+        const items = backpack.matches.slice(0, 6).map(({ item, count }) => `${item} x${count}`);
+        const more = backpack.matches.length - items.length;
+        if (more > 0) items.push(`+${more}`);
+        backpackText += ` [${items.join(", ")}]`;
+      }
     }
     const summaryContainerLimit = isWildcard ? 6 : 4;
     const containerList = shownContainers
@@ -652,7 +718,15 @@ export async function findItem(
         const slotHint = slots.slice(0, 6).map((slot) => `w${slot}`).join(",");
         const more = slots.length > 6 ? `,+${slots.length - 6}` : "";
         const slotText = slots.length > 0 ? ` [${slotHint}${more}]` : "";
-        return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${slotText}${freshnessTag}`;
+        const potionTotals = containerPotionTotals.get(posKey(entry.dimension, entry.position)) ?? [];
+        const potionDetail =
+          potionTotals.length === 0
+            ? ""
+            : ` (${potionTotals
+                .slice(0, 4)
+                .map(({ name, potion, count }) => `${name}(${potion}) x${count}`)
+                .join(", ")}${potionTotals.length > 4 ? `, +${potionTotals.length - 4}` : ""})`;
+        return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${potionDetail}${slotText}${freshnessTag}`;
       })
       .join(", ");
     const checkedRememberedCount = observedContainerKeys.size;

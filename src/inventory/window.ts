@@ -10,7 +10,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 
-import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import { potionEffectOf, type MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type { MinecraftActionBotView } from "../actions/bot.ts";
 import type { MinecraftBlockFace } from "../actions/types.ts";
 import {
@@ -397,6 +397,7 @@ export function observedItemOf(value: unknown): MinecraftObservedItem | null {
     typeof value.customName === "string" && value.customName.length > 0
       ? value.customName
       : null;
+  const potion = potionEffectOf(value);
   return Object.freeze({
     name: value.name,
     count,
@@ -406,6 +407,7 @@ export function observedItemOf(value: unknown): MinecraftObservedItem | null {
     durabilityUsed: finite(value.durabilityUsed),
     maxDurability: finite(value.maxDurability),
     customName,
+    ...(potion === null ? {} : { potion }),
     enchants: enchantmentNamesOf(value.enchants),
     slot: finite(value.slot),
   });
