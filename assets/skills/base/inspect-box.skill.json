@@ -3,7 +3,7 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "world.inspect_box",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",

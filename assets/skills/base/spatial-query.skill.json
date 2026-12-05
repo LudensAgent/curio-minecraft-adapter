@@ -3,7 +3,7 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "spatial.query",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",

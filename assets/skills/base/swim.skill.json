@@ -3,7 +3,7 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "move.swim",
-    "version": "1.0.0",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
