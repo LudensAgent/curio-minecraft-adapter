@@ -7,6 +7,8 @@
  * a `git archive` of the five public contract packages, compiles them in
  * dependency order into ESM JavaScript plus declarations, rewrites package
  * exports to the compiled files, and packs each result with `npm pack`.
+ * Adapter-owned skill contracts (such as entity.engage and entity.shoot) are
+ * declared in assets/contracts and indexed separately by build-base-assets.mjs.
  *
  * Usage:
  *   node scripts/build-contract-artifacts.mjs [--out <dir>] [--ludens <dir>]
@@ -212,6 +214,20 @@ for (const name of PACKAGES) {
   const original = JSON.parse(readFileSync(packageJsonPath, "utf8"));
 
   for (const dependency of Object.keys(original.dependencies ?? {})) {
+    if (!dependency.startsWith("@ludens/")) {
+      const extSource = [
+        join(scriptRoot, "node_modules", dependency),
+        join(ludensRoot, "node_modules", dependency),
+      ].find((candidate) => existsSync(candidate));
+      if (!extSource) {
+        throw new Error(`${name} depends on missing external package ${dependency}`);
+      }
+      const extTarget = join(packageDir, "node_modules", dependency);
+      mkdirSync(dirname(extTarget), { recursive: true });
+      rmSync(extTarget, { recursive: true, force: true });
+      cpSync(extSource, extTarget, { recursive: true });
+      continue;
+    }
     const builtPackage = built.find((entry) => entry.name === dependency);
     if (!builtPackage) throw new Error(`${name} depends on unbuilt ${dependency}`);
     installDependency(packageDir, builtPackage.dir, dependency.replace("@ludens/", ""));
