@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createLeaseManager } from "@ludens/composition/lease";
+import { createLeaseManager } from "@ludensagent/composition/lease";
 
 import {
   createMinecraftAdapterModule,

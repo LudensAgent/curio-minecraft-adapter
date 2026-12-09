@@ -8,7 +8,7 @@ import {
   type GameSignal,
   type PublishResult,
   type SessionEventDiagnostic,
-} from "@ludens/core/events";
+} from "@ludensagent/core/events";
 
 import {
   createMinecraftEventNormalizer,

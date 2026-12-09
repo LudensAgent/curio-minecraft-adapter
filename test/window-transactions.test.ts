@@ -12,7 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 
-import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
+import type { BaseImplementationIdentity } from "@ludensagent/execution/contracts";
 
 import type {
   MinecraftActionPort,

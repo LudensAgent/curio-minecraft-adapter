@@ -22,7 +22,7 @@ import type {
   AdapterOperationProgressReplay,
   AdapterOperationProgressReplayRequest,
   BaseImplementationIdentity,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import type { MinecraftActionResult } from "../src/actions/types.ts";
 import { createFileOperationStore } from "../src/operations/file-store.ts";

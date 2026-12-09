@@ -17,7 +17,7 @@
     "runtimeVersion": "0.1.0",
     "runtime": {
       "language": "typescript",
-      "moduleId": "@ludens/minecraft-adapter"
+      "moduleId": "@ludensagent/minecraft-adapter"
     }
   },
   "dependencies": [],
@@ -1377,7 +1377,7 @@
         {
           "path": "skills/base/swim.skill.json",
           "skillId": "move.swim",
-          "version": "1.0.0",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/swim",
           "implementationId": "minecraft.base.swim",
           "implementationVersion": "1.0.0"
@@ -1457,7 +1457,7 @@
         {
           "path": "skills/base/spatial-query.skill.json",
           "skillId": "spatial.query",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/spatial_query",
           "implementationId": "minecraft.base.spatial_query",
           "implementationVersion": "1.0.0"
@@ -1513,7 +1513,7 @@
         {
           "path": "skills/base/inspect-box.skill.json",
           "skillId": "world.inspect_box",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/inspect_box",
           "implementationId": "minecraft.base.inspect_box",
           "implementationVersion": "1.0.0"
@@ -2135,13 +2135,13 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/end-exit-and-recovery.md",
-        "sha256": "sha256:64a5f532d4224bb20b5abe4f2ca7c47abef0f33d432eab5093e6408f55178b2d",
-        "bytes": 5386
+        "sha256": "sha256:418cf3008a01db88d204b0c4e542fca8ae82bf26549ffc4002b2824fc4518801",
+        "bytes": 7434
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/ender-dragon-and-crystals.md",
-        "sha256": "sha256:cf4397fc61c6bc56a271790824c0f7fbec270c91550c3b2bdc2139fa927534b0",
-        "bytes": 4916
+        "sha256": "sha256:eeb0ccd17234e75e4d3b95c5fcf5f9b5ed9763c092f56bf51029ea503f8862b1",
+        "bytes": 5337
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/ender-pearls-and-eyes.md",
@@ -2375,7 +2375,7 @@
       },
       {
         "path": "skills/base/inspect-box.skill.json",
-        "sha256": "sha256:44874b8b3f4e94fd483dfa05d18ab6bb625cdcad744610433d6367baba44c9bd",
+        "sha256": "sha256:629c53296a72a7abe65d40e64cf5e236991c9ecc4b21a088867509122e021572",
         "bytes": 1297
       },
       {
@@ -2465,12 +2465,12 @@
       },
       {
         "path": "skills/base/spatial-query.skill.json",
-        "sha256": "sha256:23619c50c896e8791cce80f53fdf54c47973441711de262db619909c5144ae70",
+        "sha256": "sha256:7a7dd60c071c4175da662a2e96bc63b6000de2402af03933ded199d07d01ca6e",
         "bytes": 1436
       },
       {
         "path": "skills/base/swim.skill.json",
-        "sha256": "sha256:9fa11a65fcdfddec16ba271369718433cf00283b38b01f286d2fc511a353bb71",
+        "sha256": "sha256:75d6736a57fd9c237024b80d958eeaff57dc7d487a047fc52dd9ba70b60ad552",
         "bytes": 1332
       },
       {

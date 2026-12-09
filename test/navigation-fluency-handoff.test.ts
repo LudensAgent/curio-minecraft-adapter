@@ -14,7 +14,7 @@ import test from "node:test";
 import type {
   AdapterEnvironmentSnapshot,
   BaseImplementationIdentity,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import {
   createMinecraftOperationPort,

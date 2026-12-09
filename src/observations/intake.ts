@@ -15,23 +15,23 @@ import type {
   EvidenceRef,
   EvidenceRelation,
   ProvenanceKind,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import {
   WORLD_BATCH_LIMITS,
   type WorldAssertionObservation,
   type WorldFactOrigin,
   type WorldObservationBatch,
-} from "@ludens/cognitive-resources/world/observation";
+} from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldFactScope,
   WorldIdentity,
   WorldSubjectRef,
-} from "@ludens/cognitive-resources/world/identity";
-import type { WorldModelProvider } from "@ludens/cognitive-resources/world/provider";
+} from "@ludensagent/cognitive-resources/world/identity";
+import type { WorldModelProvider } from "@ludensagent/cognitive-resources/world/provider";
 import type {
   WorldIngestionItemResult,
   WorldIngestionStatus,
-} from "@ludens/cognitive-resources/world/query";
+} from "@ludensagent/cognitive-resources/world/query";
 
 import type {
   MinecraftContainerFact,

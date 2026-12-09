@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { PersistentFactStore } from "curio-minecraft-3d-memory";
-import { openSpatialSession } from "curio-minecraft-3d-memory/storage/sqlite";
+import { PersistentFactStore } from "@ludensagent/minecraft-3d-memory";
+import { openSpatialSession } from "@ludensagent/minecraft-3d-memory/storage/sqlite";
 
-import { createSpatialFactsBridge } from "@ludens/cognitive-resources/spatial";
+import { createSpatialFactsBridge } from "@ludensagent/cognitive-resources/spatial";
 
 import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
 import { readSpatialVisionCell } from "../src/spatial/memory.ts";

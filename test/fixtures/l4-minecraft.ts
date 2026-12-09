@@ -12,8 +12,8 @@ import {
   computeFixedDescriptionFingerprint,
   type FixedExecutionDescription,
   type FixedExecutionNode,
-} from "@ludens/capabilities/resolution/fixed-description";
-import type { AdapterEnvironmentSnapshot } from "@ludens/execution/contracts";
+} from "@ludensagent/capabilities/resolution/fixed-description";
+import type { AdapterEnvironmentSnapshot } from "@ludensagent/execution/contracts";
 import {
   createExecutionMaterial,
   createInMemoryExecutionMaterialStore,
@@ -22,13 +22,13 @@ import {
   type ExecutionMaterial,
   type ExecutionMaterialStore,
   type SkillGrantAuthority,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 import type {
   BaseImplementationIdentity,
   ExecutionBindingRef,
   SkillAdapterPort,
   SkillExecutionStatus,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 export const SESSION_ID = "session.b06";
 const ORIGIN = {

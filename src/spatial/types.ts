@@ -7,26 +7,24 @@
  * composition, the trusted world scope and the observable ingestion results.
  */
 
-import type { ResidencyLimits } from "curio-minecraft-3d-memory";
+import type { ResidencyLimits } from "@ludensagent/minecraft-3d-memory";
 
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 
 export const MINECRAFT_SPATIAL_PROVIDER_ID = "minecraft-spatial-facts";
 export const MINECRAFT_SPATIAL_SOURCE_ID = "minecraft-mineflayer";
 export const MINECRAFT_SPATIAL_GAME_ID = "minecraft";
-export const MINECRAFT_SPATIAL_PACKAGE_ID = "@ludens/minecraft-adapter";
+export const MINECRAFT_SPATIAL_PACKAGE_ID = "@ludensagent/minecraft-adapter";
 export const MINECRAFT_SPATIAL_FRAME_ID = "minecraft:voxel-grid/v1";
 export const MINECRAFT_SPATIAL_FRAME_REVISION = "voxel-grid/v1";
 
 /**
- * The fixed spatial backend this adapter consumes. The package is not on a
- * public registry; composition installs the reproducible tarball recorded in
- * the migration ledger.
+ * The fixed spatial backend this adapter consumes.
  */
 export const MINECRAFT_SPATIAL_BACKEND = Object.freeze({
-  packageName: "curio-minecraft-3d-memory",
+  packageName: "@ludensagent/minecraft-3d-memory",
   packageVersion: "0.11.8",
-  commit: "2fab1c7ee98191a2f81a7a19a138ddec7f9681f3",
+  commit: "ebdad9d105d1d5bc73c6d8b84b046d95e78b8d94",
 });
 
 /** Trusted world identity supplied by composition, never derived from host/port. */

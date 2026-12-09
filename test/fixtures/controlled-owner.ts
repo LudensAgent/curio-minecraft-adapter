@@ -6,13 +6,13 @@
  * opens a connection, performs game I/O, or invokes a Skill operation.
  */
 
-import type { GameAdapterManifest, GameAdapterPort } from "@ludens/core/extensions";
+import type { GameAdapterManifest, GameAdapterPort } from "@ludensagent/core/extensions";
 import type {
   AdapterEnvironmentSnapshot,
   BaseImplementationIdentity,
   BaseSkillImplementation,
   SkillAdapterPort,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 export const FIXTURE_MANIFEST: GameAdapterManifest = Object.freeze({
   adapterId: "minecraft-fixture",

@@ -12,12 +12,12 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 
-import type { GameVersionRequirement } from "@ludens/capabilities/contracts";
-import { createSkillDiscovery } from "@ludens/capabilities/discovery";
-import { createSkillRegistry, type RegistryContext } from "@ludens/capabilities/registry";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
-import { assertSchemaAssignable, dataSchemaAtPath, readContractDefinition, validateDataValue } from "@ludens/capabilities/validation/contracts";
+import type { GameVersionRequirement } from "@ludensagent/capabilities/contracts";
+import { createSkillDiscovery } from "@ludensagent/capabilities/discovery";
+import { createSkillRegistry, type RegistryContext } from "@ludensagent/capabilities/registry";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
+import { assertSchemaAssignable, dataSchemaAtPath, readContractDefinition, validateDataValue } from "@ludensagent/capabilities/validation/contracts";
 
 import {
   applyMinecraftBaseRegistrations,

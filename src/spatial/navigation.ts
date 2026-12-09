@@ -26,7 +26,7 @@ import {
   type StepEvaluation,
   type StepQuery,
   type UnitBox,
-} from "curio-minecraft-3d-memory";
+} from "@ludensagent/minecraft-3d-memory";
 
 import { FLUID_BLOCKS, WATER_BLOCKS } from "../capabilities/observe.ts";
 import {
@@ -84,8 +84,6 @@ const DEFAULT_FRONTIER_CELLS = 4096;
 const FRONTIER_FOOT_RANGE = 16;
 const MAX_PRECHECK_NODES = 80;
 const MAX_PRECHECK_READS = 8192;
-const LONG_RANGE_HEURISTIC_DISTANCE = 48;
-const LONG_RANGE_HEURISTIC_WEIGHT = 2.0;
 /** The adapter uses the land search backend's default drop range. */
 const LAND_SEARCH_MAX_DROP = 4;
 const LAND_CARDINAL_OFFSETS = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
@@ -1164,18 +1162,6 @@ export async function searchRouteCandidate(
       "body.pose must be standing"
     );
   }
-  const requestedHeuristicWeight = request.heuristicWeight;
-  if (
-    requestedHeuristicWeight !== undefined &&
-    (!Number.isFinite(requestedHeuristicWeight) ||
-      requestedHeuristicWeight < 1 ||
-      requestedHeuristicWeight > 4)
-  ) {
-    throw new MinecraftSpatialError(
-      "invalid_request",
-      "heuristicWeight must be a finite number between 1 and 4"
-    );
-  }
   const arrival = mapArrival(request);
   const exactCell = arrival.kind === "exact" && arrival.coordinates === "cell";
   const landArrival =
@@ -1288,13 +1274,6 @@ export async function searchRouteCandidate(
             ...(maxAlong === undefined ? {} : { maxAlong }),
           });
         })();
-
-  const heuristicWeight =
-    requestedHeuristicWeight ??
-    (corridor === undefined &&
-    Math.hypot(target.x - bodyFeet.x, target.z - bodyFeet.z) > LONG_RANGE_HEURISTIC_DISTANCE
-      ? LONG_RANGE_HEURISTIC_WEIGHT
-      : undefined);
 
   const alongEdgePolicy =
     corridor === undefined ||
@@ -1564,7 +1543,6 @@ export async function searchRouteCandidate(
     rules: request.rules,
     evidenceMode: request.evidenceMode ?? "current",
     maxDrop: LAND_SEARCH_MAX_DROP,
-    ...(heuristicWeight === undefined ? {} : { heuristicWeight }),
     ...(allowed === undefined ? {} : { allowed }),
     ...(corridor === undefined
       ? {}
@@ -3106,10 +3084,10 @@ interface EvidenceGateFailure {
   readonly reasons: readonly MinecraftRouteTransitionReason[];
 }
 
-/** Positive-overlap boundary tolerance matching `curio-minecraft-3d-memory`. */
+/** Positive-overlap boundary tolerance matching `@ludensagent/minecraft-3d-memory`. */
 const GATE_EPS = 1e-9;
 const MIN_LATERAL_OVERHANG_SUPPORT = 0.2;
-/** Standing jump apex matching `curio-minecraft-3d-memory`'s land transition envelope. */
+/** Standing jump apex matching `@ludensagent/minecraft-3d-memory`'s land transition envelope. */
 const GATE_JUMP_APEX = 1.25;
 
 interface GateAabb {
@@ -3543,7 +3521,7 @@ function gateUnionAabb(a: GateAabb, b: GateAabb): GateAabb {
  * Checks footprint coverage, explicit staleness, and optionally the observer
  * session for current-evidence navigation.
  *
- * This gate mirrors `curio-minecraft-3d-memory`'s exact positive-overlap cell
+ * This gate mirrors `@ludensagent/minecraft-3d-memory`'s exact positive-overlap cell
  * convention (`GATE_EPS`) and per-kind corridor geometry (separate legs for
  * `step` and `drop` plus start/end support faces) and inspects only those
  * neighbour cells actually consulted by `shapeProvider`.
@@ -3685,7 +3663,7 @@ function evidenceGate(
       break;
     }
     case "jump": {
-      // Matches `jumpEnvelope` in `curio-minecraft-3d-memory`: same-height
+      // Matches `jumpEnvelope` in `@ludensagent/minecraft-3d-memory`: same-height
       // parabolic arc anchored at `from.y` with apex `from.y + GATE_JUMP_APEX`.
       addAabb({
         minX: Math.min(from.x, to.x) - halfWidth,

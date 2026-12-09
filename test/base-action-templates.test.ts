@@ -9,7 +9,7 @@ import test from "node:test";
 import {
   readContractDefinition,
   validateDataValue,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
 import type { MinecraftActionResult } from "../src/actions/types.ts";

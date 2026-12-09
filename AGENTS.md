@@ -1,6 +1,6 @@
 # AGENTS.md — Curio Minecraft Adapter 开发约定
 
-本文件适用于整个独立仓库 `curio-minecraft-adapter`。对外包名为 `@ludens/minecraft-adapter`。本仓提供 Minecraft 身体、感知、受委托的执行能力和事实证据；Agent 选择目标、方法、风险和资源投入。
+本文件适用于整个独立仓库 `curio-minecraft-adapter`。对外包名为 `@ludensagent/minecraft-adapter`。本仓提供 Minecraft 身体、感知、受委托的执行能力和事实证据；Agent 选择目标、方法、风险和资源投入。
 
 ## 1. 开始每个批次
 

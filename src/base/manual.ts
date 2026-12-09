@@ -8,15 +8,15 @@
  * performs no registration, ingestion or game action.
  */
 
-import type { BaseRegistration } from "@ludens/capabilities/registry/types";
+import type { BaseRegistration } from "@ludensagent/capabilities/registry/types";
 import type {
   ContractDefinition,
   SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 import type {
   KnowledgeSourceAuthority,
   KnowledgeVerification,
-} from "@ludens/cognitive-resources/knowledge/contracts";
+} from "@ludensagent/cognitive-resources/knowledge/contracts";
 
 import {
   DeclarationError,

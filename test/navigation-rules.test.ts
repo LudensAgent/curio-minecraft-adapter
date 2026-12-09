@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   VoxelMap,
   type NeighborRead,
-} from "curio-minecraft-3d-memory";
+} from "@ludensagent/minecraft-3d-memory";
 
 import {
   createMinecraftNavigationRules,

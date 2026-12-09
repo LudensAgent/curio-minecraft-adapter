@@ -15,8 +15,8 @@ import {
   createSkillRegistry,
   type RegistryContext,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { createFileRegistryStore } from "@ludens/capabilities/storage/file-store";
+} from "@ludensagent/capabilities/registry";
+import { createFileRegistryStore } from "@ludensagent/capabilities/storage/file-store";
 
 import {
   applyMinecraftBaseRegistrations,

@@ -8,7 +8,7 @@
 
 import { createHash } from "node:crypto";
 
-import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
+import type { AdapterEffectDeclaration } from "@ludensagent/execution/contracts";
 
 export const MAX_OPERATION_INPUT_BYTES = 16_384;
 export const MAX_OPERATION_EFFECTS = 64;

@@ -5,8 +5,8 @@
 
 import { readFileSync } from "node:fs";
 
-import type { AdapterHostInput } from "@ludens/composition/adapter-module";
-import type { BaseSkillImplementation } from "@ludens/execution/contracts";
+import type { AdapterHostInput } from "@ludensagent/composition/adapter-module";
+import type { BaseSkillImplementation } from "@ludensagent/execution/contracts";
 
 import type { ActionTransport } from "./action-owner.ts";
 

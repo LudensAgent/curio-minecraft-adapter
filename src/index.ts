@@ -6,8 +6,8 @@ import { Vec3 } from "vec3";
 import type {
   GameEventNormalizer,
   GameEventSource,
-} from "@ludens/core/events";
-import type { GameAdapterManifest, GameAdapterPort } from "@ludens/core/extensions";
+} from "@ludensagent/core/events";
+import type { GameAdapterManifest, GameAdapterPort } from "@ludensagent/core/extensions";
 import type {
   AdapterEffectDeclaration,
   AdapterEnvironmentSnapshot,
@@ -15,7 +15,7 @@ import type {
   BaseSkillImplementation,
   ExecutionBindingRef,
   SkillAdapterPort,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import { createFileOperationStore } from "./operations/file-store.ts";
 import { createMinecraftOperationLedger } from "./operations/ledger.ts";

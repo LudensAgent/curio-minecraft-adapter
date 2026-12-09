@@ -18,7 +18,7 @@ import type {
   GameEventSource,
   GameEventSourceCapabilities,
   GameSignal,
-} from "@ludens/core/events";
+} from "@ludensagent/core/events";
 
 import type { MinecraftEntityPathBarrier } from "../perception/blocks.ts";
 import type { MinecraftBlockPosition, MinecraftVec3 } from "../perception/snapshot.ts";

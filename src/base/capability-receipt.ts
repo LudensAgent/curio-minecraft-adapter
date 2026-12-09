@@ -10,7 +10,7 @@
 
 import type {
   AdapterEffectDeclaration,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import type {
   MinecraftActionResult,

@@ -17,16 +17,16 @@ import { createHash } from "node:crypto";
 import type {
   AdapterOperationStatus,
   BaseImplementationIdentity,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 import type {
   KnowledgeSourceAuthority,
   KnowledgeVerification,
-} from "@ludens/cognitive-resources/knowledge/contracts";
+} from "@ludensagent/cognitive-resources/knowledge/contracts";
 import {
   AUTHORITIES,
   VERIFICATIONS,
   isOneOf,
-} from "@ludens/cognitive-resources/knowledge/validation";
+} from "@ludensagent/cognitive-resources/knowledge/validation";
 
 import type { KnowledgeAssetDeclaration } from "./assets.ts";
 import {

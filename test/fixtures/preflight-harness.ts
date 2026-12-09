@@ -141,7 +141,7 @@ export async function fixtureInput(root: string): Promise<PreflightInput> {
     coreView: FIXTURE_CORE_VIEW,
     allowedBuiltins: [
       {
-        moduleId: "@ludens/minecraft-adapter",
+        moduleId: "@ludensagent/minecraft-adapter",
         packageId: "ludens.minecraft.fixture",
         packageVersion: "1.0.0",
         adapterId: "minecraft-fixture",

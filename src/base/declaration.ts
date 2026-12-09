@@ -8,12 +8,12 @@
  * Those identities remain L6/loader-owned.
  */
 
-import type { GameVersionRequirement } from "@ludens/capabilities/contracts";
+import type { GameVersionRequirement } from "@ludensagent/capabilities/contracts";
 import type {
   BaseSkillDefinitionInput,
   ContractRef,
-} from "@ludens/capabilities/registry";
-import type { ImplementationBinding } from "@ludens/capabilities/registry/types";
+} from "@ludensagent/capabilities/registry";
+import type { ImplementationBinding } from "@ludensagent/capabilities/registry/types";
 
 import {
   assertKnownKeys,

@@ -31,7 +31,7 @@ import type {
   SupportFace,
   UnitBox,
   Vec3Like,
-} from "curio-minecraft-3d-memory";
+} from "@ludensagent/minecraft-3d-memory";
 
 const EMPTY: CollisionShape = Object.freeze({
   boxes: Object.freeze([]),

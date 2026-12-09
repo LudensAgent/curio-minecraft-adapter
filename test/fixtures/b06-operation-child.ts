@@ -21,7 +21,7 @@ import type {
   MinecraftBot,
   MinecraftBotFactory,
 } from "../../src/index.ts";
-import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
+import type { BaseImplementationIdentity } from "@ludensagent/execution/contracts";
 
 const mode = process.argv[2];
 const ledgerDirectory = process.argv[3];

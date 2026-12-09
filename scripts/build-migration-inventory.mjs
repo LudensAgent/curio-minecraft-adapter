@@ -207,7 +207,7 @@ const ROOT_MODULES = {
     d: "A",
     owner: "perception",
     batch: "B04",
-    deps: "@ludens/core events",
+    deps: "@ludensagent/core events",
     behavior:
       "Old EventEmitter ring buffer (ts/type/severity/msg/data). Reuse source and field ideas; do not create a second Event Bus.",
     tests: "tests/game-messages.test.ts; tests/observer-feed.test.ts",

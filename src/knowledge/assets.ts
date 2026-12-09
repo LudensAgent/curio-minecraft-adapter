@@ -12,24 +12,24 @@
  * L5.2 backend/provider.
  */
 
-import type { DomainCallContext } from "@ludens/cognitive-resources/contracts/provider";
+import type { DomainCallContext } from "@ludensagent/cognitive-resources/contracts/provider";
 import type {
   KnowledgeApplicability,
   KnowledgeSourceAuthority,
   KnowledgeVerification,
-} from "@ludens/cognitive-resources/knowledge/contracts";
+} from "@ludensagent/cognitive-resources/knowledge/contracts";
 import type {
   KnowledgeDomainDescriptor,
   KnowledgeIngestionInput,
   KnowledgeIngestionProvider,
   KnowledgeIngestionResult,
-} from "@ludens/cognitive-resources/knowledge/ingestion";
+} from "@ludensagent/cognitive-resources/knowledge/ingestion";
 import {
   APPLICABILITY_KEYS,
   AUTHORITIES,
   VERIFICATIONS,
   isOneOf,
-} from "@ludens/cognitive-resources/knowledge/validation";
+} from "@ludensagent/cognitive-resources/knowledge/validation";
 
 import {
   DeclarationError,

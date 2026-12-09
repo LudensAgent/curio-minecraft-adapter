@@ -22,7 +22,7 @@ import { fileURLToPath } from "node:url";
 const scriptRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const contractsRoot = resolve(
   process.env.LUDENS_CONTRACTS_DIR ??
-    join(scriptRoot, "..", "_b02-contracts-build")
+    join(scriptRoot, "..", "_ludens-contracts-build")
 );
 const manifestPath = join(contractsRoot, "contract-artifacts.json");
 
@@ -37,7 +37,7 @@ const packages = new Map(artifacts.packages.map((entry) => [entry.name, entry]))
 
 function packageDir(name) {
   if (!packages.has(name)) throw new Error(`contract artifact ${name} is missing from ${manifestPath}`);
-  return join(contractsRoot, "packages", name.replace("@ludens/", ""));
+  return join(contractsRoot, "packages", name.replace("@ludensagent/", ""));
 }
 
 // Install the fixed artifacts into node_modules so module resolution is the
@@ -47,7 +47,7 @@ for (const name of packages.keys()) {
   const source = packageDir(name);
   const dist = join(source, "dist");
   if (!existsSync(dist)) throw new Error(`contract artifact ${name} has no dist directory at ${dist}`);
-  const target = join(scriptRoot, "node_modules", "@ludens", name.replace("@ludens/", ""));
+  const target = join(scriptRoot, "node_modules", "@ludensagent", name.replace("@ludensagent/", ""));
   rmSync(target, { recursive: true, force: true });
   mkdirSync(target, { recursive: true });
   cpSync(join(source, "package.json"), join(target, "package.json"));

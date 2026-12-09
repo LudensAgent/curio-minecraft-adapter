@@ -1,4 +1,4 @@
-import type { SpatialAnchorFact } from "@ludens/cognitive-resources/spatial/contracts";
+import type { SpatialAnchorFact } from "@ludensagent/cognitive-resources/spatial/contracts";
 
 export interface MinecraftSpatialAnchorCount {
   readonly category: SpatialAnchorFact["category"];

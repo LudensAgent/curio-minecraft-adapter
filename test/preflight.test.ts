@@ -42,7 +42,7 @@ test("production knowledge package produces a valid install plan", async () => {
       coreView: minecraftAdapterManifest,
       allowedBuiltins: [
         {
-          moduleId: "@ludens/minecraft-adapter",
+          moduleId: "@ludensagent/minecraft-adapter",
           packageId: "ludens.minecraft.java",
           packageVersion: "0.1.0",
           adapterId: "minecraft-mineflayer",

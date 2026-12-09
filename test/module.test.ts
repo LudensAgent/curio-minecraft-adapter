@@ -12,8 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { createLeaseManager } from "@ludens/composition/lease";
-import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/world";
 
 import {
   createMinecraftAdapterModule,
@@ -42,7 +42,7 @@ async function waitFor(predicate: () => boolean, label: string): Promise<void> {
 }
 
 test("the production module declares the package identity and connection schema", () => {
-  assert.equal(minecraftAdapterModule.descriptor.moduleId, "@ludens/minecraft-adapter");
+  assert.equal(minecraftAdapterModule.descriptor.moduleId, "@ludensagent/minecraft-adapter");
   assert.equal(minecraftAdapterModule.descriptor.adapterId, "minecraft-mineflayer");
   assert.equal(minecraftAdapterModule.descriptor.gameId, "minecraft");
   assert.equal(minecraftAdapterModule.descriptor.runtimeVersion, "0.1.0");

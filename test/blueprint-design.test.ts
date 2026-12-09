@@ -5,7 +5,7 @@ import {
   compileBlueprintCultivationRules,
   parseSpatialBlueprintRecord,
   summarizeBlueprintCultivation,
-} from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
 
 import type { SpatialBlueprintCell, SpatialCellCoord } from "../src/blueprint-codec.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "../src/blueprint-design.ts";

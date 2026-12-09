@@ -7,7 +7,7 @@
  * explicit operations; importing or planning performs no write.
  */
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
 import {
   RegistryError,
   type ExactSkillView,
@@ -17,14 +17,14 @@ import {
   type RegistryContext,
   type RegistrySkillSummary,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import type { BaseRegistration } from "@ludens/capabilities/registry/types";
-import type { ContractResolver } from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/registry";
+import type { BaseRegistration } from "@ludensagent/capabilities/registry/types";
+import type { ContractResolver } from "@ludensagent/capabilities/validation/contracts";
 import {
   createSkillValidator,
   type SkillValidationOutcome,
   type SkillValidator,
-} from "@ludens/capabilities/validation/validator";
+} from "@ludensagent/capabilities/validation/validator";
 
 import {
   sameContractRef,

@@ -14,8 +14,8 @@ import type {
   SpatialRepresentationKind,
   SpatialScope,
   SpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial/contracts";
-import type { ResourceRef } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/spatial/contracts";
+import type { ResourceRef } from "@ludensagent/cognitive-resources/contracts";
 
 import {
   MINECRAFT_SPATIAL_FRAME_ID,
@@ -176,7 +176,7 @@ export function assertSupportedRuntime(): void {
   if (!Number.isSafeInteger(major) || major < MINIMUM_SQLITE_NODE_MAJOR) {
     throw new MinecraftSpatialError(
       "unsupported_runtime",
-      `curio-minecraft-3d-memory/storage/sqlite requires Node >= ${MINIMUM_SQLITE_NODE_MAJOR}; running ${process.versions.node}`
+      `@ludensagent/minecraft-3d-memory/storage/sqlite requires Node >= ${MINIMUM_SQLITE_NODE_MAJOR}; running ${process.versions.node}`
     );
   }
 }

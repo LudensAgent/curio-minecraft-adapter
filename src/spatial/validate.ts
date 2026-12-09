@@ -6,14 +6,14 @@
  * reports an evicted/unavailable section as unavailable rather than unchanged.
  */
 
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import type { ResourceDiagnostics } from "@ludens/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
+import type { ResourceDiagnostics } from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialDependencyRef,
   SpatialRefValidation,
   SpatialScope,
   SpatialValidateRefsResult,
-} from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/cognitive-resources/spatial/contracts";
 
 import {
   elementVersionOf as elementVersionOfRead,

@@ -10,24 +10,7 @@
     "verbatimModuleSyntax": true,
     "erasableSyntaxOnly": true,
     "skipLibCheck": true,
-    "types": ["node"],
-    "baseUrl": ".",
-    "paths": {
-      "@ludens/core": ["../Ludens/packages/core/src/index.ts"],
-      "@ludens/core/extensions": ["../Ludens/packages/core/src/extensions/index.ts"],
-      "@ludens/core/*": ["../Ludens/packages/core/src/*"],
-      "@ludens/execution": ["../Ludens/packages/execution/src/index.ts"],
-      "@ludens/execution/contracts": ["../Ludens/packages/execution/src/contracts.ts"],
-      "@ludens/execution/*": ["../Ludens/packages/execution/src/*"],
-      "@ludens/capabilities": ["../Ludens/packages/capabilities/src/index.ts"],
-      "@ludens/capabilities/*": ["../Ludens/packages/capabilities/src/*"],
-      "@ludens/composition": ["../Ludens/packages/composition/src/index.ts"],
-      "@ludens/composition/adapter-module": ["../Ludens/packages/composition/src/adapter-module.ts"],
-      "@ludens/composition/conformance": ["../Ludens/packages/composition/src/conformance.ts"],
-      "@ludens/composition/lease": ["../Ludens/packages/composition/src/lease.ts"],
-      "@ludens/composition/packages": ["../Ludens/packages/composition/src/packages/index.ts"],
-      "@ludens/composition/packages/*": ["../Ludens/packages/composition/src/packages/*"]
-    }
+    "types": ["node"]
   },
-  "include": ["src", "test"]
+  "include": ["src"]
 }

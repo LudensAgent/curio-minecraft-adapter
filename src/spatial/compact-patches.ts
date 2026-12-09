@@ -2,8 +2,8 @@ import { linkSync, mkdtempSync, rmSync, rmdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import Database from "better-sqlite3";
-import type { FactStore, ResourceAnchorFact, Vec3Like } from "curio-minecraft-3d-memory";
-import { openSpatialSession, PersistenceError } from "curio-minecraft-3d-memory/storage/sqlite";
+import type { FactStore, ResourceAnchorFact, Vec3Like } from "@ludensagent/minecraft-3d-memory";
+import { openSpatialSession, PersistenceError } from "@ludensagent/minecraft-3d-memory/storage/sqlite";
 
 import { DEFAULT_SPATIAL_SNAPSHOT_LIMITS } from "./memory.ts";
 import { MAX_PATCH_MEMBERS, packPatchOffsets, unpackPatchOffsets } from "./resource-patches.ts";

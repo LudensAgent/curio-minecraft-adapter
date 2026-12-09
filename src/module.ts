@@ -24,31 +24,31 @@ import type {
   AdapterSpatialIdentity,
   GameAdapterHost,
   GameAdapterModule,
-} from "@ludens/composition/adapter-module";
-import type { WorldObservationBatch } from "@ludens/cognitive-resources/world";
+} from "@ludensagent/composition/adapter-module";
+import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/world";
 import type {
   CloseResult,
   SnapshotLimits,
   SpatialCheckpointResult,
-} from "curio-minecraft-3d-memory/storage/sqlite";
-import type { SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
-import type { AdapterSpatialOptions } from "@ludens/composition/adapter-module";
+} from "@ludensagent/minecraft-3d-memory/storage/sqlite";
+import type { SpatialFactsPort } from "@ludensagent/cognitive-resources/spatial";
+import type { AdapterSpatialOptions } from "@ludensagent/composition/adapter-module";
 import type {
   GameAdapterPort,
   SpatialBlueprintBounds,
   SpatialBlueprintObservedCell,
-} from "@ludens/core/extensions";
+} from "@ludensagent/core/extensions";
 import type {
   GameEventNormalizer,
   GameEventSource,
   GameEventSourceCapabilities,
-} from "@ludens/core/events";
+} from "@ludensagent/core/events";
 import type {
   AdapterEffectDeclaration,
   BaseSkillImplementation,
   ExecutionBindingRef,
   SkillAdapterPort,
-} from "@ludens/execution";
+} from "@ludensagent/execution";
 
 import {
   createMinecraftAdapter,
@@ -170,7 +170,7 @@ import {
   type MinecraftSurfaceSpot,
 } from "./observer.ts";
 
-export const MINECRAFT_MODULE_ID = "@ludens/minecraft-adapter";
+export const MINECRAFT_MODULE_ID = "@ludensagent/minecraft-adapter";
 export const MINECRAFT_RUNTIME_VERSION = minecraftAdapterManifest.extensionVersion;
 export const MINECRAFT_ADAPTER_ID = minecraftAdapterManifest.adapterId;
 export const MINECRAFT_GAME_ID = minecraftAdapterManifest.gameId;

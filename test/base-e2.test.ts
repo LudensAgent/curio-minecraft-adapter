@@ -19,8 +19,8 @@ import {
   createSkillRegistry,
   type RegistryContext,
   type SkillRegistry,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 
 import {
   applyMinecraftBaseRegistrations,

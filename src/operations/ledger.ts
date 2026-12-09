@@ -22,7 +22,7 @@ import type {
   AdapterOperationStatus,
   BaseImplementationIdentity,
   ExecutionBindingRef,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import type { MinecraftActionResult } from "../actions/types.ts";
 import {

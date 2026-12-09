@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
+import type { BaseImplementationIdentity } from "@ludensagent/execution/contracts";
 
 import type {
   MinecraftAdapter,

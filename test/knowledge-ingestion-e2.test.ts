@@ -15,14 +15,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { DomainCallContext } from "@ludens/cognitive-resources/contracts/provider";
-import type { KnowledgeExactRef } from "@ludens/cognitive-resources/knowledge/contracts";
-import type { KnowledgeIngestionResult } from "@ludens/cognitive-resources/knowledge/ingestion";
+import type { DomainCallContext } from "@ludensagent/cognitive-resources/contracts/provider";
+import type { KnowledgeExactRef } from "@ludensagent/cognitive-resources/knowledge/contracts";
+import type { KnowledgeIngestionResult } from "@ludensagent/cognitive-resources/knowledge/ingestion";
 import {
   createSqliteKnowledgeProvider,
   type SqliteKnowledgeProvider,
-} from "@ludens/cognitive-resources/knowledge-sqlite";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/knowledge-sqlite";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts";
 
 import { applyKnowledgeAssetPlan } from "../src/knowledge/index.ts";
 import {

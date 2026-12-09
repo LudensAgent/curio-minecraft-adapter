@@ -6,8 +6,8 @@
  * rejected by the other.
  */
 
-import type { ContractRef } from "@ludens/capabilities/registry";
-import type { ImplementationBinding } from "@ludens/capabilities/registry/types";
+import type { ContractRef } from "@ludensagent/capabilities/registry";
+import type { ImplementationBinding } from "@ludensagent/capabilities/registry/types";
 
 export function sameImplementationBinding(
   left: ImplementationBinding,

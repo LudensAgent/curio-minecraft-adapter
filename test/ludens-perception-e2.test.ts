@@ -15,20 +15,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import type { L3SpatialEnvironmentIdentity } from "@ludens/core/extensions";
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import type { L3SpatialEnvironmentIdentity } from "@ludensagent/core/extensions";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
 import {
   buildReasoningProfiles,
   DEFAULT_DELIBERATE_REASONING_TEMPLATE,
   DEFAULT_FAST_REASONING_TEMPLATE,
-} from "@ludens/core/reasoning";
-import type { ModelProvider } from "@ludens/core/providers";
-import type { ModelRequest, ModelResponse } from "@ludens/core/protocol";
-import { createLeaseManager } from "@ludens/composition/lease";
-import { createCompositionPrompts } from "@ludens/composition/prompts";
-import { deriveEnvironmentBindingId } from "@ludens/composition/events";
-import { createSessionRuntime } from "@ludens/composition/session-runtime";
-import { createDeploymentStores } from "@ludens/composition/stores";
+} from "@ludensagent/core/reasoning";
+import type { ModelProvider } from "@ludensagent/core/providers";
+import type { ModelRequest, ModelResponse } from "@ludensagent/core/protocol";
+import { createLeaseManager } from "@ludensagent/composition/lease";
+import { createCompositionPrompts } from "@ludensagent/composition/prompts";
+import { deriveEnvironmentBindingId } from "@ludensagent/composition/events";
+import { createSessionRuntime } from "@ludensagent/composition/session-runtime";
+import { createDeploymentStores } from "@ludensagent/composition/stores";
 
 import {
   createMinecraftAdapterModule,

@@ -3,7 +3,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 interface PackageJson {
-  private: boolean;
+  name: string;
+  private?: boolean;
+  publishConfig?: { access?: string; registry?: string };
   main: string;
   types: string;
   exports: Record<string, unknown>;
@@ -21,7 +23,9 @@ const packageJson = JSON.parse(
 // This test checks declarations only. The built dist entry and module resolution
 // are verified by the clean-consumer E1 run recorded in the migration ledger.
 test("the package manifest declares compiled runtime, declarations, and assets", () => {
-  assert.equal(packageJson.private, true);
+  assert.equal(packageJson.name, "@ludensagent/minecraft-adapter");
+  assert.equal(packageJson.private, undefined);
+  assert.equal(packageJson.publishConfig?.access, "public");
   assert.equal(packageJson.main, "./dist/index.js");
   assert.equal(packageJson.types, "./dist/index.d.ts");
   assert.deepEqual(packageJson.exports["."], {
@@ -79,20 +83,20 @@ test("only the locked SDK, its vector type and block-state data are runtime depe
     vec3: "0.1.10",
   });
   assert.deepEqual(packageJson.peerDependencies, {
-    "@ludens/capabilities": "0.1.0",
-    "@ludens/core": "0.1.0",
-    "@ludens/execution": "0.1.0",
-    "@ludens/cognitive-resources": "0.1.0",
-    "@ludens/composition": "0.1.0",
-    "curio-minecraft-3d-memory": "0.11.8",
+    "@ludensagent/capabilities": "0.1.0",
+    "@ludensagent/core": "0.1.0",
+    "@ludensagent/execution": "0.1.0",
+    "@ludensagent/cognitive-resources": "0.1.0",
+    "@ludensagent/composition": "0.1.0",
+    "@ludensagent/minecraft-3d-memory": "0.11.8",
     "better-sqlite3": "^12.0.0",
   });
   for (const name of [
-    "@ludens/capabilities",
-    "@ludens/core",
-    "@ludens/execution",
-    "@ludens/cognitive-resources",
-    "curio-minecraft-3d-memory",
+    "@ludensagent/capabilities",
+    "@ludensagent/core",
+    "@ludensagent/execution",
+    "@ludensagent/cognitive-resources",
+    "@ludensagent/minecraft-3d-memory",
     "better-sqlite3",
   ]) {
     assert.equal(packageJson.peerDependenciesMeta?.[name]?.optional, true, name);

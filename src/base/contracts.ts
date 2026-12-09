@@ -7,13 +7,13 @@
  * resolver only answers exact {id, version} lookups from the supplied set.
  */
 
-import type { ContractRef } from "@ludens/capabilities/registry";
-import { canonicalizeJson } from "@ludens/capabilities/registry/content-hash";
+import type { ContractRef } from "@ludensagent/capabilities/registry";
+import { canonicalizeJson } from "@ludensagent/capabilities/registry/content-hash";
 import {
   readContractDefinition,
   type ContractDefinition,
   type ContractResolver,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 
 import { minecraftBaseContractKey } from "./declaration.ts";
 import { isRecord } from "./validation.ts";

@@ -6,7 +6,7 @@ import type {
   SpatialDependencyRef,
   SpatialReadWindowQuery,
   SpatialScope,
-} from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/cognitive-resources/spatial/contracts";
 
 import {
   createMinecraftSpatialMemory,

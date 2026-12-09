@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 
-import { WORLD_BATCH_LIMITS } from "@ludens/cognitive-resources/world/observation";
+import { WORLD_BATCH_LIMITS } from "@ludensagent/cognitive-resources/world/observation";
 
 import type { MinecraftRawEvent } from "../src/events/source.ts";
 import type { MinecraftContainerFact, MinecraftObservation } from "../src/index.ts";

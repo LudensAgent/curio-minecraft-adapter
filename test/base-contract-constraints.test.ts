@@ -17,7 +17,7 @@ import {
   validateDataValue,
   type ContractDefinition,
   type SkillDataSchema,
-} from "@ludens/capabilities/validation/contracts";
+} from "@ludensagent/capabilities/validation/contracts";
 
 import { createMinecraftBaseTemplates } from "../src/base/index.ts";
 import { BASE_VALID_INPUTS } from "./fixtures/base-valid-inputs.ts";

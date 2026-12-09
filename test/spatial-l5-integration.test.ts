@@ -7,7 +7,7 @@ import {
   createSpatialFactsBridge,
   interpretSpatialStructure,
   SPATIAL_DEFAULT_LIMITS,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 
 import { bindSpatialSourceContext, ingestVisionBatch } from "../src/spatial/memory.ts";
 import {

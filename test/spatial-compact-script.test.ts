@@ -5,8 +5,8 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import Database from "better-sqlite3";
-import { PersistentFactStore, type ResourceAnchorFact } from "curio-minecraft-3d-memory";
-import { openSpatialSession } from "curio-minecraft-3d-memory/storage/sqlite";
+import { PersistentFactStore, type ResourceAnchorFact } from "@ludensagent/minecraft-3d-memory";
+import { openSpatialSession } from "@ludensagent/minecraft-3d-memory/storage/sqlite";
 
 import { compactFactStoreResources, compactSpatialDatabase, discoverSpatialDatabaseWorlds } from "../src/spatial/compact-patches.ts";
 import { createMinecraftSpatialMemory } from "../src/spatial/memory.ts";

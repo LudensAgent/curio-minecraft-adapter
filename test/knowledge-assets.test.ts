@@ -7,11 +7,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { DomainCallContext } from "@ludens/cognitive-resources/contracts/provider";
+import type { DomainCallContext } from "@ludensagent/cognitive-resources/contracts/provider";
 import type {
   KnowledgeIngestionInput,
   KnowledgeIngestionResult,
-} from "@ludens/cognitive-resources/knowledge";
+} from "@ludensagent/cognitive-resources/knowledge";
 
 import {
   KnowledgeAssetApplyCancelledError,

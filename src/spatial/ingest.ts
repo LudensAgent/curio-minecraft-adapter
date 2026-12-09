@@ -13,7 +13,7 @@ import type {
   ContainerAnchorFact,
   Observation,
   ObservationGap,
-} from "curio-minecraft-3d-memory";
+} from "@ludensagent/minecraft-3d-memory";
 
 import type { MinecraftActionResult } from "../actions/types.ts";
 import type { MinecraftContainerFact } from "../inventory/types.ts";

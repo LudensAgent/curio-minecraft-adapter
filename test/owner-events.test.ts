@@ -11,7 +11,7 @@ import {
   type MinecraftRawEvent,
 } from "../src/events/source.ts";
 import { readMinecraftVisibilitySeam } from "../src/perception/visibility-seam.ts";
-import type { GameSignal } from "@ludens/core/events";
+import type { GameSignal } from "@ludensagent/core/events";
 
 const NOW = 1_700_000_000_000;
 

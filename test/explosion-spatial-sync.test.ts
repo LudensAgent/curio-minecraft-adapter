@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import type { GameSignal } from "@ludens/core/events";
+import type { GameSignal } from "@ludensagent/core/events";
 
 import { createMinecraftAdapter } from "../src/index.ts";
 import { createMinecraftAdapterModule } from "../src/module.ts";

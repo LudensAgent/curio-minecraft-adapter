@@ -7,7 +7,7 @@
  * vehicles, portals and edit authorizations are always caller-supplied.
  */
 
-import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
+import type { AdapterEffectDeclaration } from "@ludensagent/execution/contracts";
 import { resolveOptionalSupportAndFace } from "../actions/targets.ts";
 import type { MinecraftBlockFace } from "../actions/types.ts";
 import { readBuildBatchStepPositions } from "../capabilities/editing.ts";

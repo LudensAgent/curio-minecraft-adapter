@@ -22,7 +22,7 @@ import {
   type ObservationGap,
   type PlaceFact,
   type SectionKey,
-} from "curio-minecraft-3d-memory";
+} from "@ludensagent/minecraft-3d-memory";
 import {
   openSpatialSession,
   WorkingSetManager,
@@ -30,11 +30,11 @@ import {
   type SnapshotLimits,
   type SpatialCheckpointResult,
   type SpatialSession,
-} from "curio-minecraft-3d-memory/storage/sqlite";
-import { spatialScopeKey } from "@ludens/cognitive-resources/spatial/contracts";
-import type { ResourceDiagnostics } from "@ludens/cognitive-resources/contracts";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
-import { assertSpatialBinding, SPATIAL_ANCHOR_FACT_KEYS, SPATIAL_ANCHOR_SEARCH_RESULT_KEYS } from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/minecraft-3d-memory/storage/sqlite";
+import { spatialScopeKey } from "@ludensagent/cognitive-resources/spatial/contracts";
+import type { ResourceDiagnostics } from "@ludensagent/cognitive-resources/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
+import { assertSpatialBinding, SPATIAL_ANCHOR_FACT_KEYS, SPATIAL_ANCHOR_SEARCH_RESULT_KEYS } from "@ludensagent/cognitive-resources/spatial/contracts";
 import type {
   SpatialAnchorFact,
   SpatialAnchorOrigin,
@@ -55,7 +55,7 @@ import type {
   SpatialValidateRefsQuery,
   SpatialValidateRefsResult,
   SpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/cognitive-resources/spatial/contracts";
 import { countAnchorLabels, type MinecraftSpatialAnchorCount } from "./anchor-counts.ts";
 import { ResourcePatchIndex, type ResourceCellSyncInput } from "./resource-patches.ts";
 import {
@@ -77,7 +77,7 @@ export type {
   SpatialAnchorFact,
   SpatialAnchorSearchQuery,
   SpatialAnchorSearchResult,
-} from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/cognitive-resources/spatial/contracts";
 
 export interface MinecraftSpatialAnchorSearchQuery extends SpatialAnchorSearchQuery {
   readonly category?: "all" | "station" | "container" | "resource" | "place";
@@ -144,7 +144,7 @@ export interface MinecraftSpatialMemorySummary {
   readonly hasRestoredFacts: boolean;
   readonly staleRestoredEvidence?: boolean;
 }
-import { SPATIAL_FACTS_LIMITS } from "@ludens/cognitive-resources/spatial/contracts";
+import { SPATIAL_FACTS_LIMITS } from "@ludensagent/cognitive-resources/spatial/contracts";
 
 import type { MinecraftActionResult } from "../actions/types.ts";
 import { createLedgerFileWriter } from "../inventory/ledger.ts";

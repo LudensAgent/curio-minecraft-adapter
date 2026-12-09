@@ -1,6 +1,6 @@
 # CODING_STANDARDS.md --- Curio Minecraft Adapter 审查规范
 
-本文件是 `curio-minecraft-adapter`（`@ludens/minecraft-adapter`）在 `code-review` **Standards 轴**的默认权威清单。
+本文件是 `curio-minecraft-adapter`（`@ludensagent/minecraft-adapter`）在 `code-review` **Standards 轴**的默认权威清单。
 
 > **审查范围约束**：Standards 轴默认只读本文件（改动涉及冻结契约或公共导出时，最多补充阅读直接受影响的 1 份契约/指南文档）。**禁止**为找规范而扫描整个 `docs/`、`assets/` 或 `examples/`。已由 `npm run typecheck` 和 `npm test` 强制验证的静态问题直接跳过。
 

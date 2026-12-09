@@ -1,5 +1,5 @@
 /**
- * Read-only Mineflayer observer seam for `@ludens/minecraft-adapter`.
+ * Read-only Mineflayer observer seam for `@ludensagent/minecraft-adapter`.
  *
  * Exposes a narrow lifecycle bridge contract (`onBotLifecycle` /
  * `MinecraftObserverBridgeFactory`) and a zero-dependency helper for

@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import test, { type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
 
-import { readContractDefinition, validateDataValue } from "@ludens/capabilities/validation/contracts";
+import { readContractDefinition, validateDataValue } from "@ludensagent/capabilities/validation/contracts";
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
 import { isRecord } from "../src/base/input.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";

@@ -8,7 +8,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import formatsPlugin from "ajv-formats";
 
 import { createMinecraftAdapter, minecraftAdapterManifest } from "../src/index.ts";
-import type { GameAdapterManifest } from "@ludens/core/extensions";
+import type { GameAdapterManifest } from "@ludensagent/core/extensions";
 
 interface KnowledgeDomainView {
   domainId: string;
@@ -120,7 +120,7 @@ test("manifest matches the frozen schema and the Core view", async () => {
   assert.equal(manifest.adapter.runtimeVersion, "0.1.0");
   assert.deepEqual(manifest.adapter.runtime, {
     language: "typescript",
-    moduleId: "@ludens/minecraft-adapter",
+    moduleId: "@ludensagent/minecraft-adapter",
   });
   assert.deepEqual(manifest.assets.knowledgeDomains, [
     {

@@ -51,8 +51,8 @@ const VERSION = "1.20.1";
 let l5 = null;
 try {
   const [inMemory, provider, intake] = await Promise.all([
-    import("@ludens/cognitive-resources/world/in-memory"),
-    import("@ludens/cognitive-resources/world/provider"),
+    import("@ludensagent/cognitive-resources/world/in-memory"),
+    import("@ludensagent/cognitive-resources/world/provider"),
     import("../examples/consumer/l5-observation-intake.ts"),
   ]);
   l5 = { ...inMemory, ...provider, ...intake };
@@ -715,7 +715,7 @@ async function scenario(name, body, level = "E4") {
 function contractArtifactInfo() {
   const installed = JSON.parse(
     readFileSync(
-      join(PROJECT, "node_modules", "@ludens", "cognitive-resources", "package.json"),
+      join(PROJECT, "node_modules", "@ludensagent", "cognitive-resources", "package.json"),
       "utf8"
     )
   );

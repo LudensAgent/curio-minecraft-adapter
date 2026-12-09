@@ -213,8 +213,8 @@ surface, and the B06 durable operation ledger:
   consumption, and an unreadable inventory never becomes zero consumption.
   `moveStep` measures signed progress along the requested heading and reads
   the final position, support and grounded state after the landing wait.
-- B08 adds an opt-in `@ludens/minecraft-adapter/spatial` entry that owns a
-  real `curio-minecraft-3d-memory` session and implements the frozen L5.4
+- B08 adds an opt-in `@ludensagent/minecraft-adapter/spatial` entry that owns a
+  real `@ludensagent/minecraft-3d-memory` session and implements the frozen L5.4
   `SpatialFactsPort`. Construction performs no I/O; `initialize()` opens the
   configured SQLite path, `checkpoint()` is the only save boundary, and
   `close()` reports dirty or unconfirmed persistence instead of claiming a
@@ -258,7 +258,7 @@ surface, and the B06 durable operation ledger:
   This backend contract gap is recorded in the migration ledger. No room, cave,
   fortress or building interpretation is performed here, and no spatial
   query is registered as an L6 Skill or LLM Tool.
-- B09 adds an opt-in `@ludens/minecraft-adapter/navigation` entry with one
+- B09 adds an opt-in `@ludensagent/minecraft-adapter/navigation` entry with one
   owner-scoped Navigation Coordinator for `travelTo` and `exploreToward`. Both
   freeze the delegation, scope, start pose, budget, allowed modes and
   cancellation before searching; share bounded current-evidence route search,
@@ -353,7 +353,7 @@ or execute a Skill unless composition explicitly calls it.
 ## Usage
 
 ```ts
-import { createMinecraftAdapter } from "@ludens/minecraft-adapter";
+import { createMinecraftAdapter } from "@ludensagent/minecraft-adapter";
 
 const adapter = createMinecraftAdapter(
   {
@@ -427,17 +427,17 @@ await adapter.shutdown();
 ### Spatial facts and L5.4 integration
 
 The spatial entry is separate so consumers that do not opt in never load the
-SQLite backend or the L5.4 contract artifact. `curio-minecraft-3d-memory`
+SQLite backend or the L5.4 contract artifact. `@ludensagent/minecraft-3d-memory`
 (`0.11.8`, fixed commit `2fab1c7`) and `better-sqlite3@^12` are optional peers;
 composition installs the reproducible backend tarball and supplies the trusted
 world scope.
 
 ```ts
-import { createMinecraftSpatialMemory } from "@ludens/minecraft-adapter/spatial";
+import { createMinecraftSpatialMemory } from "@ludensagent/minecraft-adapter/spatial";
 import {
   createSpatialFactsBridge,
   createSpatialCognitionProvider,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 
 const spatial = createMinecraftSpatialMemory({
   databasePath: "/var/lib/ludens/world-alpha-generation-3.sqlite",
@@ -633,7 +633,7 @@ geometry, body points, budgets, scope clearing and summary bounds.
 ### Navigation
 
 ```ts
-import { createMinecraftNavigation } from "@ludens/minecraft-adapter/navigation";
+import { createMinecraftNavigation } from "@ludensagent/minecraft-adapter/navigation";
 
 // The same spatial owner built above; navigation never opens another session.
 const navigation = createMinecraftNavigation({ body: adapter, spatial });
@@ -668,7 +668,7 @@ instead of falling back to another pathfinder.
 ### Non-navigation capabilities (B10)
 
 ```ts
-import { createMinecraftCapabilities } from "@ludens/minecraft-adapter/capabilities";
+import { createMinecraftCapabilities } from "@ludensagent/minecraft-adapter/capabilities";
 
 const capabilities = createMinecraftCapabilities({
   body: adapter,
@@ -853,8 +853,8 @@ timing. B10 online performance is also Not Run.
 import {
   createMinecraftAdapter,
   type MinecraftAdapter,
-} from "@ludens/minecraft-adapter";
-import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
+} from "@ludensagent/minecraft-adapter";
+import type { BaseImplementationIdentity } from "@ludensagent/execution/contracts";
 
 const identity: BaseImplementationIdentity = {
   registrationId: "reg.curio.gather",
@@ -935,17 +935,17 @@ the explicit ingestion seam:
 ```ts
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
+import { createSqliteKnowledgeProvider } from "@ludensagent/cognitive-resources/knowledge-sqlite";
 import {
   applyKnowledgeAssetPlan,
   createKnowledgeAssetPlan,
-} from "@ludens/minecraft-adapter/knowledge";
+} from "@ludensagent/minecraft-adapter/knowledge";
 // Consumer-owned preflight; examples/consumer/preflight.ts is the sample.
 import { preflightPackage } from "./preflight.ts";
 
 // Resolve the installed package root, not the process cwd.
 const manifestUrl = new URL(
-  import.meta.resolve("@ludens/minecraft-adapter/assets/ludens.game.json")
+  import.meta.resolve("@ludensagent/minecraft-adapter/assets/ludens.game.json")
 );
 const assetRootUrl = new URL("./", manifestUrl);
 const packageRootUrl = new URL("../", assetRootUrl);
@@ -1081,8 +1081,8 @@ as a separate explicit operation:
 
 ```ts
 import { readFile } from "node:fs/promises";
-import { createSkillRegistry } from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+import { createSkillRegistry } from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 import {
   applyMinecraftBaseRegistrations,
   createMinecraftBaseContractResolver,
@@ -1093,7 +1093,7 @@ import {
   planMinecraftBaseBindings,
   planMinecraftBaseRegistrations,
   recordMinecraftBaseValidation,
-} from "@ludens/minecraft-adapter/base";
+} from "@ludensagent/minecraft-adapter/base";
 // The consumer's preflight must first accept every path read here.
 
 const context = {
@@ -1262,7 +1262,7 @@ The package builds ESM JavaScript and declarations into `dist/`:
 
 - `packageId`: `ludens.minecraft.java`
 - `adapter.adapterId`: `minecraft-mineflayer`
-- `adapter.runtime.moduleId`: `@ludens/minecraft-adapter`
+- `adapter.runtime.moduleId`: `@ludensagent/minecraft-adapter`
 - supported game version: `1.20.1` only
 
 The manifest is a declaration, not a grant. It declares one knowledge domain,
@@ -1276,9 +1276,9 @@ and release state are never package data.
 
 ### Building from fixed contract artifacts
 
-Ludens and the spatial backend are not published. `@ludens/core`,
-`@ludens/execution`, `@ludens/cognitive-resources`,
-`curio-minecraft-3d-memory` and `better-sqlite3` are optional peers; only a
+Ludens and the spatial backend are not published. `@ludensagent/core`,
+`@ludensagent/execution`, `@ludensagent/cognitive-resources`,
+`@ludensagent/minecraft-3d-memory` and `better-sqlite3` are optional peers; only a
 consumer that imports the corresponding entry needs them. `prismarine-block`
 (`1.23.0`, already locked under Mineflayer) is a direct runtime dependency for
 the 1.20.1 block-state collision shapes used by the navigation entry. To build the
@@ -1300,17 +1300,17 @@ repository. One artifact set supplies every package, including the
 `GameAdapterModule` contract and the conformance suite; the former
 `_b08-contracts` overlay is no longer needed. `scripts/build-package.mjs`
 reads `../_b02-contracts-build` by default; set `LUDENS_CONTRACTS_DIR` to
-override. It installs the artifacts into `node_modules/@ludens/` so module
+override. It installs the artifacts into `node_modules/@ludensagent/` so module
 resolution is the same as a consumer's. The generated
 `tsconfig.build.generated.json` is ignored.
 
-`npm run typecheck` maps `@ludens/core`, `@ludens/execution`,
-`@ludens/capabilities` and `@ludens/composition` to a sibling Ludens checkout
+`npm run typecheck` maps `@ludensagent/core`, `@ludensagent/execution`,
+`@ludensagent/capabilities` and `@ludensagent/composition` to a sibling Ludens checkout
 through `tsconfig.json` `paths`; that bridge is development-only and follows
 whatever branch `../Ludens` currently checks out (the fixed artifact commit is
 recorded in `docs/tasks/minecraft-adapter-migration.md` §27.1). Release builds
 resolve artifacts through `LUDENS_CONTRACTS_DIR` and do not use `paths`.
-`@ludens/cognitive-resources` is resolved from the installed fixed artifact
+`@ludensagent/cognitive-resources` is resolved from the installed fixed artifact
 because the spatial contracts must be the same declarations the runtime
 consumes. `npm test` uses installed packages and does not need the sibling
 path bridge.
@@ -1434,9 +1434,9 @@ constructor is the final guard). Both are kept to fail closed rather than
 exercised with a fake validator or corrupted L6 record.
 
 The B04 L5 intake and B08 spatial tests require the fixed
-`@ludens/cognitive-resources` artifact. B04 uses the `d433b7a` world contracts;
+`@ludensagent/cognitive-resources` artifact. B04 uses the `d433b7a` world contracts;
 B08 additionally needs the L5.4 spatial contracts from `8e45ea7` and the
-`curio-minecraft-3d-memory@0.11.8` backend tarball. When an artifact is not
+`@ludensagent/minecraft-3d-memory@0.11.8` backend tarball. When an artifact is not
 installed, the affected tests fail with an explicit module error rather than a
 silent skip; the adapter runtime depends on the locked `mineflayer@4.39.0` and
 its `vec3@0.1.10` vector type.

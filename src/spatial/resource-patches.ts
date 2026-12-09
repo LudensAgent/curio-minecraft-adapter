@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { isDeepStrictEqual } from "node:util";
 
-import type { FactGoneEvidence, FactStore, ResourceAnchorFact, Vec3Like } from "curio-minecraft-3d-memory";
+import type { FactGoneEvidence, FactStore, ResourceAnchorFact, Vec3Like } from "@ludensagent/minecraft-3d-memory";
 
 import { formatRelativeBlockOffset, isResourceAnchorBlock, resourceMergeRadius, type ResourceMergeRadius } from "./semantics.ts";
 

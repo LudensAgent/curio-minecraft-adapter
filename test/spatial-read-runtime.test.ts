@@ -3,8 +3,8 @@ import test from "node:test";
 
 import type {
   WorkingSetManager,
-} from "curio-minecraft-3d-memory/storage/sqlite";
-import type { SpatialScope } from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/minecraft-3d-memory/storage/sqlite";
+import type { SpatialScope } from "@ludensagent/cognitive-resources/spatial/contracts";
 
 import {
   readMetricWindow,

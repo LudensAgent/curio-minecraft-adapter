@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
-import type { SpatialFactsPort } from "@ludens/cognitive-resources/spatial";
+import type { SpatialFactsPort } from "@ludensagent/cognitive-resources/spatial";
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { createMinecraftAdapterModule } from "../src/module.ts";

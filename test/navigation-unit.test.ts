@@ -22,7 +22,7 @@ import {
   extendNavigationLimits,
   resolveNavigationLimits,
 } from "../src/navigation/budget.ts";
-import { VoxelMap } from "curio-minecraft-3d-memory";
+import { VoxelMap } from "@ludensagent/minecraft-3d-memory";
 import { landingReached } from "../src/navigation/coordinates.ts";
 import { createMinecraftNavigationRules } from "../src/navigation/rules.ts";
 import {

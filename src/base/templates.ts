@@ -11,7 +11,7 @@
  * they produce a real receipt instead of a guessed failure.
  */
 
-import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
+import type { AdapterEffectDeclaration } from "@ludensagent/execution/contracts";
 
 import type {
   MinecraftActionPort,

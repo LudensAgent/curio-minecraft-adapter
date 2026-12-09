@@ -30,7 +30,7 @@ function rawArgValue(name, fallback) {
   return index === -1 ? fallback : process.argv[index + 1];
 }
 
-const LUDENS_SHA = rawArgValue("--sha", "7e916c04469458b163d3e133f7b5a1b735470aa0");
+const LUDENS_SHA = rawArgValue("--sha", "00f1fabd61af7cf51dd712a7fdd4c8ad1bb68417");
 const DEFAULT_PACKAGES = ["capabilities", "cognitive-resources", "execution", "core", "composition"];
 const requestedPackages = (() => {
   const raw = process.argv.indexOf("--packages");
@@ -50,8 +50,8 @@ function argValue(name, fallback) {
   return index === -1 ? fallback : resolve(process.argv[index + 1]);
 }
 
-const ludensRoot = argValue("--ludens", "E:/LudensAgent/Ludens");
-const outRoot = argValue("--out", "E:/LudensAgent/_b02-contracts-build");
+const ludensRoot = argValue("--ludens", resolve(scriptRoot, "..", "Ludens"));
+const outRoot = argValue("--out", resolve(scriptRoot, "..", "_ludens-contracts-build"));
 
 function isInside(parent, child) {
   const rel = relative(resolve(parent), resolve(child));
@@ -108,7 +108,7 @@ function stripSourceTsSpecifiers(packageDir) {
       }
       if (!entry.name.endsWith(".ts")) continue;
       const text = readFileSync(path, "utf8");
-      const rewritten = text.replace(/(["'])@ludens\/([a-z-]+)\/([^"']+)\.ts\1/g, "$1@ludens/$2/$3$1");
+      const rewritten = text.replace(/(["'])@ludensagent\/([a-z-]+)\/([^"']+)\.ts\1/g, "$1@ludensagent/$2/$3$1");
       if (rewritten !== text) writeFileSync(path, rewritten);
     }
   }
@@ -136,6 +136,8 @@ function writeBuildConfig(packageDir) {
       strict: true,
       skipLibCheck: true,
       verbatimModuleSyntax: true,
+      allowImportingTsExtensions: true,
+      rewriteRelativeImportExtensions: true,
       declaration: true,
       declarationMap: false,
       sourceMap: false,
@@ -163,7 +165,12 @@ function rewriteSpecifiers(packageDir) {
       }
       if (!entry.name.endsWith(".js") && !entry.name.endsWith(".d.ts")) continue;
       const text = readFileSync(path, "utf8");
-      const rewritten = text.replace(/(["'])@ludens\/([a-z-]+)\/([^"']+)\.ts\1/g, "$1@ludens/$2/$3$1");
+      let rewritten = text.replace(/(["'])@ludensagent\/([a-z-]+)\/([^"']+)\.ts\1/g, "$1@ludensagent/$2/$3$1");
+      if (entry.name.endsWith(".d.ts")) {
+        rewritten = rewritten.replace(/(from\s+["']\.\.?\/[^"']+)\.ts(["'])/g, "$1.js$2");
+      } else if (entry.name.endsWith(".js")) {
+        rewritten = rewritten.replace(/(new\s+URL\(\s*["']\.\.?\/[^"']+)\.ts(["'])/g, "$1.js$2");
+      }
       if (rewritten !== text) writeFileSync(path, rewritten);
     }
   }
@@ -194,7 +201,7 @@ function rewriteExports(packageJson) {
 }
 
 function installDependency(packageDir, dependencyDir, name) {
-  const target = join(packageDir, "node_modules", "@ludens", name);
+  const target = join(packageDir, "node_modules", "@ludensagent", name);
   mkdirSync(dirname(target), { recursive: true });
   rmSync(target, { recursive: true, force: true });
   cpSync(dependencyDir, target, {
@@ -214,7 +221,7 @@ for (const name of PACKAGES) {
   const original = JSON.parse(readFileSync(packageJsonPath, "utf8"));
 
   for (const dependency of Object.keys(original.dependencies ?? {})) {
-    if (!dependency.startsWith("@ludens/")) {
+    if (!dependency.startsWith("@ludensagent/")) {
       const extSource = [
         join(scriptRoot, "node_modules", dependency),
         join(ludensRoot, "node_modules", dependency),
@@ -230,10 +237,10 @@ for (const name of PACKAGES) {
     }
     const builtPackage = built.find((entry) => entry.name === dependency);
     if (!builtPackage) throw new Error(`${name} depends on unbuilt ${dependency}`);
-    installDependency(packageDir, builtPackage.dir, dependency.replace("@ludens/", ""));
+    installDependency(packageDir, builtPackage.dir, dependency.replace("@ludensagent/", ""));
   }
 
-  mkdirSync(join(packageDir, "node_modules", "@ludens"), { recursive: true });
+  mkdirSync(join(packageDir, "node_modules", "@ludensagent"), { recursive: true });
   stripSourceTsSpecifiers(packageDir);
   makeSelfExportsResolvable(packageDir, original);
   writeBuildConfig(packageDir);

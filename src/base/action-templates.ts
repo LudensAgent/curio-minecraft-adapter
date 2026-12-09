@@ -7,7 +7,7 @@
  * route, replacement tool or follow-up action.
  */
 
-import type { AdapterEffectDeclaration } from "@ludens/execution/contracts";
+import type { AdapterEffectDeclaration } from "@ludensagent/execution/contracts";
 
 import { DEFLECT_DEFAULT_INTERCEPT_DISTANCE, DEFLECT_MAX_INTERCEPT_DISTANCE } from "../actions/deflect-guard.ts";
 import { validateChatSendMessage } from "../actions/primitives.ts";

@@ -14,12 +14,12 @@ import test from "node:test";
 import {
   createSkillRegistry,
   type RegistryContext,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 import {
   computeFixedDescriptionFingerprint,
   type FixedExecutionNode,
-} from "@ludens/capabilities/resolution/fixed-description";
+} from "@ludensagent/capabilities/resolution/fixed-description";
 
 import {
   applyMinecraftBaseRegistrations,

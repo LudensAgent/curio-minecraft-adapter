@@ -38,7 +38,7 @@ import type {
 import type {
   SpatialFactsContext,
   SpatialScope,
-} from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/cognitive-resources/spatial/contracts";
 import type { MinecraftBlockReadResult, MinecraftEntityPathBarrier } from "../perception/blocks.ts";
 import type {
   MinecraftBlockPosition,

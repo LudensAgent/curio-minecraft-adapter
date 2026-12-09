@@ -13,7 +13,7 @@ import type {
   AdapterOperationStatus,
   BaseImplementationIdentity,
   ExecutionBindingRef,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import type { MinecraftOperationJson } from "./identity.ts";
 

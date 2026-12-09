@@ -8,8 +8,8 @@
 
 import { readFile } from "node:fs/promises";
 
-import type { GameVersionRequirement } from "@ludens/capabilities/contracts";
-import type { BaseRegistration } from "@ludens/capabilities/registry/types";
+import type { GameVersionRequirement } from "@ludensagent/capabilities/contracts";
+import type { BaseRegistration } from "@ludensagent/capabilities/registry/types";
 
 import {
   createMinecraftBaseTemplates,

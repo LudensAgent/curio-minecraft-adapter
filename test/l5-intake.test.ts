@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { WorldIdentity } from "@ludens/cognitive-resources/world/identity";
-import type { WorldObservationBatch } from "@ludens/cognitive-resources/world/observation";
+import type { WorldIdentity } from "@ludensagent/cognitive-resources/world/identity";
+import type { WorldObservationBatch } from "@ludensagent/cognitive-resources/world/observation";
 import type {
   WorldIngestionResult,
   WorldIngestionStatus,
-} from "@ludens/cognitive-resources/world/query";
+} from "@ludensagent/cognitive-resources/world/query";
 
 import type {
   MinecraftObservation,
@@ -24,16 +24,16 @@ const WORLD: WorldIdentity = {
 };
 const SCOPE = { type: "world", worldId: "world-alpha" } as const;
 
-type InMemoryModule = typeof import("@ludens/cognitive-resources/world/in-memory");
-type ProviderModule = typeof import("@ludens/cognitive-resources/world/provider");
+type InMemoryModule = typeof import("@ludensagent/cognitive-resources/world/in-memory");
+type ProviderModule = typeof import("@ludensagent/cognitive-resources/world/provider");
 type IntakeModule = typeof import("../examples/consumer/l5-observation-intake.ts");
 
 let inMemory: InMemoryModule | null = null;
 let worldProvider: ProviderModule | null = null;
 let intake: IntakeModule | null = null;
 try {
-  inMemory = await import("@ludens/cognitive-resources/world/in-memory");
-  worldProvider = await import("@ludens/cognitive-resources/world/provider");
+  inMemory = await import("@ludensagent/cognitive-resources/world/in-memory");
+  worldProvider = await import("@ludensagent/cognitive-resources/world/provider");
   intake = await import("../examples/consumer/l5-observation-intake.ts");
 } catch (error) {
   // The fixed contract artifacts are installed manually. Only a missing

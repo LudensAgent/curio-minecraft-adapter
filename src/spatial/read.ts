@@ -15,12 +15,12 @@ import {
   type Observation,
   type Section,
   type SectionKey,
-} from "curio-minecraft-3d-memory";
-import type { WorkingSetManager } from "curio-minecraft-3d-memory/storage/sqlite";
+} from "@ludensagent/minecraft-3d-memory";
+import type { WorkingSetManager } from "@ludensagent/minecraft-3d-memory/storage/sqlite";
 import type {
   ResourceDiagnostics,
   ResourceIssue,
-} from "@ludens/cognitive-resources/contracts";
+} from "@ludensagent/cognitive-resources/contracts";
 import type {
   SpatialCoverage,
   SpatialCoverageGap,
@@ -32,10 +32,10 @@ import type {
   SpatialReadWindowResult,
   SpatialScope,
   SpatialWindowSnapshot,
-} from "@ludens/cognitive-resources/spatial/contracts";
-import { DomainProviderError } from "@ludens/cognitive-resources/contracts/errors";
+} from "@ludensagent/cognitive-resources/spatial/contracts";
+import { DomainProviderError } from "@ludensagent/cognitive-resources/contracts/errors";
 
-import type { VoxelMap } from "curio-minecraft-3d-memory";
+import type { VoxelMap } from "@ludensagent/minecraft-3d-memory";
 import type { ResolvedSpatialConfig } from "./types.ts";
 
 const SECTION_SIZE = 16;

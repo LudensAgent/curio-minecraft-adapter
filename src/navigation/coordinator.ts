@@ -20,7 +20,7 @@ import type {
 import { REPLACEABLE_BLOCKS } from "../actions/targets.ts";
 import { AIR_BLOCKS, FLUID_BLOCKS, NON_SUPPORT_BLOCKS, heldItemOf, inventorySlotOf } from "../capabilities/observe.ts";
 import { describeNetherPortalOpening } from "../capabilities/portal.ts";
-import type { CollisionShape } from "curio-minecraft-3d-memory";
+import type { CollisionShape } from "@ludensagent/minecraft-3d-memory";
 import { standingTargetSnapshotOptions, type MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import { createHostileApproachWatch, validateStopOnHostileDistance, type HostileApproachWatch } from "../perception/hostile-watch.ts";
 import { blockStateOfSample } from "../spatial/ingest.ts";

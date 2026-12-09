@@ -85,4 +85,4 @@ export type {
   SpatialValidateRefsQuery,
   SpatialValidateRefsResult,
   SpatialWorldBinding,
-} from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/cognitive-resources/spatial/contracts";

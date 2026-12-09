@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
-import { readContractDefinition, validateDataValue } from "@ludens/capabilities/validation/contracts";
+import { readContractDefinition, validateDataValue } from "@ludensagent/capabilities/validation/contracts";
 
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
 

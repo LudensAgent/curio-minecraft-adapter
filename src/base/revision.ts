@@ -8,14 +8,14 @@
 
 import { createHash } from "node:crypto";
 
-import type { SkillRef } from "@ludens/capabilities/contracts";
-import type { BaseSkillDefinitionInput } from "@ludens/capabilities/registry";
-import type { ImplementationBinding } from "@ludens/capabilities/registry/types";
+import type { SkillRef } from "@ludensagent/capabilities/contracts";
+import type { BaseSkillDefinitionInput } from "@ludensagent/capabilities/registry";
+import type { ImplementationBinding } from "@ludensagent/capabilities/registry/types";
 import {
   canonicalizeJson,
   computeContentHash,
-} from "@ludens/capabilities/registry/content-hash";
-import { CANONICALIZATION_VERSION } from "@ludens/capabilities/registry/types";
+} from "@ludensagent/capabilities/registry/content-hash";
+import { CANONICALIZATION_VERSION } from "@ludensagent/capabilities/registry/types";
 
 import type { ParsedMinecraftBaseDeclaration } from "./declaration.ts";
 

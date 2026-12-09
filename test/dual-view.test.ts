@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { GameAdapterPort } from "@ludens/core/extensions";
-import type { BaseImplementationIdentity, SkillAdapterPort } from "@ludens/execution/contracts";
+import type { GameAdapterPort } from "@ludensagent/core/extensions";
+import type { BaseImplementationIdentity, SkillAdapterPort } from "@ludensagent/execution/contracts";
 
 import { createMinecraftAdapter } from "../src/index.ts";
 import {

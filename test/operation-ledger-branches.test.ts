@@ -9,7 +9,7 @@ import test from "node:test";
 import type {
   AdapterEffectDeclaration,
   BaseImplementationIdentity,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import type { MinecraftActionResult } from "../src/actions/types.ts";
 import { createMinecraftOperationLedger } from "../src/operations/ledger.ts";

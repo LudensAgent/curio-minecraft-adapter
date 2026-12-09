@@ -16,7 +16,7 @@ import test from "node:test";
 import type {
   AdapterEffectDeclaration,
   BaseImplementationIdentity,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import type {
   MinecraftActionResult,

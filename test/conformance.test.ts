@@ -21,7 +21,7 @@ import {
   runAdapterConformance,
   type AdapterConformanceHarness,
   type ConformanceOperationCase,
-} from "@ludens/composition/conformance";
+} from "@ludensagent/composition/conformance";
 import type { MinecraftBot } from "../src/index.ts";
 import { createMinecraftAdapterModule } from "../src/module.ts";
 import { block, createActionTransport } from "./fixtures/action-owner.ts";
@@ -162,7 +162,7 @@ test("the Minecraft adapter passes the conformance suite", async () => {
     join(packageRoot, "package.json"),
     `${JSON.stringify(
       {
-        name: "@ludens/minecraft-adapter",
+        name: "@ludensagent/minecraft-adapter",
         version: "0.1.0",
         type: "module",
         exports: { ".": "./src/index.ts" },

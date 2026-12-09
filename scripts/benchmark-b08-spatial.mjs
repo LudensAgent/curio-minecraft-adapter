@@ -16,7 +16,7 @@ import {
   createSpatialCognitionProvider,
   createSpatialFactsBridge,
   SPATIAL_DEFAULT_LIMITS,
-} from "@ludens/cognitive-resources/spatial";
+} from "@ludensagent/cognitive-resources/spatial";
 import { createMinecraftSpatialMemory } from "../dist/spatial/index.js";
 
 const START = 1_700_000_000_000;

@@ -8,8 +8,8 @@
 
 import { readFile } from "node:fs/promises";
 
-import type { KnowledgeExactRef } from "@ludens/cognitive-resources/knowledge/contracts";
-import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
+import type { KnowledgeExactRef } from "@ludensagent/cognitive-resources/knowledge/contracts";
+import { createSqliteKnowledgeProvider } from "@ludensagent/cognitive-resources/knowledge-sqlite";
 
 const [dbPath, refPath] = process.argv.slice(2);
 if (dbPath === undefined || refPath === undefined) {

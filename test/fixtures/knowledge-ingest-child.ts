@@ -7,7 +7,7 @@
 
 import { writeFile } from "node:fs/promises";
 
-import { createSqliteKnowledgeProvider } from "@ludens/cognitive-resources/knowledge-sqlite";
+import { createSqliteKnowledgeProvider } from "@ludensagent/cognitive-resources/knowledge-sqlite";
 
 import { applyKnowledgeAssetPlan } from "../../src/knowledge/index.ts";
 import { loadKnowledgePlan } from "./knowledge-package-plan.ts";

@@ -12,8 +12,8 @@ import {
   type RegistryContext,
   type SkillRegistry,
   type ValidationRecord,
-} from "@ludens/capabilities/registry";
-import { createMemoryRegistryStore } from "@ludens/capabilities/storage/memory-store";
+} from "@ludensagent/capabilities/registry";
+import { createMemoryRegistryStore } from "@ludensagent/capabilities/storage/memory-store";
 
 import {
   applyMinecraftBaseRegistrations,

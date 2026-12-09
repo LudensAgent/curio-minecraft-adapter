@@ -12,8 +12,8 @@
 import type {
   BaseRegistration,
   ImplementationBinding,
-} from "@ludens/capabilities/registry/types";
-import type { BaseImplementationIdentity } from "@ludens/execution/contracts";
+} from "@ludensagent/capabilities/registry/types";
+import type { BaseImplementationIdentity } from "@ludensagent/execution/contracts";
 
 import type { MinecraftBaseActionImplementation } from "../operations/port.ts";
 import {

@@ -13,7 +13,7 @@ import test from "node:test";
 import type {
   AdapterOperationProgress,
   BaseImplementationIdentity,
-} from "@ludens/execution/contracts";
+} from "@ludensagent/execution/contracts";
 
 import type {
   MinecraftActionResult,

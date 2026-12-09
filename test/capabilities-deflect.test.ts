@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readContractDefinition, validateDataValue } from "@ludens/capabilities/validation/contracts";
+import { readContractDefinition, validateDataValue } from "@ludensagent/capabilities/validation/contracts";
 import { readJson } from "./fixtures/base-assets.ts";
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
 import { block, createActionAdapter, createActionTransport, startActionAdapter } from "./fixtures/action-owner.ts";

@@ -5,7 +5,7 @@ import type {
   SpatialChangeBatch,
   SpatialReadWindowQuery,
   SpatialScope,
-} from "@ludens/cognitive-resources/spatial/contracts";
+} from "@ludensagent/cognitive-resources/spatial/contracts";
 
 import { countAnchorLabels } from "../src/spatial/anchor-counts.ts";
 import { createMinecraftSpatialMemory, MinecraftSpatialError } from "../src/spatial/index.ts";

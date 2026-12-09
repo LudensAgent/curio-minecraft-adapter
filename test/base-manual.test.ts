@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { ContractDefinition } from "@ludens/capabilities/validation/contracts";
+import type { ContractDefinition } from "@ludensagent/capabilities/validation/contracts";
 
 import {
   createMinecraftBaseContractResolver,
