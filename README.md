@@ -1,13 +1,14 @@
-# Ludens Minecraft Adapter (`@ludensagent/minecraft-adapter`)
+# Ludens Minecraft Adapter
 
 <p>
+  <a href="https://www.npmjs.com/package/@ludensagent/minecraft-adapter"><img src="https://img.shields.io/npm/v/%40ludensagent%2Fminecraft-adapter.svg" alt="npm @ludensagent/minecraft-adapter"></a>
   <img src="https://img.shields.io/badge/minecraft-Java%201.20.1-62B47A.svg" alt="Minecraft Java 1.20.1">
   <img src="https://img.shields.io/badge/node-%3E%3D24-339933.svg" alt="Node.js 24+">
   <img src="https://img.shields.io/badge/typescript-5.9-3178C6.svg" alt="TypeScript 5.9">
   <img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-4B5563.svg" alt="PolyForm Noncommercial 1.0.0">
 </p>
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [npm (`@ludensagent/minecraft-adapter`)](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)
 
 The Minecraft Java Edition **1.20.1** game adapter (L1) for [Ludens](https://github.com/LudensAgent/Ludens), built on Mineflayer `4.39.0` and `@ludensagent/minecraft-3d-memory@0.11.8`.
 
@@ -40,21 +41,36 @@ Following Ludens' autonomy principles, this adapter provides bounded, verifiable
 | [`examples`](examples) & [`scripts`](scripts) | Consumer integration examples, package build scripts, and live-server E4 harness. |
 | [`test`](test) | Offline unit, contract, navigation, window-transaction, operation-ledger, and spatial test suites. |
 
-## Quick start
+## Install and consume
 
 Requires **Node.js 24+** and **npm 10+**, alongside [Ludens](https://github.com/LudensAgent/Ludens) (`@ludensagent/*`).
 
+Published on npm as [`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter) (current version: `0.1.0`):
+
+```bash
+npm install @ludensagent/minecraft-adapter
+```
+
+To enable persistent 3D spatial memory and voxel navigation, also install the optional peer dependencies:
+
+```bash
+npm install @ludensagent/minecraft-adapter @ludensagent/minecraft-3d-memory@0.11.8 better-sqlite3
+```
+
 ### Option 1: Install via Ludens Setup Wizard (Recommended)
 
-Start Ludens with `npm start` (or `start.bat` / `start.command` / `start.sh`), open the Setup Wizard at `http://127.0.0.1:7777`, and install `@ludensagent/minecraft-adapter` from Step 1 (either from npm or from a local checkout path).
+Start Ludens with `npm start` (or `start.bat` / `start.command` / `start.sh`), open the Setup Wizard at `http://127.0.0.1:7777`, and install `@ludensagent/minecraft-adapter` from Step 1 (directly from npm or from a local checkout path).
 
 ### Option 2: Build locally and link via a static catalog
 
-```sh
+```bash
 git clone https://github.com/LudensAgent/curio-minecraft-adapter.git
 cd curio-minecraft-adapter
-npm install
+npm install --no-audit --no-fund
+node scripts/build-contract-artifacts.mjs --ludens ../Ludens --sha HEAD --out ../_ludens-contracts-build
 npm run build
+npm pack
+# produces ludensagent-minecraft-adapter-0.1.0.tgz
 ```
 
 Then declare the module in a Ludens operator catalog (see `examples/control-plane/adapters.catalog.minecraft.ts` in the Ludens repository):

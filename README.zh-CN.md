@@ -1,13 +1,14 @@
-# Ludens Minecraft 适配器（`@ludensagent/minecraft-adapter`）
+# Ludens Minecraft 适配器
 
 <p>
+  <a href="https://www.npmjs.com/package/@ludensagent/minecraft-adapter"><img src="https://img.shields.io/npm/v/%40ludensagent%2Fminecraft-adapter.svg" alt="npm @ludensagent/minecraft-adapter"></a>
   <img src="https://img.shields.io/badge/minecraft-Java%201.20.1-62B47A.svg" alt="Minecraft Java 1.20.1">
   <img src="https://img.shields.io/badge/node-%3E%3D24-339933.svg" alt="Node.js 24+">
   <img src="https://img.shields.io/badge/typescript-5.9-3178C6.svg" alt="TypeScript 5.9">
   <img src="https://img.shields.io/badge/license-PolyForm--Noncommercial--1.0.0-4B5563.svg" alt="PolyForm Noncommercial 1.0.0">
 </p>
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [npm (`@ludensagent/minecraft-adapter`)](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)
 
 面向 [Ludens](https://github.com/LudensAgent/Ludens) 的 **Minecraft Java 版 1.20.1** 游戏适配器（L1），基于 Mineflayer `4.39.0` 与 `@ludensagent/minecraft-3d-memory@0.11.8` 实现。
 
@@ -40,21 +41,36 @@
 | [`examples`](examples) 与 [`scripts`](scripts) | 消费端集成示例、包构建脚本与真实服务端 E4 验证脚本。 |
 | [`test`](test) | 离线单元测试、契约校验、导航、窗口事务、操作台账与空间记忆测试集。 |
 
-## 快速开始
+## 安装与接入
 
 需要 **Node.js 24+** 与 **npm 10+**，配合 [Ludens](https://github.com/LudensAgent/Ludens)（`@ludensagent/*`）使用。
 
+已发布至 npm：[`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)（当前版本：`0.1.0`）：
+
+```bash
+npm install @ludensagent/minecraft-adapter
+```
+
+如需启用持久化 3D 空间记忆与体素导航，请同时安装可选 peer 依赖：
+
+```bash
+npm install @ludensagent/minecraft-adapter @ludensagent/minecraft-3d-memory@0.11.8 better-sqlite3
+```
+
 ### 方式一：通过 Ludens 安装向导安装（推荐）
 
-在 Ludens 中运行 `npm start`（或双击 `start.bat` / `start.command` / `start.sh`），打开 `http://127.0.0.1:7777` 的安装向导，在第 1 步直接安装 `@ludensagent/minecraft-adapter`（支持 npm 包或本地目录路径）。
+在 Ludens 中运行 `npm start`（或双击 `start.bat` / `start.command` / `start.sh`），打开 `http://127.0.0.1:7777` 的安装向导，在第 1 步直接安装 `@ludensagent/minecraft-adapter`（支持直接从 npm 或本地目录路径安装）。
 
 ### 方式二：本地构建并通过静态目录接入
 
-```sh
+```bash
 git clone https://github.com/LudensAgent/curio-minecraft-adapter.git
 cd curio-minecraft-adapter
-npm install
+npm install --no-audit --no-fund
+node scripts/build-contract-artifacts.mjs --ludens ../Ludens --sha HEAD --out ../_ludens-contracts-build
 npm run build
+npm pack
+# 生成 ludensagent-minecraft-adapter-0.1.0.tgz
 ```
 
 随后在 Ludens 操作者目录文件中声明模块（参考 Ludens 仓库中的 `examples/control-plane/adapters.catalog.minecraft.ts`）：
