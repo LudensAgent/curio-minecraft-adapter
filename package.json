@@ -62,6 +62,7 @@
     "assets/skills",
     "schema/ludens-game-manifest.schema.json",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE",
     "NOTICE"
   ],
