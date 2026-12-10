@@ -43,31 +43,31 @@
 
 ## 安装与接入
 
-需要 **Node.js 24+** 与 **npm 10+**，配合 [Ludens](https://github.com/LudensAgent/Ludens)（`@ludensagent/*`）使用。
+需要 **Node.js 24+** 与 **npm 10+**，并运行在 [Ludens](https://github.com/LudensAgent/Ludens)（`@ludensagent/*`）之中。
 
-已发布至 npm：[`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)（当前版本：`0.1.0`）：
+> **注意**：[`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)（`0.1.0`）是 **Ludens 的游戏适配器插件**，不是独立可运行的机器人程序。单独执行 `npm install @ludensagent/minecraft-adapter` 无法直接启动使用，请在 **Ludens Web 界面中可视化安装并启用**，或将其接入 Ludens 静态目录。
 
-```bash
-npm install @ludensagent/minecraft-adapter
-```
+### 方式一：在 Ludens Web 界面可视化安装（推荐）
 
-如需启用持久化 3D 空间记忆与体素导航，请同时安装可选 peer 依赖：
+1. 启动 [Ludens](https://github.com/LudensAgent/Ludens)（运行 `npm start`，或双击 `start.bat` / `start.command` / `start.sh`），在浏览器打开 `http://127.0.0.1:7777`。
+2. 在**安装向导第 1 步**（或**适配器管理页**）选择 **Minecraft Java 1.20.1**（`@ludensagent/minecraft-adapter`）直接从 npm 安装；如需离线安装，也可选择**本地路径**指向本地源码目录或解压后的 Release 包。
+3. 启用适配器后，即可在 Ludens 中新建 Minecraft Session 并连接你的 Java 1.20.1 服务器。
+
+### 方式二：接入自定义 Ludens 静态目录（进阶）
+
+如果你通过自定义静态目录而非安装向导管理适配器，可在 Ludens 环境中安装该包及可选的 3D 空间记忆 peer 依赖：
 
 ```bash
 npm install @ludensagent/minecraft-adapter @ludensagent/minecraft-3d-memory@0.11.8 better-sqlite3
 ```
 
-### 方式一：通过 Ludens 安装向导安装（推荐）
-
-在 Ludens 中运行 `npm start`（或双击 `start.bat` / `start.command` / `start.sh`），打开 `http://127.0.0.1:7777` 的安装向导，在第 1 步直接安装 `@ludensagent/minecraft-adapter`（支持直接从 npm 或本地目录路径安装）。
-
-### 方式二：本地构建并通过静态目录接入
+或从源码本地构建打包：
 
 ```bash
 git clone https://github.com/LudensAgent/curio-minecraft-adapter.git
 cd curio-minecraft-adapter
 npm install --no-audit --no-fund
-node scripts/build-contract-artifacts.mjs --ludens ../Ludens --sha HEAD --out ../_ludens-contracts-build
+node scripts/build-contract-artifacts.mjs --ludens ../Ludens --sha <ludens-full-sha> --out ../_ludens-contracts-build
 npm run build
 npm pack
 # 生成 ludensagent-minecraft-adapter-0.1.0.tgz

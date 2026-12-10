@@ -43,31 +43,31 @@ Following Ludens' autonomy principles, this adapter provides bounded, verifiable
 
 ## Install and consume
 
-Requires **Node.js 24+** and **npm 10+**, alongside [Ludens](https://github.com/LudensAgent/Ludens) (`@ludensagent/*`).
+Requires **Node.js 24+** and **npm 10+**, running inside [Ludens](https://github.com/LudensAgent/Ludens) (`@ludensagent/*`).
 
-Published on npm as [`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter) (current version: `0.1.0`):
+> **Note:** [`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter) (v`0.1.0`) is a **Ludens game adapter plugin**, not a standalone CLI or runnable bot. Running `npm install @ludensagent/minecraft-adapter` on its own will not start an agent — install and enable it visually inside **Ludens**, or wire it into a Ludens operator catalog.
 
-```bash
-npm install @ludensagent/minecraft-adapter
-```
+### Option 1: Visual install in Ludens Web UI (Recommended)
 
-To enable persistent 3D spatial memory and voxel navigation, also install the optional peer dependencies:
+1. Start [Ludens](https://github.com/LudensAgent/Ludens) with `npm start` (or `start.bat` / `start.command` / `start.sh`) and open `http://127.0.0.1:7777`.
+2. In **Step 1 of the Setup Wizard** (or on the **Adapters** page), install **Minecraft Java 1.20.1** (`@ludensagent/minecraft-adapter`) directly from npm — or choose **Local Path** to install from a local checkout / extracted release tarball.
+3. Enable the adapter and create a Minecraft Session with your Java 1.20.1 server connection details.
+
+### Option 2: Link into a custom Ludens catalog (Advanced)
+
+If you maintain a custom Ludens catalog instead of using the Setup Wizard, install the package (plus optional 3D spatial memory peers) into your Ludens environment:
 
 ```bash
 npm install @ludensagent/minecraft-adapter @ludensagent/minecraft-3d-memory@0.11.8 better-sqlite3
 ```
 
-### Option 1: Install via Ludens Setup Wizard (Recommended)
-
-Start Ludens with `npm start` (or `start.bat` / `start.command` / `start.sh`), open the Setup Wizard at `http://127.0.0.1:7777`, and install `@ludensagent/minecraft-adapter` from Step 1 (directly from npm or from a local checkout path).
-
-### Option 2: Build locally and link via a static catalog
+Or build a local tarball from source:
 
 ```bash
 git clone https://github.com/LudensAgent/curio-minecraft-adapter.git
 cd curio-minecraft-adapter
 npm install --no-audit --no-fund
-node scripts/build-contract-artifacts.mjs --ludens ../Ludens --sha HEAD --out ../_ludens-contracts-build
+node scripts/build-contract-artifacts.mjs --ludens ../Ludens --sha <ludens-full-sha> --out ../_ludens-contracts-build
 npm run build
 npm pack
 # produces ludensagent-minecraft-adapter-0.1.0.tgz
