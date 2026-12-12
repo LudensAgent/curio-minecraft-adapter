@@ -232,6 +232,66 @@ test("Java 1.20.1 knowledge describes piglin bartering and merchant trading boun
   }
 });
 
+test("Java 1.20.1 knowledge documents wool/bed re-dyeing and white_dye crafting without strategy text", async () => {
+  const cases = [
+    {
+      assetId: "animal-husbandry",
+      sectionId: "wool",
+      aliases: ["染料", "染色", "白色染料", "white_dye", "dye", "bone_meal"],
+      facts: [
+        [
+          "any colored wool can be re-dyed in 2x2 grid including back to white_wool",
+          /Java 1\.20\.1[\s\S]*任意颜色羊毛（`\*_wool`）[\s\S]*`2×2`[\s\S]*`white_dye`[\s\S]*`white_wool`/,
+        ],
+        [
+          "white_dye comes from bone_meal or lily_of_the_valley",
+          /`white_dye`[\s\S]*`bone_meal`[\s\S]*`bone`[\s\S]*`lily_of_the_valley`/,
+        ],
+        [
+          "carpets and beds also support re-dyeing in 1.20.1",
+          /`\*_carpet`[\s\S]*`\*_bed`[\s\S]*重新染色/,
+        ],
+      ] as const,
+    },
+    {
+      assetId: "beds-and-sleep",
+      sectionId: "sleep-conditions",
+      aliases: ["染料", "染色", "白色染料", "white_dye", "dye", "bone_meal"],
+      facts: [
+        [
+          "any colored wool can be re-dyed with a different dye including white_dye",
+          /任意颜色羊毛[\s\S]*`2×2`[\s\S]*`white_dye`[\s\S]*`white_wool`/,
+        ],
+        [
+          "white_dye crafted from bone_meal or lily_of_the_valley",
+          /`white_dye`[\s\S]*`bone_meal`[\s\S]*`lily_of_the_valley`/,
+        ],
+      ] as const,
+    },
+  ];
+
+  for (const { assetId, sectionId, aliases, facts } of cases) {
+    const plan = await loadKnowledgePlan({ onlyAssetId: assetId });
+    const entry = plan.entries[0];
+    assert.ok(entry, assetId);
+    assert.deepEqual(entry.input.applicability, { gameVersion: "1.20.1", edition: "java" }, assetId);
+
+    const sections = entry.input.content.split(/\n(?=## )/);
+    const section = sections.find((part) => part.startsWith(`## ${sectionId} |`));
+    assert.ok(section, `${assetId}#${sectionId}`);
+    for (const [label, pattern] of facts) {
+      assert.match(section, pattern, `${assetId}#${sectionId}: ${label}`);
+    }
+    assert.doesNotMatch(section, /建议|推荐|优先选择|最佳路线|攻略|战术|准备清单/, `${assetId}: strategy text`);
+
+    const searchTerms = sections.find((part) => part.startsWith("## Search terms\n"));
+    const terms = searchTerms?.split("\n")[1]?.split(" · ");
+    for (const alias of aliases) {
+      assert.ok(terms?.includes(alias), `${assetId}: missing search alias ${alias}`);
+    }
+  }
+});
+
 test("Java 1.20.1 knowledge documents objective biome passive-mob, spider/string, and fishing rules without strategy text", async () => {
   const plan = await loadKnowledgePlan({ onlyAssetId: "overworld-biomes-mobs-and-food" });
   const entry = plan.entries[0];

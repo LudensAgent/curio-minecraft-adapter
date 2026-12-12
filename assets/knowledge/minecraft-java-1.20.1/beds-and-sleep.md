@@ -10,11 +10,11 @@
 | Reviewed | 2026-10-28 |
 
 ## Search terms
-床、睡眠与重生点 · 床 · 睡觉 · 睡眠 · 过夜 · 重生点 · 白天 · 雷暴 · 羊毛 · 白羊毛 · 线 · bed · sleep · respawn · wool · white_wool · string · 眠与 · 与重 · 重生 · 生点
+床、睡眠与重生点 · 床 · 睡觉 · 睡眠 · 过夜 · 重生点 · 白天 · 雷暴 · 羊毛 · 白羊毛 · 染料 · 染色 · 白色染料 · 骨粉 · 线 · bed · sleep · respawn · wool · white_wool · dye · white_dye · bone_meal · string · 眠与 · 与重 · 重生 · 生点
 
 ## sleep-conditions | 什么情况下能睡
 
-原版床由 `3` 块同色羊毛与 `3` 块任意木板在工作台合成；除来自羊外，`4` 根线（`string`）可在 `2×2` 合成网格合成为 `1` 块白色羊毛（`white_wool`，见[羊毛与线](knowledge:animal-husbandry#wool)）。原版主世界的床可在夜间或雷暴时用于睡眠。普通白天无法入睡；床太远、被占用或附近有阻止睡眠的怪物，也会让尝试失败。墙能挡住怪物，不一定能解除游戏对附近怪物的睡眠检查。下界与末地可以放置床，但尝试睡眠会爆炸。[床的条件](https://minecraft.wiki/w/Bed)、[下界的床](https://www.minecraft.net/en-us/article/nightmares-nether)。
+原版床由 `3` 块同色羊毛与 `3` 块任意木板在工作台合成；Java 1.20.1 中，除来自羊或 `4` 根线（`string`）在 `2×2` 网格合成为 `1` 块 `white_wool` 外，任意颜色羊毛还可在 `2×2` 无序合成网格中与任意不同色染料重新染色（包括用 `white_dye` 将有色羊毛染回 `white_wool`，而 `1` 个 `white_dye` 可由 `1` 个 `bone_meal` 或 `1` 朵 `lily_of_the_valley` 合成，详见[羊毛与染色](knowledge:animal-husbandry#wool)）。原版主世界的床可在夜间或雷暴时用于睡眠。普通白天无法入睡；床太远、被占用或附近有阻止睡眠的怪物，也会让尝试失败。墙能挡住怪物，不一定能解除游戏对附近怪物的睡眠检查。下界与末地可以放置床，但尝试睡眠会爆炸。[床的条件](https://minecraft.wiki/w/Bed)、[下界的床](https://www.minecraft.net/en-us/article/nightmares-nether)。
 
 ## respawn | 设置重生点与保留可用空间
 
