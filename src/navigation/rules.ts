@@ -62,7 +62,18 @@ export const PORTAL_BLOCKS: ReadonlySet<string> = new Set([
 ]);
 export const PORTAL_UNSUPPORTED_DETAIL_PREFIX =
   "land movement does not enter portal block ";
-const CLIMBABLE = new Set(["ladder", "vine", "scaffolding"]);
+/** Minecraft Java 1.20.1 `#minecraft:climbable` blocks that can suspend a body. */
+export const CLIMBABLE_BLOCK_NAMES: ReadonlySet<string> = new Set([
+  "ladder",
+  "vine",
+  "cave_vines",
+  "cave_vines_plant",
+  "twisting_vines",
+  "twisting_vines_plant",
+  "weeping_vines",
+  "weeping_vines_plant",
+  "scaffolding",
+]);
 
 interface BlockLike {
   readonly shapes?: readonly (readonly number[])[];
@@ -88,23 +99,55 @@ function blocks(): BlockFactory {
 }
 
 function normalizedName(name: string): string {
-  return name.replace(/^minecraft:/, "");
+  return name.charCodeAt(0) === 109 && name.startsWith("minecraft:") ? name.slice(10) : name;
 }
 
 function stateKey(name: string, properties: Record<string, string>): string {
+  let firstKey: string | undefined;
+  let count = 0;
+  for (const key in properties) {
+    if (!Object.prototype.hasOwnProperty.call(properties, key)) continue;
+    count += 1;
+    if (count === 1) {
+      firstKey = key;
+    } else {
+      break;
+    }
+  }
+  if (count === 0) return `${name}|`;
+  if (count === 1 && firstKey !== undefined) {
+    return `${name}|${firstKey}=${String(properties[firstKey])}`;
+  }
   const entries = Object.keys(properties)
-    .sort((a, b) => a.localeCompare(b))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
     .map((key) => `${key}=${String(properties[key])}`);
   return `${name}|${entries.join(",")}`;
 }
 
-function shapeOf(name: string, properties: Record<string, string>): CollisionShape | null {
-  const normalized = normalizedName(name);
+function hasOwnProperties(properties: Record<string, string>): boolean {
+  for (const key in properties) {
+    if (Object.prototype.hasOwnProperty.call(properties, key)) return true;
+  }
+  return false;
+}
+
+function shapeOfNormalized(
+  normalized: string,
+  properties: Record<string, string>
+): CollisionShape | null {
   if (AIR.has(normalized) || LIQUIDS.has(normalized)) return EMPTY;
   if (PORTAL_BLOCKS.has(normalized)) return null;
-  const key = stateKey(normalized, properties);
+  const emptyProps = !hasOwnProperties(properties);
+  if (emptyProps) {
+    const simpleHit = simpleShapeCache.get(normalized);
+    if (simpleHit !== undefined) return simpleHit;
+  }
+  const key = emptyProps ? `${normalized}|` : stateKey(normalized, properties);
   const cached = shapeCache.get(key);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    if (emptyProps) simpleShapeCache.set(normalized, cached);
+    return cached;
+  }
   let block: BlockLike;
   try {
     const defaults: Record<string, string> | undefined = normalized.endsWith("_fence")
@@ -117,16 +160,15 @@ function shapeOf(name: string, properties: Record<string, string>): CollisionSha
     block = blocks().fromProperties(normalized, { ...defaults, ...properties }, 0);
   } catch {
     shapeCache.set(key, null);
+    if (emptyProps) simpleShapeCache.set(normalized, null);
     return null;
   }
   const raw = Array.isArray(block.shapes) ? block.shapes : null;
   if (raw === null) {
-    if (block.boundingBox === "empty") {
-      shapeCache.set(key, EMPTY);
-      return EMPTY;
-    }
-    shapeCache.set(key, null);
-    return null;
+    const resolved = block.boundingBox === "empty" ? EMPTY : null;
+    shapeCache.set(key, resolved);
+    if (emptyProps) simpleShapeCache.set(normalized, resolved);
+    return resolved;
   }
   const boxes = raw.filter(
     (shape): shape is readonly number[] =>
@@ -136,6 +178,7 @@ function shapeOf(name: string, properties: Record<string, string>): CollisionSha
   );
   if (boxes.length === 0) {
     shapeCache.set(key, EMPTY);
+    if (emptyProps) simpleShapeCache.set(normalized, EMPTY);
     return EMPTY;
   }
   const mapped = boxes.map((box) =>
@@ -174,16 +217,50 @@ function shapeOf(name: string, properties: Record<string, string>): CollisionSha
           ),
         });
   shapeCache.set(key, shape);
+  if (emptyProps) simpleShapeCache.set(normalized, shape);
   return shape;
 }
 
+const simpleShapeCache = new Map<string, CollisionShape | null>();
 const shapeCache = new Map<string, CollisionShape | null>();
 const protrudingBoxCache = new WeakMap<CollisionShape, readonly UnitBox[]>();
-const projectedEmptyShapeCache = new WeakMap<CollisionShape, CollisionShape>();
+const projectedEmptyResolutionCache = new WeakMap<CollisionShape, ShapeResolution>();
+const coversLowerHalfCache = new WeakMap<CollisionShape, boolean>([
+  [EMPTY, false],
+  [FULL_CUBE, true],
+]);
+const EMPTY_SHAPE_RESOLUTION: ShapeResolution = Object.freeze({
+  kind: "shape" as const,
+  shape: EMPTY,
+});
+const FULL_CUBE_SHAPE_RESOLUTION: ShapeResolution = Object.freeze({
+  kind: "shape" as const,
+  shape: FULL_CUBE,
+});
+const shapeResolutionCache = new WeakMap<CollisionShape, ShapeResolution>([
+  [EMPTY, EMPTY_SHAPE_RESOLUTION],
+  [FULL_CUBE, FULL_CUBE_SHAPE_RESOLUTION],
+]);
 const EMPTY_PROTRUDING_BOXES: readonly UnitBox[] = Object.freeze([]);
+const EMPTY_CLIMB_REGIONS: ClimbRegionResolution = Object.freeze({
+  kind: "regions" as const,
+  regions: Object.freeze([]),
+});
+
+function shapeResolutionOf(shape: CollisionShape): ShapeResolution {
+  if (shape === FULL_CUBE) return FULL_CUBE_SHAPE_RESOLUTION;
+  if (shape === EMPTY) return EMPTY_SHAPE_RESOLUTION;
+  let cached = shapeResolutionCache.get(shape);
+  if (cached === undefined) {
+    cached = Object.freeze({ kind: "shape" as const, shape });
+    shapeResolutionCache.set(shape, cached);
+  }
+  return cached;
+}
 
 /** Collision boxes expressed in the space of the cell directly above their block. */
 export function protrudingBoxesOf(shape: CollisionShape): readonly UnitBox[] {
+  if (shape === FULL_CUBE || shape === EMPTY) return EMPTY_PROTRUDING_BOXES;
   const cached = protrudingBoxCache.get(shape);
   if (cached !== undefined) return cached;
   const boxes = shape.boxes.filter(box => box.maxY > 1).map(box => Object.freeze({
@@ -206,11 +283,15 @@ export function protrudingBoxesOf(shape: CollisionShape): readonly UnitBox[] {
  * projection from y - 1 without needing to read the block below.
  */
 function coversLowerHalf(shape: CollisionShape): boolean {
-  return shape === FULL_CUBE || shape.boxes.some(box =>
+  const cached = coversLowerHalfCache.get(shape);
+  if (cached !== undefined) return cached;
+  const result = shape.boxes.some(box =>
     box.minX <= 0 && box.maxX >= 1 &&
     box.minZ <= 0 && box.maxZ >= 1 &&
     box.minY <= 0 && box.maxY >= 0.5
   );
+  coversLowerHalfCache.set(shape, result);
+  return result;
 }
 
 /** Support faces expressed in the space of the cell directly above their block. */
@@ -242,7 +323,7 @@ export const minecraftCollisionShapeProvider: CollisionShapeProvider = Object.fr
       });
     }
     const normalized = normalizedName(state.name);
-    const shape = shapeOf(state.name, state.properties);
+    const shape = shapeOfNormalized(normalized, state.properties);
     if (shape === null) {
       return Object.freeze({
         kind: "unsupported_shape" as const,
@@ -252,23 +333,30 @@ export const minecraftCollisionShapeProvider: CollisionShapeProvider = Object.fr
           : `cannot resolve a 1.20.1 collision shape for ${state.name}`,
       });
     }
+    if (shape === FULL_CUBE) return FULL_CUBE_SHAPE_RESOLUTION;
     if (!coversLowerHalf(shape)) {
       const below = read.cell(cell.x, cell.y - 1, cell.z);
       if (below.kind === "observed") {
-        const belowShape = shapeOf(below.state.name, below.state.properties);
-        if (belowShape !== null) {
+        const belowShape = shapeOfNormalized(
+          normalizedName(below.state.name),
+          below.state.properties
+        );
+        if (belowShape !== null && belowShape !== FULL_CUBE && belowShape !== EMPTY) {
           const protruding = protrudingBoxesOf(belowShape);
           if (protruding.length > 0) {
             if (shape === EMPTY) {
-              let projected = projectedEmptyShapeCache.get(belowShape);
+              let projected = projectedEmptyResolutionCache.get(belowShape);
               if (projected === undefined) {
                 projected = Object.freeze({
-                  boxes: protruding,
-                  supportFaces: EMPTY.supportFaces,
+                  kind: "shape" as const,
+                  shape: Object.freeze({
+                    boxes: protruding,
+                    supportFaces: EMPTY.supportFaces,
+                  }),
                 });
-                projectedEmptyShapeCache.set(belowShape, projected);
+                projectedEmptyResolutionCache.set(belowShape, projected);
               }
-              return Object.freeze({ kind: "shape" as const, shape: projected });
+              return projected;
             }
             return Object.freeze({
               kind: "shape" as const,
@@ -281,7 +369,7 @@ export const minecraftCollisionShapeProvider: CollisionShapeProvider = Object.fr
         }
       }
     }
-    return Object.freeze({ kind: "shape" as const, shape });
+    return shapeResolutionOf(shape);
   },
 });
 
@@ -343,8 +431,8 @@ export const minecraftClimbProvider: ClimbRegionProvider = Object.freeze({
         detail: "climbing accepts only a 0.6 x 1.8 standing body",
       });
     }
-    if (!CLIMBABLE.has(normalizedName(input.state.name))) {
-      return Object.freeze({ kind: "regions" as const, regions: Object.freeze([]) });
+    if (!CLIMBABLE_BLOCK_NAMES.has(normalizedName(input.state.name))) {
+      return EMPTY_CLIMB_REGIONS;
     }
     return Object.freeze({
       kind: "regions" as const,

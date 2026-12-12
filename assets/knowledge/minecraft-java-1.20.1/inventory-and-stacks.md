@@ -10,7 +10,7 @@
 | Reviewed | 2026-10-29 |
 
 ## Search terms
-物品栏、槽位与堆叠 · 背包 · 物品栏 · 空格 · 空位 · 槽位 · 堆叠 · 叠加 · 叠放 · 一组 · 物品数量 · inventory · slot · stack · stack size · 拾取 · 捡起 · 自动拾取 · 丢弃 · 扔掉 · 掉落物 · pickup · drop · item entity · 物品 · 品栏 · 位与 · 与堆 · 品数 · 数量 · 自动 · 动拾 · 掉落 · 落物
+物品栏、槽位与堆叠 · 背包 · 物品栏 · 空格 · 空位 · 槽位 · 堆叠 · 叠加 · 叠放 · 一组 · 物品数量 · 矿块 · 储存块 · 压缩 · inventory · slot · stack · stack size · coal_block · iron_block · raw_iron_block · gold_block · diamond_block · redstone_block · lapis_block · hay_block · bone_block · 拾取 · 捡起 · 自动拾取 · 丢弃 · 扔掉 · 掉落物 · pickup · drop · item entity · 物品 · 品栏 · 位与 · 与堆 · 品数 · 数量 · 自动 · 动拾 · 掉落 · 落物
 
 ## slots | 物品栏的槽位
 
@@ -18,7 +18,9 @@
 
 ## stacking | 一格能放多少物品：堆叠上限与剩余空间
 
-同种且数据相同的可堆叠物品可以放在同一槽位，直到达到该物品每叠上限。多数物品上限为 64，例如粗铁和铁锭；空桶和末影珍珠上限为 16，工具、盔甲和装满的桶通常不能堆叠。四个空槽位理论上可容纳 256 个普通粗铁或铁锭；已有未满的兼容物品堆也可能继续容纳物品，因此没有空槽位并不必然意味着同种物品完全放不下。同名物品的数据不同，例如自定义名称或其他物品数据不同时，不能仅凭名称认为它们可以合并。[物品](https://minecraft.wiki/w/Item)、[粗铁](https://minecraft.wiki/w/Raw_Iron)、[铁锭](https://minecraft.wiki/w/Iron_Ingot)。
+同种且数据相同的可堆叠物品可以放在同一槽位，直到达到该物品每叠上限。多数物品上限为 64，例如粗铁和铁锭；空桶和末影珍珠上限为 16，工具、盔甲和装满的桶通常不能堆叠。四个空槽位理论上可容纳 256 个普通粗铁或铁锭；已有未满的兼容物品堆也可能继续容纳物品，因此没有空槽位并不必然意味着同种物品完全放不下。同名物品的数据不同，例如自定义名称或其他物品数据不同时，不能仅凭名称认为它们可以合并。
+
+**储存块（`9↔1` 压缩与还原）**：Java 1.20.1 中，多种常见资源支持在 `3×3` 工作台以 `9` 个合成 `1` 个可堆叠至 `64` 的储存块，并在 `2×2` 网格无损拆回 `9` 个原物品（单格容量等效扩大 `9` 倍至 `576` 个原物品），包括 `coal_block`、`iron_block`、`raw_iron_block`、`gold_block`、`raw_gold_block`、`copper_block`、`raw_copper_block`、`redstone_block`、`lapis_block`、`diamond_block`、`emerald_block`、`bone_block` 与 `hay_block`（其中 `1` 块 `coal_block` 作燃料可烧炼 `80` 件物品，高于 `9` 块散煤合计的 `72` 件；`raw_*_block` 不可直接放进熔炉冶炼，需拆回粗矿后烧炼）。[物品](https://minecraft.wiki/w/Item)、[粗铁](https://minecraft.wiki/w/Raw_Iron)、[铁锭](https://minecraft.wiki/w/Iron_Ingot)。
 
 ## pickup | 物品实体的拾取与丢弃
 

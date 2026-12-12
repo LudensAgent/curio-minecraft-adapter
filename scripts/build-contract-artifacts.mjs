@@ -30,7 +30,7 @@ function rawArgValue(name, fallback) {
   return index === -1 ? fallback : process.argv[index + 1];
 }
 
-const LUDENS_SHA = rawArgValue("--sha", "00f1fabd61af7cf51dd712a7fdd4c8ad1bb68417");
+const LUDENS_SHA = rawArgValue("--sha", "96afdea49e40a6542909225a96db9ce23699ddf2");
 const DEFAULT_PACKAGES = ["capabilities", "cognitive-resources", "execution", "core", "composition"];
 const requestedPackages = (() => {
   const raw = process.argv.indexOf("--packages");

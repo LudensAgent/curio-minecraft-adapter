@@ -33,6 +33,7 @@ export const MINECRAFT_EVENT_TYPES = Object.freeze([
   "entity.approached",
   "entity.fuse",
   "world.explosion",
+  "world.hazard_exposed",
   "player.health_changed",
   "player.hurt",
   "player.equipment_broken",
@@ -144,6 +145,17 @@ export type MinecraftEventFacts =
       readonly affectedBlockCount: number;
       /** Up to 64 integer block coordinates reported by the packet. */
       readonly affectedBlocks?: readonly MinecraftBlockPosition[];
+    }
+  | {
+      readonly type: "world.hazard_exposed";
+      readonly blockName: "lava" | "water";
+      readonly isSource: boolean;
+      readonly position: MinecraftBlockPosition;
+      readonly breachPosition: MinecraftBlockPosition;
+      readonly dy: number;
+      readonly canFlowTowardPlayer: boolean;
+      readonly adjacentSameFluidCount: number;
+      readonly distance: number;
     }
   | {
       readonly type: "player.health_changed";
@@ -370,6 +382,29 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
               Number.isSafeInteger(block.z)
             )))
       );
+    case "world.hazard_exposed":
+      return (
+        (value.blockName === "lava" || value.blockName === "water") &&
+        typeof value.isSource === "boolean" &&
+        isFiniteVec3(value.position) &&
+        Number.isSafeInteger(value.position.x) &&
+        Number.isSafeInteger(value.position.y) &&
+        Number.isSafeInteger(value.position.z) &&
+        isFiniteVec3(value.breachPosition) &&
+        Number.isSafeInteger(value.breachPosition.x) &&
+        Number.isSafeInteger(value.breachPosition.y) &&
+        Number.isSafeInteger(value.breachPosition.z) &&
+        typeof value.dy === "number" &&
+        Number.isSafeInteger(value.dy) &&
+        typeof value.canFlowTowardPlayer === "boolean" &&
+        typeof value.adjacentSameFluidCount === "number" &&
+        Number.isSafeInteger(value.adjacentSameFluidCount) &&
+        value.adjacentSameFluidCount >= 0 &&
+        value.adjacentSameFluidCount <= 6 &&
+        typeof value.distance === "number" &&
+        Number.isFinite(value.distance) &&
+        value.distance >= 0
+      );
     case "player.health_changed":
       return (
         isNullableFinite(value.health) &&
@@ -468,6 +503,7 @@ const EVENT_URGENCY: Readonly<Record<MinecraftEventType, EventUrgency>> = Object
   "entity.approached": "high",
   "entity.fuse": "high",
   "world.explosion": "normal",
+  "world.hazard_exposed": "normal",
   "player.health_changed": "normal",
   "player.hurt": "high",
   "player.equipment_broken": "normal",
@@ -520,6 +556,26 @@ function isHealthDecrease(
   );
 }
 
+function isHealthIncrease(
+  facts: Extract<MinecraftEventFacts, { readonly type: "player.health_changed" }>
+): boolean {
+  return (
+    facts.health !== null &&
+    facts.previousHealth !== null &&
+    facts.health > facts.previousHealth
+  );
+}
+
+function isFoodChange(
+  facts: Extract<MinecraftEventFacts, { readonly type: "player.health_changed" }>
+): boolean {
+  return (
+    facts.food !== null &&
+    facts.previousFood !== null &&
+    facts.food !== facts.previousFood
+  );
+}
+
 function isLowOxygenDrop(
   facts: Extract<MinecraftEventFacts, { readonly type: "player.health_changed" }>
 ): boolean {
@@ -532,6 +588,28 @@ function isLowOxygenDrop(
       facts.oxygen < facts.previousOxygen)
   );
 }
+
+const CLOSE_MELEE_HOSTILE_URGENT_DISTANCE = 8;
+
+const RANGED_OR_EXPLOSIVE_HOSTILES: ReadonlySet<string> = new Set([
+  "blaze",
+  "bogged",
+  "breeze",
+  "creeper",
+  "drowned",
+  "elder_guardian",
+  "evoker",
+  "ghast",
+  "guardian",
+  "illusioner",
+  "piglin",
+  "pillager",
+  "shulker",
+  "skeleton",
+  "stray",
+  "witch",
+  "wither",
+]);
 
 const MOB_FLAGS_METADATA_INDEX = 15;
 const MOB_FLAG_AGGRESSIVE = 0x04;
@@ -560,15 +638,16 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
       return "normal";
     }
     if (facts.entityType === "hostile") {
-      if (
-        facts.entityName?.replace(/^minecraft:/, "") === "zombified_piglin" &&
-        facts.aggressive !== true
-      ) {
+      const mobName = facts.entityName?.replace(/^minecraft:/, "") ?? null;
+      if (mobName === "zombified_piglin" && facts.aggressive !== true) {
         // Zombified piglins are neutral until provoked; keep the observation
         // at normal/passive urgency unless aggressive metadata is observed.
         return "normal";
       }
-      return "high";
+      if (mobName !== null && RANGED_OR_EXPLOSIVE_HOSTILES.has(mobName)) {
+        return "high";
+      }
+      return facts.distance <= CLOSE_MELEE_HOSTILE_URGENT_DISTANCE ? "high" : "normal";
     }
     return facts.entityType === "player" ? "normal" : "low";
   }
@@ -584,7 +663,7 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
     }
   }
   if (facts.type === "player.health_changed") {
-    const { health, previousHealth, oxygen } = facts;
+    const { health, previousHealth, food, previousFood, oxygen } = facts;
     if (health !== null && previousHealth !== null && health !== previousHealth) {
       if (health > previousHealth) return isLowOxygenDrop(facts) ? "high" : "low";
       if ((oxygen != null && oxygen <= 6) || health <= 6) {
@@ -596,9 +675,17 @@ function urgencyOf(facts: MinecraftEventFacts): EventUrgency {
       return "normal";
     }
     if (isLowOxygenDrop(facts)) return "high";
+    if (food !== null && previousFood !== null && food !== previousFood) {
+      if (food < previousFood && food <= 6) return "high";
+      if (previousFood >= 18 && food < 18) return "normal";
+      return "low";
+    }
   }
   if (facts.type === "world.explosion" && facts.distance !== null && facts.distance <= 16) {
     return "high";
+  }
+  if (facts.type === "world.hazard_exposed") {
+    return facts.blockName === "lava" && facts.canFlowTowardPlayer ? "high" : "normal";
   }
   return EVENT_URGENCY[facts.type];
 }
@@ -610,9 +697,14 @@ function coalesceKeyOf(facts: MinecraftEventFacts): string | undefined {
   if (facts.type === "entity.fuse") {
     return `entity.fuse:${facts.entityId ?? "sound"}`;
   }
+  if (facts.type === "world.hazard_exposed") {
+    return `world.hazard_exposed:${facts.blockName}:${facts.position.x},${facts.position.y},${facts.position.z}`;
+  }
   if (facts.type === "player.health_changed") {
     if (isHealthDecrease(facts)) return "player.health_decreased";
     if (isLowOxygenDrop(facts)) return "player.oxygen_low";
+    if (isHealthIncrease(facts)) return "player.health_increased";
+    if (isFoodChange(facts)) return "player.food_changed";
   }
   return undefined;
 }
@@ -764,6 +856,11 @@ function summaryOf(facts: MinecraftEventFacts): string {
       const distance =
         facts.distance === null ? "" : ` (${facts.distance.toFixed(1)} blocks away)`;
       return `explosion at (${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)})${distance} affected ${facts.affectedBlockCount} block(s)`;
+    }
+    case "world.hazard_exposed": {
+      const { position: pos, breachPosition: breach } = facts;
+      const form = facts.isSource ? "source" : "flowing";
+      return `newly exposed ${facts.blockName} ${form} at (${pos.x},${pos.y},${pos.z}) via breach (${breach.x},${breach.y},${breach.z}) (dy=${facts.dy}, dist=${facts.distance.toFixed(1)}m, canFlowTowardPlayer=${facts.canFlowTowardPlayer}, adjacentSameFluidCount=${facts.adjacentSameFluidCount})`;
     }
     case "player.health_changed": {
       if (

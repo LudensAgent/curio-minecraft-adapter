@@ -99,6 +99,7 @@ export async function shootEntity(
   let ammoNow: number | null = null;
   let targetRemoved = false;
   let lastTargetName: string | null = null;
+  let lastTargetUuid: string | null = null;
   let lastTargetPosition: MinecraftCapabilityVec3 | null = null;
 
   const finish = (
@@ -250,6 +251,16 @@ export async function shootEntity(
           snapshot.capturedAt
         );
         if (cleanup !== undefined) void cleanup.catch(() => {});
+      } else {
+        const mobCleanup = deps.spatial?.markTrackedMobGone?.(
+          snapshot.dimension,
+          {
+            ...(lastTargetUuid === null ? {} : { uuid: lastTargetUuid }),
+            entityId: String(request.entityId),
+          },
+          snapshot.capturedAt
+        );
+        if (mobCleanup !== undefined) void mobCleanup.catch(() => {});
       }
       return finish("completed", "target_removed");
     }
@@ -268,6 +279,7 @@ export async function shootEntity(
     if (entity?.position != null) {
       const normalizedTargetName = (entity.name ?? entity.type)?.toLowerCase().replace(/^minecraft:/, "");
       lastTargetName = normalizedTargetName ?? null;
+      if (entity.uuid !== undefined) lastTargetUuid = entity.uuid;
       lastTargetPosition = { ...entity.position };
       if (expectedName !== undefined && normalizedTargetName !== expectedName) {
         return blocked("target_mismatch");

@@ -333,6 +333,8 @@ export const BASE_VALID_INPUTS: Readonly<
   },
   "minecraft-mineflayer/base/dismount": {
     timeoutMs: 1_000,
+    recover: false,
+    recoverTimeoutMs: 4_000,
   },
   "minecraft-mineflayer/base/chat_send": { message: "hello team" },
   "minecraft-mineflayer/base/respawn": {
@@ -343,6 +345,12 @@ export const BASE_VALID_INPUTS: Readonly<
     arrivalRadius: 1,
     maxDurationMs: 2_000,
     maxActions: 4,
+  },
+  "minecraft-mineflayer/base/place_vehicle": {
+    item: "oak_boat",
+    inventorySlot: 0,
+    target: { ...CELL, expectedBlock: "water" },
+    timeoutMs: 2_000,
   },
   "minecraft-mineflayer/base/mount_vehicle": {
     entityId: "minecraft:entity:3",

@@ -363,3 +363,35 @@ test("build.apply_batch front-loads intra-batch self-occlusion within the 300-ch
     assert.equal(result.completedCount, 2);
   }
 });
+
+test("build.apply_batch tracks alternating mine tool and pinned place swaps without false displacement", async (t) => {
+  for (const { label, toolSlot } of [
+    { label: "unpinned tool in main inventory swaps with hotbar-pinned place stack", toolSlot: undefined },
+    { label: "pinned tool in main inventory alternates with hotbar-pinned place stack", toolSlot: 20 },
+  ]) {
+    await t.test(label, async (t) => {
+      const { capabilities, bot } = await startBatch(t, [
+        { name: "oak_planks", count: 8, slot: 38 },
+        { name: "stone_shovel", count: 1, slot: 20 },
+      ]);
+      const targets = positions.slice(0, 2);
+      targets.forEach((pos) => bot.setBlock(block("grass_block", pos)));
+      const result = await capabilities.applyBuildBatch({
+        steps: targets.flatMap((position) => [
+          {
+            kind: "mine" as const,
+            position,
+            tool: toolSlot === undefined ? { item: "stone_shovel" } : { item: "stone_shovel", inventorySlot: toolSlot },
+          },
+          place(position, "oak_planks", 38),
+        ]),
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.completedCount, 4);
+      assert.deepEqual(targets.map((p) => bot.getBlock(p)?.name), ["oak_planks", "oak_planks"]);
+      assert.equal(bot.inventory.slots[38]?.name, "oak_planks");
+      assert.equal(bot.inventory.slots[38]?.count, 6);
+      assert.equal(bot.inventory.slots[20]?.name, "stone_shovel");
+    });
+  }
+});

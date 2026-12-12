@@ -6,6 +6,7 @@
  */
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -543,6 +544,40 @@ test("craft executes a fixed recipe and consumes only the placed materials", asy
   assert.equal(result.effectAccounting?.consumed[0]?.item, "oak_planks");
   assert.equal(result.effectAccounting?.consumed[0]?.delta, -2);
   assert.equal(result.effectAccounting?.produced[0]?.delta, 8);
+  await adapter.shutdown();
+});
+
+test("craft batches same-source clicks and scales click budget for 16 executions of a 6-slot 3x3 recipe", async () => {
+  const { adapter, bot } = await setup({
+    blocks: [block("crafting_table", TABLE)],
+    items: [item("oak_planks", 64, 36, 100), item("oak_planks", 32, 37, 100)],
+    recipes: [
+      {
+        inShape: [
+          [{ id: 100 }, { id: 100 }, { id: 100 }],
+          [{ id: 100 }, { id: 100 }, { id: 100 }],
+        ],
+        result: { id: 101, count: 4 },
+        requiresTable: true,
+      },
+    ],
+  });
+  const result = await adapter.actions.craft({
+    result: { name: "stick" },
+    executions: 16,
+    table: { position: TABLE, expectedBlock: "crafting_table" },
+    destination: { namespace: "player", slot: 38 },
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.stopReason, null);
+  assert.equal(result.window?.after.cursor, null);
+  assert.equal(result.window?.after.playerSlots.find((slot) => slot.slot === 38)?.item?.count, 64);
+  assert.equal(result.effectAccounting?.consumed[0]?.item, "oak_planks");
+  assert.equal(result.effectAccounting?.consumed[0]?.delta, -96);
+  assert.equal(result.effectAccounting?.produced[0]?.delta, 64);
+  const clicks = bot.calls.filter((call) => call.method === "clickWindow").length;
+  // Unbatched 6-slot placement would take ~320 clicks (and previously aborted at 6/16 on the 128-click cap).
+  assert.ok(clicks <= 180, `expected batched same-source crafting to use <=180 clicks, got ${clicks}`);
   await adapter.shutdown();
 });
 
@@ -3324,7 +3359,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         requested: item("raw_iron", 4, 37, 722),
         closeContainer: true,
         expectedGuidance:
-          'furnace.operate cannot withdraw input/fuel slots; re-call with closeContainer: false then clear window:0 via window.click({ slot: { namespace: "window", slot: 0 }, button: 0, mode: 1 }) or item.transfer without container',
+          'clear window:0 first with furnace.operate step { kind: "take_input" } before put_input',
       },
       {
         label: "put_input (window:0) with closeContainer: false",
@@ -3335,7 +3370,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         requested: item("raw_iron", 4, 37, 722),
         closeContainer: false,
         expectedGuidance:
-          'window kept open; clear via window.click({ slot: { namespace: "window", slot: 0 }, button: 0, mode: 1 }) or item.transfer without container',
+          'window kept open; clear via { kind: "take_input" } or window.click({ slot: { namespace: "window", slot: 0 }, button: 0, mode: 1 }) or item.transfer without container',
       },
       {
         label: "put_fuel (window:1) with closeContainer: true",
@@ -3346,7 +3381,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         requested: item("coal", 4, 37, 263),
         closeContainer: true,
         expectedGuidance:
-          'furnace.operate cannot withdraw input/fuel slots; re-call with closeContainer: false then clear window:1 via window.click({ slot: { namespace: "window", slot: 1 }, button: 0, mode: 1 }) or item.transfer without container',
+          'clear window:1 first with furnace.operate step { kind: "take_fuel" } before put_fuel',
       },
       {
         label: "put_fuel (window:1) with closeContainer: false",
@@ -3357,7 +3392,7 @@ test("item.transfer includes bounded observed container slot summaries only when
         requested: item("coal", 4, 37, 263),
         closeContainer: false,
         expectedGuidance:
-          'window kept open; clear via window.click({ slot: { namespace: "window", slot: 1 }, button: 0, mode: 1 }) or item.transfer without container',
+          'window kept open; clear via { kind: "take_fuel" } or window.click({ slot: { namespace: "window", slot: 1 }, button: 0, mode: 1 }) or item.transfer without container',
       },
     ] as const;
 
@@ -3478,11 +3513,135 @@ test("item.transfer includes bounded observed container slot summaries only when
       assert.equal(rejected.stopReason, "unexpected_window", `${station}: ${rejected.summary}`);
       assert.ok(
         rejected.summary.includes(
-          "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output (to remove items from input/fuel slots window:0/window:1, keep it open via furnace.operate with closeContainer: false, then call window.click or item.transfer without container)"
+          "is a smelting station, not a storage container; use furnace.operate for loading fuel/input (put_input, put_fuel) or withdrawing slots (take_input, take_fuel, take_output)"
         ),
         `${station}: ${rejected.summary}`
       );
       assert.equal(bot.calls.filter((c) => c.method === "openBlock").length, 0, station);
+      await adapter.shutdown();
+    }
+
+    // End-to-end take_input and take_fuel tests: full-stack, partial-stack,
+    // empty/mismatch failure reasons, and single-call clear-then-load swap.
+    const takeCases = [
+      {
+        label: "take_input withdraws full stack and allows immediate put_input in one call",
+        initialSlots: [item("sand", 5, 0, 12), null, null] as Array<FakeItem | null>,
+        playerItems: [item("raw_iron", 16, 37, 722)],
+        steps: [
+          { kind: "take_input" as const },
+          { kind: "put_input" as const, item: { name: "raw_iron", count: 2 }, count: 2 },
+        ],
+        expectedStatus: "completed" as const,
+        expectedStopReason: null,
+        expectedSlot0: { name: "raw_iron", count: 2 },
+        expectedSlot1: null,
+        expectedPlayerItem: { name: "sand", count: 5 },
+      },
+      {
+        label: "take_fuel withdraws partial count cleanly and leaves remainder in fuel slot",
+        initialSlots: [null, item("spruce_planks", 12, 1, 5), null] as Array<FakeItem | null>,
+        playerItems: [] as FakeItem[],
+        steps: [
+          { kind: "take_fuel" as const, item: { name: "spruce_planks", count: 4 }, count: 4 },
+        ],
+        expectedStatus: "completed" as const,
+        expectedStopReason: null,
+        expectedSlot0: null,
+        expectedSlot1: { name: "spruce_planks", count: 8 },
+        expectedPlayerItem: { name: "spruce_planks", count: 4 },
+      },
+      {
+        label: "take_input on empty slot stops with furnace_input_empty without clicking",
+        initialSlots: [null, null, null] as Array<FakeItem | null>,
+        playerItems: [] as FakeItem[],
+        steps: [{ kind: "take_input" as const }],
+        expectedStatus: "partial" as const,
+        expectedStopReason: "furnace_input_empty",
+        expectedSlot0: null,
+        expectedSlot1: null,
+        expectedPlayerItem: null,
+      },
+      {
+        label: "take_fuel on empty slot stops with furnace_fuel_empty without clicking",
+        initialSlots: [null, null, null] as Array<FakeItem | null>,
+        playerItems: [] as FakeItem[],
+        steps: [{ kind: "take_fuel" as const }],
+        expectedStatus: "partial" as const,
+        expectedStopReason: "furnace_fuel_empty",
+        expectedSlot0: null,
+        expectedSlot1: null,
+        expectedPlayerItem: null,
+      },
+      {
+        label: "take_input item mismatch stops with furnace_input_mismatch without clicking",
+        initialSlots: [item("sand", 5, 0, 12), null, null] as Array<FakeItem | null>,
+        playerItems: [] as FakeItem[],
+        steps: [{ kind: "take_input" as const, item: { name: "kelp" } }],
+        expectedStatus: "partial" as const,
+        expectedStopReason: "furnace_input_mismatch",
+        expectedSlot0: { name: "sand", count: 5 },
+        expectedSlot1: null,
+        expectedPlayerItem: null,
+      },
+      {
+        label: "take_fuel item mismatch stops with furnace_fuel_mismatch without clicking",
+        initialSlots: [null, item("spruce_planks", 6, 1, 5), null] as Array<FakeItem | null>,
+        playerItems: [] as FakeItem[],
+        steps: [{ kind: "take_fuel" as const, item: { name: "coal" } }],
+        expectedStatus: "partial" as const,
+        expectedStopReason: "furnace_fuel_mismatch",
+        expectedSlot0: null,
+        expectedSlot1: { name: "spruce_planks", count: 6 },
+        expectedPlayerItem: null,
+      },
+    ] as const;
+
+    for (const tc of takeCases) {
+      const { adapter, bot } = await setup({
+        items: tc.playerItems,
+        blocks: [block("furnace", FURNACE)],
+      });
+      const origOpenBlock = bot.openBlock.bind(bot);
+      bot.openBlock = async (target) => {
+        const win = await origOpenBlock(target);
+        for (let i = 0; i < 3; i += 1) {
+          win.slots[i] = tc.initialSlots[i] === null ? null : { ...tc.initialSlots[i]! };
+        }
+        return win;
+      };
+      const res = await adapter.actions.furnace({
+        position: FURNACE,
+        steps: tc.steps,
+      });
+      assert.equal(res.status, tc.expectedStatus, `${tc.label}: ${res.summary}`);
+      assert.equal(res.stopReason, tc.expectedStopReason, `${tc.label}: ${res.summary}`);
+      const slot0 = res.window?.after.slots.find((s) => s.slot === 0)?.item ?? null;
+      const slot1 = res.window?.after.slots.find((s) => s.slot === 1)?.item ?? null;
+      if (tc.expectedSlot0 === null) {
+        assert.equal(slot0, null, tc.label);
+      } else {
+        assert.equal(slot0?.name, tc.expectedSlot0.name, tc.label);
+        assert.equal(slot0?.count, tc.expectedSlot0.count, tc.label);
+      }
+      if (tc.expectedSlot1 === null) {
+        assert.equal(slot1, null, tc.label);
+      } else {
+        assert.equal(slot1?.name, tc.expectedSlot1.name, tc.label);
+        assert.equal(slot1?.count, tc.expectedSlot1.count, tc.label);
+      }
+      if (tc.expectedPlayerItem !== null) {
+        const held = res.window?.after.playerSlots.find(
+          (s) => s.item?.name === tc.expectedPlayerItem.name
+        )?.item;
+        assert.equal(held?.count, tc.expectedPlayerItem.count, tc.label);
+      } else if (tc.expectedStatus === "partial") {
+        assert.equal(
+          bot.calls.filter((c) => c.method === "clickWindow").length,
+          0,
+          `${tc.label}: rejected take step must not click`
+        );
+      }
       await adapter.shutdown();
     }
   });
@@ -4169,5 +4328,60 @@ test("container ledger updates post-operation state for furnace.operate, item.me
       item: null,
     });
     assert.deepEqual(adapter.readContainerFacts().map((f) => f.position), [rightPos]);
+  });
+
+  await t.test("furnace close emits window 'close' and detaches mineflayer craft_progress_bar listeners on normal and remote close", async (sub) => {
+    const client = new EventEmitter();
+    const { adapter, bot } = await setup({
+      blocks: [block("furnace", FURNACE)],
+      items: [item("raw_iron", 16, 20, 769)],
+    });
+    sub.after(() => adapter.shutdown());
+
+    let simulateRemoteCloseOnNextClick = false;
+    bot.openFurnace = async (target) => {
+      const win = await bot.openBlock(target);
+      const emitter = new EventEmitter();
+      const onProgress = () => {};
+      client.on("craft_progress_bar", onProgress);
+      emitter.once("close", () => {
+        client.removeListener("craft_progress_bar", onProgress);
+      });
+      const origClose = win.close;
+      win.close = () => {
+        origClose?.();
+        emitter.emit("close");
+      };
+      (win as unknown as { emit: (event: string) => boolean }).emit = (event: string) =>
+        emitter.emit(event);
+      return win;
+    };
+
+    // 1. 12 consecutive furnace operations must leave 0 craft_progress_bar listeners (no MaxListenersExceededWarning).
+    for (let i = 0; i < 12; i += 1) {
+      const res = await adapter.actions.furnace({
+        position: FURNACE,
+        steps: [{ kind: "put_input", item: { name: "raw_iron" }, count: 1 }],
+      });
+      assert.equal(res.status, "completed", `iteration ${i}: ${res.summary}`);
+      assert.equal(client.listenerCount("craft_progress_bar"), 0, `leaked listener after iteration ${i}`);
+    }
+
+    // 2. If server closes the furnace window remotely (clearing bot.currentWindow without emitting window 'close'),
+    //    closeIfActive still emits 'close' on the window so the craft_progress_bar listener is detached.
+    const origClick = bot.clickWindow.bind(bot);
+    bot.clickWindow = async (slot, mouseButton, mode) => {
+      await origClick(slot, mouseButton, mode);
+      if (simulateRemoteCloseOnNextClick) {
+        simulateRemoteCloseOnNextClick = false;
+        bot.currentWindow = null;
+      }
+    };
+    simulateRemoteCloseOnNextClick = true;
+    await adapter.actions.furnace({
+      position: FURNACE,
+      steps: [{ kind: "put_input", item: { name: "raw_iron" }, count: 1 }],
+    });
+    assert.equal(client.listenerCount("craft_progress_bar"), 0, "leaked listener after server-side remote close");
   });
 });

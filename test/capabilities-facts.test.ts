@@ -956,6 +956,10 @@ test("visited staircase footprints expose upper shaft entry in extent summary an
     spatialDeepest.summary,
     /\(-126,-61,-116\) y=-61 h=66\.9m entry=@\(-93,63,-54\)\(8m\) via @\(-100,36,-66\), @\(-106,12,-78\), @\(-112,-12,-90\) \[dry_solid\] \(prior_session\)/
   );
+  assert.match(
+    spatialDeepest.summary,
+    /underground visited \(y<=40\): x=-126\.\.80 z=-116\.\.80 y=-63\.\.40 \(206x196m, 25\+ visited; deep y<0: x=-126\.\.80 z=-116\.\.80, 206x196m\)/
+  );
 
   // 3. Buried shallow cave (-110, 60, -56) and underground shaft steps (-94, 60, -54), (-96, 64, -51)
   // beneath higher visited hillside ground (y=72) and separated by >7m rock wall from the deep shaft

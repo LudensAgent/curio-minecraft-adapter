@@ -11,14 +11,43 @@
         "minimum": -12.566370614359172,
         "maximum": 12.566370614359172,
         "unit": "rad",
-        "description": "Mineflayer yaw in radians: 0=North(-Z), +PI/2=West(-X), +-PI=South(+Z), -PI/2=East(+X) (atan2(-dx, -dz))"
+        "description": "Mineflayer yaw in radians: 0=North(-Z), +PI/2=West(-X), +-PI=South(+Z), -PI/2=East(+X) (atan2(-dx, -dz)). Supply exactly one of yaw, direction, or target."
+      },
+      "direction": {
+        "type": "string",
+        "enum": [
+          "N",
+          "NE",
+          "E",
+          "SE",
+          "S",
+          "SW",
+          "W",
+          "NW"
+        ],
+        "description": "Compass heading converted to Mineflayer yaw (N=-Z, E=+X, S=+Z, W=-X). Mutually exclusive with yaw and target."
+      },
+      "target": {
+        "type": "object",
+        "description": "World point {x,y,z} to aim at from current eye position; derives both yaw and pitch. Mutually exclusive with yaw, direction, and pitch.",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
       },
       "pitch": {
         "type": "number",
         "minimum": -1.5707963267948966,
         "maximum": 1.5707963267948966,
         "unit": "rad",
-        "description": "Mineflayer pitch in radians: negative looks down, positive looks up"
+        "description": "Mineflayer pitch in radians: negative looks down, positive looks up. Defaults to 0 with yaw or direction; disallowed with target."
       },
       "timeoutMs": {
         "type": "number",
@@ -29,6 +58,10 @@
       }
     },
     "optional": [
+      "yaw",
+      "direction",
+      "target",
+      "pitch",
       "timeoutMs"
     ]
   },

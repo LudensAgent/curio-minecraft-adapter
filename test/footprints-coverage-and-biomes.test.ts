@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   createMinecraftFootprintLedger,
+  formatUndergroundVisitedSummary,
   formatVisitedBiomesSummary,
   formatVisitedCoverageGaps,
   type MinecraftFootprintFact,
@@ -71,14 +72,14 @@ test("formatVisitedCoverageGaps reports unvisited and short compass octants with
 
   const cases = [
     {
-      label: "asymmetric Nether extent surfaces NE/SW <4m and S/E short bearings",
+      label: "asymmetric Nether extent surfaces NE/SW <4m and S/E short bearings with explicit origin",
       entries: asymmetric,
-      expected: "less-visited bearings: NE/SW <4m, S <=38m, E <=115m",
+      expected: "less-visited bearings from (7,58,-64): NE/SW <4m, S <=38m, E <=115m",
     },
     {
-      label: "single explored bearing lists all seven unvisited octants",
+      label: "single explored bearing lists all seven unvisited octants with explicit origin",
       entries: oneDirectionOnly,
-      expected: "less-visited bearings: NE/E/SE/S/SW/W/NW <4m",
+      expected: "less-visited bearings from (7,58,-64): NE/E/SE/S/SW/W/NW <4m",
     },
     {
       label: "uniform eight-direction exploration omits gap clause",
@@ -295,10 +296,152 @@ test("module spatial_memory summary surfaces coverage gaps and observed biomes f
 
     const obs = memory();
     assert.ok(obs, "spatial_memory observation emitted");
-    assert.match(obs.summary, /less-visited bearings: NE\/E\/SE\/S\/SW\/W\/NW <4m/, obs.summary);
+    assert.match(obs.summary, /less-visited bearings from \(0,64,0\): NE\/E\/SE\/S\/SW\/W\/NW <4m/, obs.summary);
     assert.match(obs.summary, /observed biomes: nether_wastes \(2\), crimson_forest \(1 @\(0,64,-120\)\)/, obs.summary);
+    assert.doesNotMatch(obs.summary, /underground visited/, "the_nether must not emit overworld underground summary");
   } finally {
     await host.shutdown();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("overworld spatial_memory places origin-anchored less-visited bearings before underground visited", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "module-overworld-order-"));
+  const transport = createActionTransport({
+    dimension: "overworld",
+    onGround: false,
+    blocks: [
+      block("grass_block", { x: 120, y: 66, z: 26 }),
+      block("stone", { x: 136, y: 29, z: 0 }),
+      block("stone", { x: 136, y: 21, z: -16 }),
+      block("stone", { x: 136, y: 17, z: -24 }),
+      block("stone", { x: 136, y: 17, z: -33 }),
+    ],
+  });
+  const module = createMinecraftAdapterModule({ createBot: transport.createBot, spatial: true });
+  let now = 1_700_200_000_000;
+  const host = await module.createHost({
+    ...(await moduleHostInput(dir, transport)),
+    clock: () => now,
+  });
+  const memory = () =>
+    host.readRunObservations?.().find((o) => o.id === "minecraft:spatial_memory:overworld");
+  try {
+    const lease = host.openLease({ portId: "p", scopeId: "s" });
+    const init = lease.gameAdapterPort.initialize?.();
+    await waitFor(() => transport.bots.length === 1, "bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await init;
+
+    for (const [x, y, z] of [
+      [120, 67, 26],
+      [136, 30, 0],
+      [136, 22, -16],
+      [136, 18, -24],
+      [136, 18, -33],
+    ] as const) {
+      now += 6_000;
+      bot.setPosition(x, y, z);
+      bot.entity.onGround = true;
+      const unsub = host.subscribeObservations?.(() => {});
+      unsub?.();
+    }
+
+    const obs = memory();
+    assert.ok(obs, "overworld spatial_memory emitted");
+    const bearingsIdx = obs.summary.indexOf("less-visited bearings from (120,67,26):");
+    const undergroundIdx = obs.summary.indexOf("underground visited (y<=40):");
+    assert.ok(bearingsIdx >= 0, `expected anchored less-visited bearings in ${obs.summary}`);
+    assert.ok(undergroundIdx >= 0, `expected underground visited in ${obs.summary}`);
+    assert.ok(
+      bearingsIdx < undergroundIdx,
+      `expected origin-anchored bearings before underground visited: ${obs.summary}`
+    );
+  } finally {
+    await host.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("formatUndergroundVisitedSummary reports overworld underground bounds with cache-stable counts and no strategy", () => {
+  const overworldDeep = [
+    footprint(-300, 68, 200, 1, { dimension: "overworld" }), // surface excluded
+    footprint(300, 64, 150, 2, { dimension: "overworld" }),  // surface excluded
+    footprint(-80, 38, 120, 3, { dimension: "overworld" }),
+    footprint(-40, 16, 200, 4, { dimension: "overworld" }),
+    footprint(-20, -12, 240, 5, { dimension: "overworld" }),
+    footprint(20, -58, 300, 6, { dimension: "overworld" }),
+    footprint(10, -54, 260, 7, { dimension: "overworld" }),
+    footprint(-500, -40, -500, 8, { dimension: "the_nether" }), // other dim ignored
+  ];
+
+  const overworldShallow = [
+    footprint(-20, 36, 100, 1, { dimension: "overworld" }),
+    footprint(-10, 28, 112, 2, { dimension: "overworld" }),
+    footprint(0, 20, 124, 3, { dimension: "overworld" }),
+    footprint(10, 12, 136, 4, { dimension: "overworld" }),
+  ];
+
+  const tooFew = [
+    footprint(0, 30, 0, 1, { dimension: "overworld" }),
+    footprint(4, 24, 4, 2, { dimension: "overworld" }),
+    footprint(8, 18, 8, 3, { dimension: "overworld" }),
+  ];
+
+  const cases = [
+    {
+      label: "overworld underground + deep stratum",
+      entries: overworldDeep,
+      dim: "overworld",
+      expected: "underground visited (y<=40): x=-80..20 z=120..300 y=-58..38 (100x180m, 5 visited; deep y<0: x=-20..20 z=240..300, 40x60m)",
+    },
+    {
+      label: "overworld shallow underground omits deep clause",
+      entries: overworldShallow,
+      dim: "overworld",
+      expected: "underground visited (y<=40): x=-20..10 z=100..136 y=12..36 (30x36m, 4 visited)",
+    },
+    {
+      label: "below minBuckets omits summary",
+      entries: tooFew,
+      dim: "overworld",
+      expected: null,
+    },
+    {
+      label: "the_nether omits overworld underground summary",
+      entries: overworldDeep.map((f) => ({ ...f, dimension: "the_nether" })),
+      dim: "the_nether",
+      expected: null,
+    },
+    {
+      label: "the_end omits overworld underground summary",
+      entries: overworldDeep.map((f) => ({ ...f, dimension: "the_end" })),
+      dim: "the_end",
+      expected: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    const actual = formatUndergroundVisitedSummary(row.entries, { dimension: row.dim });
+    assert.equal(actual, row.expected, row.label);
+    if (actual !== null) {
+      assert.doesNotMatch(actual, /\b(should|explore|go|try|avoid|target|recommend)\b/i, row.label);
+    }
+  }
+
+  // Coarse count stability: adding extra buckets inside the same bounds keeps the string byte-identical.
+  const tenBuckets = Array.from({ length: 12 }, (_, idx) =>
+    footprint(-20 + idx * 2, 10 - idx, 100 + idx * 4, 1_000 + idx, { dimension: "overworld" })
+  );
+  const fifteenBuckets = [
+    ...tenBuckets,
+    footprint(-10, 5, 110, 2_000, { dimension: "overworld" }),
+    footprint(-8, 4, 114, 2_001, { dimension: "overworld" }),
+    footprint(-6, 3, 118, 2_002, { dimension: "overworld" }),
+  ];
+  const before = formatUndergroundVisitedSummary(tenBuckets, { dimension: "overworld" });
+  const after = formatUndergroundVisitedSummary(fifteenBuckets, { dimension: "overworld" });
+  assert.equal(before, "underground visited (y<=40): x=-20..2 z=100..144 y=-1..10 (22x44m, 10+ visited; deep y<0: x=2..2 z=144..144, 0x0m)");
+  assert.equal(after, before);
 });

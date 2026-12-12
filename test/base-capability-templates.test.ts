@@ -1776,7 +1776,14 @@ test("only strictly read-only zero-effect observation templates expose readOnly:
       assert.deepEqual(entry.effects, [], `${entry.bindingKey} must declare zero effects`);
     }
   }
-  assert.equal(templates.length, 54);
+  assert.equal(templates.length, 55);
+  const travelTemplate = templates.find((entry) => entry.bindingKey === "minecraft-mineflayer/base/travel_to");
+  const exploreTemplate = templates.find((entry) => entry.bindingKey === "minecraft-mineflayer/base/explore_toward");
+  assert.ok(travelTemplate !== undefined && exploreTemplate !== undefined);
+  assert.match(travelTemplate.preconditions.join("\n"), /<=4 blocks.*solid_terrain_ahead/i);
+  assert.match(travelTemplate.preconditions.join("\n"), /block\.excavate/);
+  assert.doesNotMatch(travelTemplate.preconditions.join("\n"), /bounded 3D plan|through-rock channel/i);
+  assert.doesNotMatch(exploreTemplate.preconditions.join("\n"), /through-rock channel/i);
   const writableSpotChecks = [
     "minecraft-mineflayer/base/shield_guard",
     "minecraft-mineflayer/base/toss",

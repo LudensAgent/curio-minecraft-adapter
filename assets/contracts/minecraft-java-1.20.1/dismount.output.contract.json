@@ -48,6 +48,18 @@
           }
         }
       },
+      "dismounted": {
+        "type": "boolean"
+      },
+      "recovered": {
+        "type": "boolean"
+      },
+      "vehicleEntityId": {
+        "type": "string"
+      },
+      "recoveredItem": {
+        "type": "string"
+      },
       "stopReason": {
         "type": "string"
       },
@@ -58,7 +70,11 @@
     "optional": [
       "stopReason",
       "summary",
-      "position"
+      "position",
+      "dismounted",
+      "recovered",
+      "vehicleEntityId",
+      "recoveredItem"
     ]
   }
 }

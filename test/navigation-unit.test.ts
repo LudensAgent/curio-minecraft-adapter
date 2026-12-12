@@ -210,15 +210,40 @@ test("walk windows stop before a transition outside the waypoint distance limits
   }
 });
 
-test("segment planning rejects non-unit, ladder and inconsistent transitions", () => {
+test("segment planning rejects non-unit, invalid ladder geometry, and inconsistent transitions", () => {
   const feet = { x: 0.5, y: 64, z: 0.5 };
   assert.equal(planSegment({ transitions: [] }, feet, 8), null);
   assert.equal(planSegment(route([{ kind: "walk", dx: 2, dy: 0, dz: 0 }]), feet, 8), null);
-  assert.equal(planSegment(route([{ kind: "ladder", dx: 0, dy: 1, dz: 0 }]), feet, 8), null);
+  assert.equal(planSegment(route([{ kind: "ladder", dx: 0, dy: 2, dz: 0 }]), feet, 8), null);
+  assert.equal(planSegment(route([{ kind: "ladder", dx: 2, dy: 0, dz: 0 }]), feet, 8), null);
   assert.equal(planSegment(route([{ kind: "step", dx: 1, dy: 0, dz: 0 }]), feet, 8), null);
   assert.equal(planSegment(route([{ kind: "drop", dx: 1, dy: 0, dz: 0 }]), feet, 8), null);
   assert.equal(planSegment(route([{ kind: "jump", dx: 1, dy: 1, dz: 0 }]), feet, 8), null);
   assert.equal(planSegment(route([{ kind: "walk", dx: 1, dy: 1, dz: 0 }]), feet, 8), null);
+  const ladderAscent = planSegment(
+    {
+      transitions: [
+        { kind: "ladder", from: { x: 0.5, y: 64, z: 0.5 }, to: { x: 0.5, y: 65, z: 0.5 }, cost: 1, hazards: [] },
+        { kind: "ladder", from: { x: 0.5, y: 65, z: 0.5 }, to: { x: 0.5, y: 66, z: 0.5 }, cost: 1, hazards: [] },
+        { kind: "ladder", from: { x: 0.5, y: 66, z: 0.5 }, to: { x: 0.5, y: 67, z: 0.5 }, cost: 1, hazards: [] },
+      ],
+    },
+    feet,
+    8
+  );
+  assert.equal(ladderAscent?.kind, "ladder");
+  assert.equal(ladderAscent?.cells, 3);
+  assert.deepEqual(ladderAscent?.expectedTo, { x: 0.5, y: 67, z: 0.5 });
+  assert.equal(ladderAscent?.waypoints?.length, 3);
+  const ladderEntry = planSegment(
+    route([{ kind: "ladder", dx: 1, dy: 0, dz: 0 }]),
+    feet,
+    8
+  );
+  assert.equal(ladderEntry?.kind, "ladder");
+  assert.equal(ladderEntry?.cells, 1);
+  assert.equal(ladderEntry?.direction, "E");
+  assert.deepEqual(ladderEntry?.expectedTo, { x: 1.5, y: 64, z: 0.5 });
   const walk = planSegment(
     route([
       { kind: "walk", dx: 1, dy: 0, dz: 0 },
@@ -311,7 +336,17 @@ test("segment planning rejects non-unit, ladder and inconsistent transitions", (
       cost: 1,
       hazards: [],
     }),
-    "ladder_not_supported"
+    null
+  );
+  assert.equal(
+    segmentUnsupportedReason({
+      kind: "ladder",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 0.5, y: 66, z: 0.5 },
+      cost: 1,
+      hazards: [],
+    }),
+    "ladder_geometry"
   );
 });
 

@@ -23,11 +23,11 @@ export interface MinecraftVisibilityScheduleConfig {
 
 export const DEFAULT_VISIBILITY_SCHEDULE: MinecraftVisibilityScheduleConfig =
   Object.freeze({
-    translationThreshold: 1,
-    angleThresholdDegrees: 12,
-    coalesceWindowMs: 120,
-    minScanIntervalMs: 400,
-    idleRescanMs: 2_000,
+    translationThreshold: 2,
+    angleThresholdDegrees: 18,
+    coalesceWindowMs: 180,
+    minScanIntervalMs: 700,
+    idleRescanMs: 5_000,
   });
 
 export interface MinecraftVisibilityViewPose {

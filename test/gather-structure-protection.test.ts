@@ -302,3 +302,75 @@ test("block.gather checks expected ore drop partial-stack headroom before emitti
     );
   }
 });
+
+test("block.gather uses 4.2m mining surface reach for overhead blocks without unnecessary travel", async () => {
+  const cases = [
+    {
+      label: "overhead y+5 canopy block within 4.2m surface reach (surface 3.38m, center 3.88m)",
+      target: { x: 0, y: 71, z: 0 },
+      expectedStatus: "completed" as const,
+      expectedMined: 1,
+      expectedTravelCalls: 0,
+    },
+    {
+      label: "overhead y+6 canopy block beyond 4.2m surface reach (surface 4.38m)",
+      target: { x: 0, y: 72, z: 0 },
+      expectedStatus: "blocked" as const,
+      expectedMined: 0,
+      expectedTravelCalls: 1,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    let travelCalls = 0;
+    let arrivalRadius: number | undefined;
+    const body = createCapabilityBody({
+      dimension: "overworld",
+      position: { x: 0.5, y: 66, z: 0.5 },
+      worldIdentity: ADAPTER_WORLD_IDENTITY,
+    });
+    body.setBlock(tc.target, "red_mushroom_block");
+    const bodyWithFinder = {
+      ...body,
+      findObservedBlocks({ block }: { block: string }) {
+        return block === "red_mushroom_block" && body.state.blocks.get(`${tc.target.x},${tc.target.y},${tc.target.z}`) === "red_mushroom_block"
+          ? [tc.target]
+          : [];
+      },
+    };
+    const cap = createMinecraftCapabilities({
+      body: bodyWithFinder,
+      worldGeneration: GENERATION,
+      navigation: {
+        async travelTo(req) {
+          travelCalls += 1;
+          arrivalRadius = req.arrival?.radius;
+          return {
+            status: "BLOCKED",
+            stopReason: "unreachable",
+            summary: "cannot climb to overhead canopy",
+            stepsTaken: 0,
+            distanceMoved: 0,
+            replans: 0,
+          };
+        },
+      } as never,
+    });
+
+    const res = await cap.gather({
+      block: "red_mushroom_block",
+      count: 1,
+      maxRadius: 8,
+      collectDrops: false,
+      tool: { item: "empty" },
+      authorization: { edit: true, maxActions: 8 },
+    });
+
+    assert.equal(res.status, tc.expectedStatus, `${tc.label}: ${res.summary}`);
+    assert.equal(res.minedCount, tc.expectedMined, tc.label);
+    assert.equal(travelCalls, tc.expectedTravelCalls, tc.label);
+    if (tc.expectedTravelCalls > 0) {
+      assert.equal(arrivalRadius, 4.0, `${tc.label}: arrival radius should align with 4.2m surface reach`);
+    }
+  }
+});

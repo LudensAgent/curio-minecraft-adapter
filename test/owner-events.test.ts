@@ -1044,9 +1044,13 @@ test("entity.approached emits for visible close-range mobs, suppresses occluded 
   bot.emit("entityMoved", creeper);
   assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 1);
 
-  // After 15s hostile cooldown expires -> re-emits.
+  // After 15s hostile cooldown expires while still stationary at the same distance -> still suppressed (no pillar wakeup storm).
   clockMs += 5_000;
   bot.emit("entityMoved", creeper);
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 1);
+
+  // Moving meaningfully closer (>= 2.0m) after cooldown expires -> re-emits.
+  bot.emit("entityMoved", { ...creeper, position: { x: 2.0, y: 64, z: 0.5 } });
   assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 2);
 
   // Moves outside hostile exit radius (> 13m) then re-enters within 10m -> re-armed even before cooldown expires.
@@ -1054,10 +1058,14 @@ test("entity.approached emits for visible close-range mobs, suppresses occluded 
   bot.emit("entityMoved", { ...creeper, position: { x: 9.5, y: 64, z: 0.5 } });
   assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 3);
 
+  // Crossing from > 8m into <= 8m urgent range -> re-emits immediately even within cooldown.
+  bot.emit("entityMoved", { ...creeper, position: { x: 7.5, y: 64, z: 0.5 } });
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 4);
+
   // Cleanup on entityGone removes tracker entry.
   bot.emit("entityGone", creeper);
   bot.emit("entityMoved", { ...creeper, position: { x: 3.5, y: 64, z: 0.5 } });
-  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 4);
+  assert.equal(source.events.filter((e) => e.facts.type === "entity.approached").length, 5);
 
   // Projectiles (e.g. small_fireball, arrow) do not emit spawned/approached/removed flood events.
   const fireball = {

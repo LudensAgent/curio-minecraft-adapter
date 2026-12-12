@@ -8,6 +8,7 @@
 
 import type {
   MinecraftActionResult,
+  MinecraftClimbSegmentActionRequest,
   MinecraftLookActionRequest,
   MinecraftMoveStepActionRequest,
   MinecraftPressKeysActionRequest,
@@ -57,6 +58,9 @@ export interface FakeBodyOptions {
   readonly move?: (request: MinecraftMoveStepActionRequest) => Promise<MinecraftActionResult>;
   readonly press?: (request: MinecraftPressKeysActionRequest) => Promise<MinecraftActionResult>;
   readonly walk?: (request: MinecraftWalkWaypointsActionRequest) => Promise<MinecraftActionResult>;
+  readonly climb?: (request: MinecraftClimbSegmentActionRequest) => Promise<MinecraftActionResult>;
+  /** Omit climbSegment on actions to simulate a body without climb execution support. */
+  readonly disableClimbSegment?: boolean;
   /** Forces the reported grounded state; defaults to support detection. */
   readonly grounded?: boolean;
   /** Overrides reported adapter identity fields. */
@@ -87,6 +91,7 @@ export interface FakeBody extends MinecraftNavigationBody {
     moveStep: number;
     pressKeys: number;
     walkWaypoints: number;
+    climbSegment: number;
     windowProviders: number;
     rolledWindows: number;
     sampledCells: number;
@@ -207,6 +212,7 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
     moveStep: 0,
     pressKeys: 0,
     walkWaypoints: 0,
+    climbSegment: 0,
     windowProviders: 0,
     rolledWindows: 0,
     sampledCells: 0,
@@ -487,6 +493,23 @@ export function createFakeBody(options: FakeBodyOptions = {}): FakeBody {
         { reached: total, total }
       );
     },
+    ...(options.disableClimbSegment === true
+      ? {}
+      : {
+          async climbSegment(request: MinecraftClimbSegmentActionRequest) {
+            calls.climbSegment += 1;
+            if (options.climb) return options.climb(request);
+            actionSeq += 1;
+            const id = `act-${actionSeq}`;
+            feet = Object.freeze({
+              x: request.target.x,
+              y: request.target.y,
+              z: request.target.z,
+            });
+            onGround = supported(feet.x, feet.y, feet.z);
+            return actionReceipt(id, "climb_segment", "completed", null, feet);
+          },
+        }),
   };
 
   return {

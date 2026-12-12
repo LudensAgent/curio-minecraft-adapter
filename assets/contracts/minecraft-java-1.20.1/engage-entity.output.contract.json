@@ -71,6 +71,48 @@
       "summary": {
         "type": "string"
       },
+      "targetResults": {
+        "type": "array",
+        "maxItems": 8,
+        "description": "ordered per-target outcomes; present only for multi-target targets requests and omitted for a single entityId call",
+        "items": {
+          "type": "object",
+          "fields": {
+            "entityId": {
+              "type": "number"
+            },
+            "expectedName": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "stopReason": {
+              "type": "string"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "swings": {
+              "type": "number"
+            },
+            "hitsConfirmed": {
+              "type": "number"
+            },
+            "targetRemoved": {
+              "type": "boolean"
+            },
+            "finalDistance": {
+              "type": "number"
+            }
+          },
+          "optional": [
+            "expectedName",
+            "stopReason",
+            "finalDistance"
+          ]
+        }
+      },
       "diagnostics": {
         "type": "array",
         "maxItems": 32,
@@ -88,6 +130,7 @@
       "shieldWearDelta",
       "stopReason",
       "summary",
+      "targetResults",
       "diagnostics"
     ]
   }

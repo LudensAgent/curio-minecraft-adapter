@@ -21,8 +21,16 @@ import type {
   MinecraftBaseActionOutcome,
   MinecraftBaseActionRequest,
 } from "../operations/port.ts";
+import type { MinecraftCapabilities } from "../capabilities/types.ts";
+import {
+  capabilityReceipt,
+  unavailableReceipt,
+  type CapabilityEnvironment,
+  type CapabilityResultView,
+} from "./capability-receipt.ts";
 import type { MinecraftBaseTemplate } from "./templates.ts";
 import {
+  DIRECTIONS,
   MinecraftBaseTemplateInputError,
   inputFail,
   isRecord,
@@ -43,6 +51,7 @@ import {
   readVec3,
   requestOutput,
   validationOf,
+  type MinecraftBaseDirection,
   type MinecraftBasePosition,
   type MinecraftContainerInput,
   type MinecraftItemConstraintInput,
@@ -174,24 +183,54 @@ const TIMEOUT = (maximum: number): string => `1–${maximum} ms`;
 /* ------------------------------------------------------------------- look */
 
 interface LookInput {
-  readonly yaw: number;
-  readonly pitch: number;
+  readonly yaw?: number;
+  readonly direction?: MinecraftBaseDirection;
+  readonly target?: MinecraftBasePosition;
+  readonly pitch?: number;
   readonly timeoutMs?: number;
 }
 
 function readLookInput(inputs: Readonly<Record<string, unknown>>): LookInput {
-  const raw = readObject(inputs, "inputs", ["yaw", "pitch", "timeoutMs"], [
-    "yaw",
-    "pitch",
-  ]);
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["yaw", "direction", "target", "pitch", "timeoutMs"],
+    []
+  );
+  const hasYaw = raw.yaw !== undefined;
+  const hasDirection = raw.direction !== undefined;
+  const hasTarget = raw.target !== undefined;
+  const selectorCount = Number(hasYaw) + Number(hasDirection) + Number(hasTarget);
+  if (selectorCount !== 1) {
+    inputFail("inputs", "provide exactly one of yaw, direction, or target");
+  }
+  if (hasTarget && raw.pitch !== undefined) {
+    inputFail("inputs.pitch", "cannot be combined with target (target sets both yaw and pitch)");
+  }
   return {
-    yaw: readFiniteNumber(raw.yaw, "inputs.yaw", -Math.PI * 4, Math.PI * 4),
-    pitch: readFiniteNumber(
-      raw.pitch,
-      "inputs.pitch",
-      -Math.PI / 2,
-      Math.PI / 2
-    ),
+    ...(hasYaw
+      ? { yaw: readFiniteNumber(raw.yaw, "inputs.yaw", -Math.PI * 4, Math.PI * 4) }
+      : {}),
+    ...(hasDirection
+      ? {
+          direction: readEnumString(
+            raw.direction,
+            "inputs.direction",
+            DIRECTIONS
+          ) as MinecraftBaseDirection,
+        }
+      : {}),
+    ...(hasTarget ? { target: readVec3(raw.target, "inputs.target") } : {}),
+    ...(raw.pitch === undefined
+      ? {}
+      : {
+          pitch: readFiniteNumber(
+            raw.pitch,
+            "inputs.pitch",
+            -Math.PI / 2,
+            Math.PI / 2
+          ),
+        }),
     ...(raw.timeoutMs === undefined
       ? {}
       : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 8_000) }),
@@ -579,15 +618,37 @@ function readEquipInput(
 
 interface DismountInput {
   readonly timeoutMs?: number;
+  readonly recover?: boolean;
+  readonly recoverTimeoutMs?: number;
 }
 
 function readDismountInput(
   inputs: Readonly<Record<string, unknown>>
 ): DismountInput {
-  const raw = readObject(inputs, "inputs", ["timeoutMs"], []);
-  return raw.timeoutMs === undefined
-    ? {}
-    : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 5_000) };
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["timeoutMs", "recover", "recoverTimeoutMs"],
+    []
+  );
+  return {
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 5_000) }),
+    ...(raw.recover === undefined
+      ? {}
+      : { recover: readOptionalBoolean(raw.recover, "inputs.recover")! }),
+    ...(raw.recoverTimeoutMs === undefined
+      ? {}
+      : {
+          recoverTimeoutMs: readInteger(
+            raw.recoverTimeoutMs,
+            "inputs.recoverTimeoutMs",
+            1_000,
+            15_000
+          ),
+        }),
+  };
 }
 
 /* ---------------------------------------------------------------- respawn */
@@ -790,7 +851,7 @@ type FurnaceStepInput =
       readonly timeoutMs?: number;
     }
   | {
-      readonly kind: "take_output";
+      readonly kind: "take_output" | "take_input" | "take_fuel";
       readonly destination?: MinecraftSlotRefInput;
       readonly count?: number;
       readonly item?: MinecraftItemConstraintInput;
@@ -825,13 +886,24 @@ function readFurnaceStep(
         'must be an object like { name: "raw_iron" } (with sibling field count and optional source: { namespace: "player", slot })'
       );
     }
+    const parsedItem = readItemConstraint(raw.item, `${field}.item`);
+    const count = readInteger(
+      raw.count !== undefined ? raw.count : parsedItem.count,
+      `${field}.count`,
+      1,
+      64 * 64
+    );
+    const item =
+      raw.count === undefined && parsedItem.count !== undefined
+        ? (({ count: _ignored, ...rest }) => rest)(parsedItem)
+        : parsedItem;
     return {
       kind: raw.kind,
       ...(raw.source === undefined
         ? {}
         : { source: readSlotRef(raw.source, `${field}.source`) }),
-      count: readInteger(raw.count, `${field}.count`, 1, 64 * 64),
-      item: readItemConstraint(raw.item, `${field}.item`),
+      count,
+      item,
     };
   }
   if (raw.kind === "wait_output") {
@@ -848,9 +920,13 @@ function readFurnaceStep(
         : { timeoutMs: readInteger(raw.timeoutMs, `${field}.timeoutMs`, 1_000, 120_000) }),
     };
   }
-  if (raw.kind === "take_output") {
+  if (
+    raw.kind === "take_output" ||
+    raw.kind === "take_input" ||
+    raw.kind === "take_fuel"
+  ) {
     return {
-      kind: "take_output",
+      kind: raw.kind,
       ...(raw.destination === undefined
         ? {}
         : { destination: readSlotRef(raw.destination, `${field}.destination`) }),
@@ -1230,41 +1306,58 @@ const POSITION_OF_SELF = (
   return { position: { x: point.x, y: point.y, z: point.z } };
 };
 
+export interface ActionTemplateExtras {
+  readonly capabilities?: () => MinecraftCapabilities | undefined;
+  readonly environment?: () => CapabilityEnvironment;
+  readonly now?: () => number;
+}
+
 export function createActionTemplates(
-  actions: MinecraftActionPort
+  actions: MinecraftActionPort,
+  extras?: ActionTemplateExtras
 ): readonly MinecraftBaseTemplate[] {
   return Object.freeze([
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/look",
       implementationId: "minecraft.base.look",
+      implementationVersion: "1.0.1",
       operationName: "Turn to exact angles",
       noun: "view angles",
       preconditions: ["the body is connected and its view is readable"],
       inputConstraints: {
-        yaw: "finite radians (Mineflayer convention: 0=North(-Z), +PI/2=West(-X), +-PI=South(+Z), -PI/2=East(+X); atan2(-dx, -dz))",
-        pitch: "radians in [-PI/2, PI/2] (negative looks down, positive looks up)",
+        yaw: "finite radians (Mineflayer: 0=N/-Z, +PI/2=W/-X, +-PI=S/+Z, -PI/2=E/+X; atan2(-dx,-dz)); mutually exclusive with direction and target",
+        direction: "N | NE | E | SE | S | SW | W | NW; mutually exclusive with yaw and target",
+        target: "world {x, y, z} point to aim at from eye position; mutually exclusive with yaw, direction, and pitch",
+        pitch: "radians in [-PI/2, PI/2] (negative looks down, positive looks up); defaults to 0 with yaw/direction; disallowed with target",
         timeoutMs: TIMEOUT(8_000),
       },
       evidence: [
-        "the B05 action receipt with observed yaw/pitch readback",
+        "the B05 action receipt with observed yaw/pitch readback and compass facing",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readLookInput,
       invoke: (input, request) =>
         actions.look({
-          yaw: input.yaw,
-          pitch: input.pitch,
+          ...(input.yaw === undefined ? {} : { yaw: input.yaw }),
+          ...(input.direction === undefined ? {} : { direction: input.direction }),
+          ...(input.target === undefined ? {} : { target: input.target }),
+          ...(input.pitch === undefined ? {} : { pitch: input.pitch }),
           ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
           ...signalOf(request),
         }),
-      output: (_input, receipt) => ({
-        ...(typeof receipt.inputs.yaw === "number"
-          ? { yaw: receipt.inputs.yaw }
-          : {}),
-        ...(typeof receipt.inputs.pitch === "number"
-          ? { pitch: receipt.inputs.pitch }
-          : {}),
-      }),
+      output: (_input, receipt) => {
+        const pose = receipt.observedEffects.find(
+          (effect) =>
+            effect.kind === "self.pose" &&
+            isRecord(effect.observed)
+        )?.observed as Readonly<Record<string, unknown>> | undefined;
+        const yaw = typeof pose?.yaw === "number" ? pose.yaw : receipt.inputs.yaw;
+        const pitch = typeof pose?.pitch === "number" ? pose.pitch : receipt.inputs.pitch;
+        return {
+          ...(typeof yaw === "number" ? { yaw } : {}),
+          ...(typeof pitch === "number" ? { pitch } : {}),
+        };
+      },
     }),
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/press_keys",
@@ -1607,25 +1700,108 @@ export function createActionTemplates(
         }),
       output: (input) => ({ item: input.item, destination: input.destination }),
     }),
-    actionTemplate(actions, {
-      bindingKey: "minecraft-mineflayer/base/dismount",
-      implementationId: "minecraft.base.dismount",
-      operationName: "Dismount the current vehicle",
-      noun: "dismount",
-      preconditions: ["the body is riding a vehicle"],
-      inputConstraints: { timeoutMs: TIMEOUT(5_000) },
-      evidence: [
-        "the B05 action receipt with vehicle readback",
-        "the durable B06 operation record keyed by the L4 operationId",
-      ],
-      read: readDismountInput,
-      invoke: (input, request) =>
-        actions.dismount({
-          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
-          ...signalOf(request),
-        }),
-      output: (_input, receipt) => POSITION_OF_SELF(receipt),
-    }),
+    (() => {
+      const baseDismount = actionTemplate(actions, {
+        bindingKey: "minecraft-mineflayer/base/dismount",
+        implementationId: "minecraft.base.dismount",
+        operationName: "Dismount the current vehicle (optionally recovering a boat or raft)",
+        noun: "dismount",
+        preconditions: [
+          "the body is riding a vehicle",
+          "recover=true applies only to a dismounted boat or raft within hit reach",
+        ],
+        inputConstraints: {
+          timeoutMs: TIMEOUT(5_000),
+          recover: "optional boolean; when true, break and pick up a dismounted boat/raft",
+          recoverTimeoutMs: "optional integer 1000..15000 ms (default 8000)",
+        },
+        evidence: [
+          "the B05 action receipt with vehicle readback",
+          "when recover=true, hit/pickup receipts and carried boat inventory delta",
+          "the durable B06 operation record keyed by the L4 operationId",
+        ],
+        read: readDismountInput,
+        invoke: (input, request) =>
+          actions.dismount({
+            ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+            ...signalOf(request),
+          }),
+        output: (_input, receipt) => POSITION_OF_SELF(receipt),
+      });
+      return {
+        ...baseDismount,
+        async invoke(request: MinecraftBaseActionRequest): Promise<MinecraftBaseActionOutcome> {
+          const input = readDismountInput(request.inputs);
+          if (input.recover !== true) {
+            return baseDismount.invoke(request);
+          }
+          const capabilities = extras?.capabilities?.();
+          const environment = extras?.environment?.();
+          const now = extras?.now?.() ?? 0;
+          if (capabilities === undefined || environment === undefined) {
+            const receipt = unavailableReceipt({
+              operationId: request.operationId,
+              environment:
+                environment ?? {
+                  worldIdentity: "unbound",
+                  worldGeneration: "unbound",
+                  dimension: "unbound",
+                  sourceEpoch: 0,
+                  environmentRevision: "unbound",
+                  ownerId: "unbound",
+                },
+              now,
+              code: "capability_unavailable",
+              reason:
+                capabilities === undefined
+                  ? "the owner does not expose this capability seam"
+                  : "the adapter environment is not bound",
+            });
+            return Object.freeze({
+              receipt,
+              output: Object.freeze({
+                ...requestOutput(receipt),
+                ...optional(receipt.stopReason ?? undefined, "stopReason"),
+                ...optional(receipt.summary, "summary"),
+              }),
+            });
+          }
+          const result = await capabilities.dismountVehicle({
+            ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+            recover: true,
+            ...(input.recoverTimeoutMs === undefined
+              ? {}
+              : { recoverTimeoutMs: input.recoverTimeoutMs }),
+            ...signalOf(request),
+          });
+          const receipt = capabilityReceipt({
+            operationId: request.operationId,
+            inputs: request.inputs,
+            reservedEffects: request.reservedEffects,
+            result: result as CapabilityResultView,
+            environment,
+            now,
+          });
+          return Object.freeze({
+            receipt,
+            output: Object.freeze({
+              ...requestOutput(receipt),
+              ...optional(receipt.stopReason ?? undefined, "stopReason"),
+              ...optional(receipt.summary, "summary"),
+              ...(result.position === null ? {} : { position: result.position }),
+              ...(result.dismounted === null ? {} : { dismounted: result.dismounted }),
+              recovered: result.recovered,
+              ...(result.vehicleEntityId === null
+                ? {}
+                : { vehicleEntityId: result.vehicleEntityId }),
+              ...(result.recoveredItem === null
+                ? {}
+                : { recoveredItem: result.recoveredItem }),
+            }),
+          });
+        },
+      };
+    })(),
     actionTemplate(actions, {
       bindingKey: "minecraft-mineflayer/base/respawn",
       implementationId: "minecraft.base.respawn",

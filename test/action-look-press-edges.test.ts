@@ -147,3 +147,140 @@ test("press_keys rejects an over-long timeout and an unsupported transport", asy
     await adapter.shutdown();
   });
 });
+
+test("look converts compass directions and world targets into Mineflayer radians and reports facing", async (t) => {
+  await t.test("compass direction table", async () => {
+    const cases = [
+      { direction: "N", expectedYaw: 0, facing: "N(-Z)", pitch: undefined, expectedPitch: 0, tilt: "level" },
+      { direction: "NE", expectedYaw: -Math.PI / 4, facing: "NE(+X,-Z)", pitch: undefined, expectedPitch: 0, tilt: "level" },
+      { direction: "E", expectedYaw: -Math.PI / 2, facing: "E(+X)", pitch: 0.3, expectedPitch: 0.3, tilt: "up" },
+      { direction: "SE", expectedYaw: (-3 * Math.PI) / 4, facing: "SE(+X,+Z)", pitch: -0.4, expectedPitch: -0.4, tilt: "down" },
+      { direction: "S", expectedYaw: -Math.PI, facing: "S(+Z)", pitch: undefined, expectedPitch: 0, tilt: "level" },
+      { direction: "SW", expectedYaw: (3 * Math.PI) / 4, facing: "SW(-X,+Z)", pitch: undefined, expectedPitch: 0, tilt: "level" },
+      { direction: "W", expectedYaw: Math.PI / 2, facing: "W(-X)", pitch: undefined, expectedPitch: 0, tilt: "level" },
+      { direction: "NW", expectedYaw: Math.PI / 4, facing: "NW(-X,-Z)", pitch: undefined, expectedPitch: 0, tilt: "level" },
+    ] as const;
+
+    const transport = createActionTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    for (const tc of cases) {
+      const result = await adapter.actions.look({
+        direction: tc.direction,
+        ...(tc.pitch === undefined ? {} : { pitch: tc.pitch }),
+      });
+      assert.equal(result.status, "completed", tc.direction);
+      const observedYaw = bot.entity.yaw as number;
+      const yawDelta = Math.abs(
+        (((observedYaw - tc.expectedYaw + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI
+      );
+      assert.ok(yawDelta < 0.001, `${tc.direction}: expected yaw ~${tc.expectedYaw}, got ${observedYaw}`);
+      assert.ok(Math.abs((bot.entity.pitch as number) - tc.expectedPitch) < 0.001, tc.direction);
+      assert.ok(result.summary.includes(`facing ${tc.facing}`), `${tc.direction}: ${result.summary}`);
+      assert.ok(result.summary.includes(`(${tc.tilt})`), `${tc.direction}: ${result.summary}`);
+    }
+    await adapter.shutdown();
+  });
+
+  await t.test("world target derives Mineflayer yaw and pitch from eye position", async () => {
+    const cases = [
+      {
+        label: "due south level (+Z)",
+        eyeHeight: 1.62,
+        target: { x: 0.5, y: 65.62, z: 10.5 },
+        expectedYaw: Math.PI,
+        expectedPitch: 0,
+        facing: "S(+Z)",
+        tilt: "level",
+      },
+      {
+        label: "southeast and downward (+X, +Z, -Y)",
+        eyeHeight: 1.62,
+        target: { x: 4.5, y: 61.62, z: 4.5 },
+        expectedYaw: (-3 * Math.PI) / 4,
+        expectedPitch: Math.atan2(-4, Math.hypot(4, 4)),
+        facing: "SE(+X,+Z)",
+        tilt: "down",
+      },
+      {
+        label: "straight up preserves current yaw",
+        eyeHeight: 1.62,
+        initialYaw: Math.PI / 2,
+        target: { x: 0.5, y: 70.62, z: 0.5 },
+        expectedYaw: Math.PI / 2,
+        expectedPitch: Math.PI / 2,
+        facing: "W(-X)",
+        tilt: "up",
+      },
+      {
+        label: "fallback eyeHeight 1.62 when entity.eyeHeight is absent",
+        eyeHeight: undefined,
+        target: { x: 0.5, y: 65.62, z: -9.5 },
+        expectedYaw: 0,
+        expectedPitch: 0,
+        facing: "N(-Z)",
+        tilt: "level",
+      },
+    ] as const;
+
+    const transport = createActionTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    for (const tc of cases) {
+      bot.entity = {
+        position: { x: 0.5, y: 64, z: 0.5 },
+        yaw: "initialYaw" in tc ? tc.initialYaw : 0,
+        pitch: 0,
+        ...(tc.eyeHeight === undefined ? {} : { eyeHeight: tc.eyeHeight }),
+      };
+      const result = await adapter.actions.look({ target: tc.target });
+      assert.equal(result.status, "completed", tc.label);
+      const observedYaw = bot.entity.yaw as number;
+      const yawDelta = Math.abs(
+        (((observedYaw - tc.expectedYaw + Math.PI) % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2) - Math.PI
+      );
+      assert.ok(yawDelta < 0.001, `${tc.label}: expected yaw ~${tc.expectedYaw}, got ${observedYaw}`);
+      assert.ok(Math.abs((bot.entity.pitch as number) - tc.expectedPitch) < 0.001, tc.label);
+      assert.ok(result.summary.includes(`facing ${tc.facing}`), `${tc.label}: ${result.summary}`);
+      assert.ok(result.summary.includes(`(${tc.tilt})`), `${tc.label}: ${result.summary}`);
+    }
+    await adapter.shutdown();
+  });
+
+  await t.test("yaw without pitch defaults to level and rejects invalid selector combinations", async () => {
+    const transport = createActionTransport();
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+
+    const levelNorth = await adapter.actions.look({ yaw: 0 });
+    assert.equal(levelNorth.status, "completed");
+    assert.equal(bot.entity.pitch, 0);
+    assert.ok(levelNorth.summary.includes("facing N(-Z)"), levelNorth.summary);
+    assert.ok(levelNorth.summary.includes("(level)"), levelNorth.summary);
+
+    const rejections = [
+      { label: "empty request", req: {} },
+      { label: "pitch only", req: { pitch: 0 } },
+      { label: "yaw and direction", req: { yaw: 0, direction: "S" as const } },
+      { label: "direction and target", req: { direction: "S" as const, target: { x: 1, y: 65, z: 2 } } },
+      { label: "target with pitch", req: { target: { x: 1, y: 65, z: 2 }, pitch: 0 } },
+      { label: "invalid direction", req: { direction: "UP" as never } },
+      { label: "non-finite target", req: { target: { x: Number.NaN, y: 65, z: 2 } } },
+      { label: "target coinciding with eye", req: { target: { x: 0.5, y: 65.62, z: 0.5 } } },
+    ] as const;
+
+    bot.entity = { position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62, yaw: 0, pitch: 0 };
+    for (const tc of rejections) {
+      const result = await adapter.actions.look(tc.req);
+      assert.equal(result.status, "rejected", tc.label);
+      assert.equal(result.stopReason, "invalid_input", tc.label);
+    }
+
+    bot.entity = {};
+    const unreadablePos = await adapter.actions.look({ target: { x: 5, y: 65, z: 5 } });
+    assert.equal(unreadablePos.status, "rejected");
+    assert.equal(unreadablePos.stopReason, "invalid_input");
+
+    await adapter.shutdown();
+  });
+});

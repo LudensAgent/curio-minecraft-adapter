@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "look",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Rotate the view to the exact yaw and pitch supplied by the caller and report the observed angles. The adapter never selects a viewing direction.",
+    "description": "Rotate the view by compass direction (N/NE/E/SE/S/SW/W/NW), world target {x,y,z}, or Mineflayer radians yaw (0=N/-Z, +PI/2=W/-X, +-PI=S/+Z, -PI/2=E/+X) and pitch (>0 up, <0 down), and report observed facing. The adapter never selects a viewing direction.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.look.input",
       "version": "1"
@@ -31,6 +31,6 @@
   "implementation": {
     "bindingKey": "minecraft-mineflayer/base/look",
     "implementationId": "minecraft.base.look",
-    "implementationVersion": "1.0.0"
+    "implementationVersion": "1.0.1"
   }
 }

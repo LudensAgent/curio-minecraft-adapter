@@ -77,13 +77,14 @@ export function describeNetherPortalOpening(
     { x: pos.x, y: pos.y - 1, z: pos.z },
     { x: pos.x, y: pos.y - 2, z: pos.z },
     { x: pos.x, y: pos.y - 3, z: pos.z },
+    { x: pos.x, y: pos.y + 1, z: pos.z },
   ]);
   const root = facts[0];
   if (root === undefined || root.status !== "observed" || root.block !== "nether_portal") {
     return null;
   }
   let floorY = pos.y;
-  for (let i = 1; i < facts.length; i += 1) {
+  for (let i = 1; i <= 3; i += 1) {
     const below = facts[i];
     if (below !== undefined && below.status === "observed" && below.block === "nether_portal") {
       floorY = pos.y - i;
@@ -91,14 +92,27 @@ export function describeNetherPortalOpening(
       break;
     }
   }
+  const above = facts[4];
+  const lintelBlocked =
+    floorY < pos.y &&
+    above !== undefined &&
+    above.status === "observed" &&
+    above.block !== null &&
+    above.block !== "nether_portal" &&
+    above.block !== "air" &&
+    above.block !== "cave_air" &&
+    above.block !== "void_air";
+  const lintelNote = lintelBlocked
+    ? `; top frame ${above.block} at y=${pos.y + 1} blocks head at y=${pos.y} (enter at y=${floorY}, do not mine frame)`
+    : "";
   const axis = root.properties?.axis;
   if (axis === "x") {
-    return `nether_portal axis=x opens on N/S at floor y=${floorY}: (${pos.x},${floorY},${pos.z - 1}) or (${pos.x},${floorY},${pos.z + 1}) (E/W are frame pillars)`;
+    return `nether_portal axis=x opens on N/S at floor y=${floorY}: (${pos.x},${floorY},${pos.z - 1}) or (${pos.x},${floorY},${pos.z + 1}) (E/W are frame pillars)${lintelNote}`;
   }
   if (axis === "z") {
-    return `nether_portal axis=z opens on E/W at floor y=${floorY}: (${pos.x - 1},${floorY},${pos.z}) or (${pos.x + 1},${floorY},${pos.z}) (N/S are frame pillars)`;
+    return `nether_portal axis=z opens on E/W at floor y=${floorY}: (${pos.x - 1},${floorY},${pos.z}) or (${pos.x + 1},${floorY},${pos.z}) (N/S are frame pillars)${lintelNote}`;
   }
-  return floorY !== pos.y ? `nether_portal floor is at y=${floorY}` : null;
+  return floorY !== pos.y ? `nether_portal floor is at y=${floorY}${lintelNote}` : null;
 }
 
 export function observePortal(

@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "furnace.operate",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Run caller-specified furnace steps (put_input, put_fuel, wait_output, take_output) against the exact furnace block. wait_output waits for its count (defaulting to the immediate next take_output count, or 1). The adapter never chooses inputs, fuel, output, or wait timing.",
+    "description": "steps {kind,item:{name},count}: put_input|put_fuel|wait_output|take_output|take_input|take_fuel. Run caller-specified furnace steps against the exact furnace block. put_input/put_fuel accept count or item.count; take_input/take_fuel/take_output withdraw slots (omit count for full stack); wait_output waits for its count (defaulting to the immediate next take_output count, or 1). The adapter never chooses inputs, fuel, output, or wait timing.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.furnace.operate.input",
       "version": "1"

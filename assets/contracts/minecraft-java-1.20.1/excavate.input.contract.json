@@ -18,7 +18,7 @@
           "W",
           "NW"
         ],
-        "description": "Tunnel accepts all eight directions. stairs_down and stairs_up require cardinal directions N, E, S, W."
+        "description": "Required for tunnel (all 8 compass directions) and stairs_down/stairs_up (cardinal N, E, S, W); optional for shaft_down."
       },
       "mode": {
         "type": "string",
@@ -26,9 +26,10 @@
           "tunnel",
           "stairs_down",
           "stairs_up",
-          "stairs"
+          "stairs",
+          "shaft_down"
         ],
-        "description": "tunnel: 0 Y/step; stairs_down (alias stairs): -1 Y/step (same-column 180-deg turn cuts upper stair floor); stairs_up: +1 Y/step"
+        "description": "tunnel: 0 Y/step; stairs_down (stairs): -1 Y/step; stairs_up: +1 Y/step; shaft_down: -1 Y/step vertical dig beneath feet (direction optional)"
       },
       "length": {
         "type": "number",
@@ -108,6 +109,7 @@
       }
     },
     "optional": [
+      "direction",
       "authorization",
       "tool",
       "floorBlock",

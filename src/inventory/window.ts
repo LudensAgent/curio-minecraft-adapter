@@ -110,6 +110,7 @@ export const CRAFTING_WINDOW_TYPES: ReadonlySet<string> = new Set([
 
 export const DOUBLE_CHEST_SLOT_COUNT = 54;
 const MAX_CLICKS = 128;
+const MAX_TRANSACTION_CLICKS = 512;
 const MAX_CONTAINER_REACH = 4.5;
 
 const CHEST_LID_BLOCKS: ReadonlySet<string> = new Set([
@@ -701,8 +702,13 @@ export interface WindowTransaction {
 
 export function requireWindowTransaction(
   execution: MinecraftActionExecution,
-  context: MinecraftWindowContext
+  context: MinecraftWindowContext,
+  maxClicks?: number
 ): WindowTransaction {
+  const clickBudget =
+    maxClicks !== undefined && Number.isFinite(maxClicks)
+      ? Math.min(MAX_TRANSACTION_CLICKS, Math.max(MAX_CLICKS, Math.floor(maxClicks)))
+      : MAX_CLICKS;
   const bot = execution.bot;
   const window = activeWindowObject(bot);
   if (window === null) {
@@ -795,10 +801,10 @@ export function requireWindowTransaction(
           "the window this transaction started in is no longer active"
         );
       }
-      if (clicks.length >= MAX_CLICKS) {
+      if (clicks.length >= clickBudget) {
         throw new MinecraftActionInterruption(
           "timeout",
-          `the transaction exceeded its ${MAX_CLICKS} click budget`
+          `the transaction exceeded its ${clickBudget} click budget`
         );
       }
       execution.checkContext();
@@ -937,7 +943,8 @@ export async function openContainer(
   context: MinecraftWindowContext,
   target: MinecraftContainerTarget,
   acceptsType: (type: string) => boolean,
-  opener?: (block: unknown) => Promise<unknown>
+  opener?: (block: unknown) => Promise<unknown>,
+  maxClicks?: number
 ): Promise<OpenContainerResult> {
   const bot = execution.bot;
   const open = opener ?? bot.openBlock?.bind(bot);
@@ -1053,7 +1060,7 @@ export async function openContainer(
       `opened window type ${type ?? "unknown"} is not the requested container${stationHint}`
     );
   }
-  const transaction = requireWindowTransaction(execution, context);
+  const transaction = requireWindowTransaction(execution, context, maxClicks);
   const partnerPosition =
     transaction.initial.inventoryStart === DOUBLE_CHEST_SLOT_COUNT
       ? findDoubleChestPartnerPosition(bot, target.position, read.block, name)
@@ -1088,12 +1095,31 @@ export function containerFactOf(
   });
 }
 
+/**
+ * Emit Mineflayer's window-level `'close'` event so plugin listeners attached
+ * via `window.once('close', ...)` (such as `openFurnace`'s `craft_progress_bar`
+ * listener on `bot._client`) are detached even when closed via `bot.closeWindow`
+ * or a server-driven `close_window` packet.
+ */
+export function emitWindowClose(window: unknown): void {
+  if (isRecord(window) && typeof window.emit === "function") {
+    try {
+      (window.emit as (event: string) => unknown)("close");
+    } catch {
+      // Best-effort listener cleanup.
+    }
+  }
+}
+
 export async function closeIfActive(
   execution: MinecraftActionExecution,
   window: unknown
 ): Promise<boolean> {
   const bot = execution.bot;
-  if (bot.currentWindow !== window) return false;
+  if (bot.currentWindow !== window) {
+    emitWindowClose(window);
+    return false;
+  }
   const task = (): Promise<unknown> | unknown => {
     if (typeof bot.closeWindow === "function") {
       return bot.closeWindow(window);
@@ -1117,6 +1143,8 @@ export async function closeIfActive(
   } catch {
     return false;
   }
-  return bot.currentWindow === null || bot.currentWindow === undefined;
+  const closed = bot.currentWindow === null || bot.currentWindow === undefined;
+  if (closed) emitWindowClose(window);
+  return closed;
 }
 

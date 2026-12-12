@@ -353,6 +353,181 @@ test("applyBuildBatch validates and executes explicit mine/place/use_item steps 
   }
 });
 
+test("applyBuildBatch reports non-matching-tool mines factually without equipping", async (t) => {
+  const positionA = { x: 6, y: 64, z: 0 };
+  const positionB = { x: 7, y: 64, z: 0 };
+  const cellKey = (pos: { x: number; y: number; z: number }) => `${pos.x},${pos.y},${pos.z}`;
+
+  const buildDeps = (
+    observeds: Readonly<Record<string, Record<string, unknown>>>
+  ): MinecraftCapabilityDependencies => {
+    const world = new Map<string, string>([
+      [cellKey(positionA), "spruce_log"],
+      [cellKey(positionB), "stone"],
+    ]);
+    let seq = 0;
+    const body: MinecraftCapabilityBody = {
+      actions: {
+        look: async () => assert.fail("unexpected look"),
+        pressKeys: async () => assert.fail("unexpected pressKeys"),
+        interact: async () => assert.fail("unexpected interact"),
+        useItemHold: async () => assert.fail("unexpected useItemHold"),
+        hitEntity: async () => assert.fail("unexpected hitEntity"),
+        equip: async () => assert.fail("unexpected equip"),
+        dismount: async () => assert.fail("unexpected dismount"),
+        mineCell: async (req) => {
+          seq += 1;
+          const k = cellKey(req.position);
+          world.set(k, "air");
+          const observed = observeds[k];
+          return {
+            ...fakeReceipt(`m${seq}`, "mine_cell", "completed"),
+            observedEffects: observed === undefined
+              ? []
+              : [{ kind: "block.harvest", target: k, observed, source: "readback", observedAt: 1_010 }],
+          };
+        },
+        placeCell: async () => assert.fail("unexpected placeCell"),
+        useItem: async () => assert.fail("unexpected useItem"),
+      },
+      captureSnapshot: () => fakeSnapshot(`cap-${seq}`),
+      readEnvironmentIdentity: () => ({
+        worldIdentity: "world-1",
+        dimension: "overworld",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        ownerId: "owner-1",
+      }),
+      readBlocks: (positions) => ({
+        onlineState: "online" as const,
+        capturedAt: 1_000,
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        worldIdentity: "world-1",
+        dimension: "overworld",
+        facts: positions.map((pos) => ({
+          position: pos,
+          status: "observed" as const,
+          block: world.get(cellKey(pos)) ?? "air",
+          stateId: 0,
+          properties: {},
+          origin: "local_sensor" as const,
+          method: "bot.blockAt" as const,
+          observedAt: 1_000,
+        })),
+      }),
+    };
+    return { body, now: () => 1_000 };
+  };
+
+  const mineA = { kind: "mine" as const, position: positionA };
+  const mineB = { kind: "mine" as const, position: positionB };
+  const slowObserved = {
+    canHarvest: true,
+    toolClassMatched: false,
+    effectiveToolClass: "axe",
+    heldItem: "cobblestone",
+    observedEffectiveTools: [{ name: "iron_axe", slot: 38 }],
+  };
+
+  const scenarios: ReadonlyArray<{
+    readonly label: string;
+    readonly observeds: Readonly<Record<string, Record<string, unknown>>>;
+    readonly steps: MinecraftBuildBatchRequest["steps"];
+    readonly diagnostics: readonly string[];
+    readonly includes: readonly string[];
+    readonly excludes: readonly string[];
+    readonly exactSummary: string | null;
+  }> = [
+    {
+      label: "slow mine with an axe available surfaces a factual note",
+      observeds: { [cellKey(positionA)]: slowObserved },
+      steps: [mineA],
+      diagnostics: [
+        "step[0] (mine@6,64,0) mined with non-matching held cobblestone (effective tool class: axe)",
+      ],
+      includes: [
+        "non-matching tool mine: 1 mine step(s) mined with held cobblestone at bare-hand speed",
+        "effective tool class: axe",
+        "iron_axe slot 38",
+        "pass tool: { item, inventorySlot? } on mine steps",
+      ],
+      excludes: ["no-drop harvest"],
+      exactSummary: null,
+    },
+    {
+      label: "matching tool mine stays quiet",
+      observeds: {
+        [cellKey(positionB)]: { canHarvest: true, toolClassMatched: true, heldItem: "iron_pickaxe" },
+      },
+      steps: [mineB],
+      diagnostics: [],
+      includes: [],
+      excludes: ["non-matching tool mine", "no-drop harvest"],
+      exactSummary: "build.apply_batch completed all 1/1 steps",
+    },
+    {
+      label: "mixed batch surfaces both no-drop and slow-mine facts",
+      observeds: {
+        [cellKey(positionA)]: { canHarvest: false, heldItem: "cobblestone" },
+        [cellKey(positionB)]: slowObserved,
+      },
+      steps: [mineA, mineB],
+      diagnostics: [
+        "step[0] (mine@6,64,0) removed block without harvest drops (held=cobblestone)",
+        "step[1] (mine@7,64,0) mined with non-matching held cobblestone (effective tool class: axe)",
+      ],
+      includes: [
+        "no-drop harvest: 1 mine step(s) could not harvest with held cobblestone; pass tool: { item } on mine steps",
+        "non-matching tool mine: 1 mine step(s) mined with held cobblestone at bare-hand speed",
+      ],
+      excludes: [],
+      exactSummary: null,
+    },
+    {
+      label: "wear-only non-matching sword mine without effectiveToolClass omits class clause and hints empty hand",
+      observeds: {
+        [cellKey(positionA)]: {
+          canHarvest: true,
+          toolClassMatched: false,
+          heldItem: "stone_sword",
+          nonMatchingToolWear: 2,
+        },
+      },
+      steps: [mineA],
+      diagnostics: [
+        "step[0] (mine@6,64,0) mined with non-matching held stone_sword",
+      ],
+      includes: [
+        "non-matching tool mine: 1 mine step(s) mined with held stone_sword at bare-hand speed",
+        'pass tool: { item: "empty" } to avoid tool wear',
+      ],
+      excludes: ["effective tool class", "no-drop harvest"],
+      exactSummary: null,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    await t.test(scenario.label, async () => {
+      const result = await applyBuildBatch(buildDeps(scenario.observeds), {
+        steps: scenario.steps,
+      });
+      assert.equal(result.status, "completed", result.summary);
+      assert.equal(result.completedCount, scenario.steps.length);
+      assert.deepEqual(result.diagnostics, [...scenario.diagnostics]);
+      for (const fragment of scenario.includes) {
+        assert.ok(result.summary.includes(fragment), `expected "${fragment}" in: ${result.summary}`);
+      }
+      for (const fragment of scenario.excludes) {
+        assert.equal(result.summary.includes(fragment), false, `unexpected "${fragment}" in: ${result.summary}`);
+      }
+      if (scenario.exactSummary !== null) {
+        assert.equal(result.summary, scenario.exactSummary);
+      }
+    });
+  }
+});
+
 test("placeBlock verifies the placed block and measures consumption of the supplied item", async (t) => {
   const position = { x: 2, y: 64, z: 0 };
   for (const [item, placed, substrate] of [
@@ -457,6 +632,88 @@ test("block.gather can target only mature crops", async (t) => {
       if (scenario.immature !== undefined) {
         assert.equal(result.stopReason, "no_observed_target");
         assert.match(result.summary, /2 immature wheat blocks?.*matureOnly=true/);
+      }
+    });
+  }
+});
+
+test("block.gather matureOnly filters berry-bearing cave_vines and cave_vines_plant without overriding matureOnly=false", async (t) => {
+  const first = { x: 1, y: 65, z: 0 };
+  const second = { x: 2, y: 65, z: 0 };
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly name: "cave_vines" | "cave_vines_plant";
+    readonly berries: readonly (boolean | string | undefined)[];
+    readonly matureOnly: boolean;
+    readonly mined: readonly { x: number; y: number; z: number }[];
+    readonly expectSkippedHint?: RegExp;
+  }> = [
+    {
+      label: "cave_vines matureOnly=true mines only berries=true",
+      name: "cave_vines",
+      berries: [false, true],
+      matureOnly: true,
+      mined: [second],
+    },
+    {
+      label: "cave_vines_plant matureOnly=true handles string boolean props",
+      name: "cave_vines_plant",
+      berries: ["false", "true"],
+      matureOnly: true,
+      mined: [second],
+    },
+    {
+      label: "cave_vines matureOnly=true skips all barren vines with explicit count",
+      name: "cave_vines",
+      berries: [false, false],
+      matureOnly: true,
+      mined: [],
+      expectSkippedHint: /2 cave_vines block\(s\) without berries observed within radius were skipped by matureOnly=true/,
+    },
+    {
+      label: "cave_vines matureOnly=false preserves default harvesting of barren vine",
+      name: "cave_vines",
+      berries: [false, true],
+      matureOnly: false,
+      mined: [first],
+    },
+  ];
+
+  for (const scenario of cases) {
+    await t.test(scenario.label, async (t) => {
+      const transport = createActionTransport({
+        blocks: [
+          ...[0, 1, 2].flatMap((x) => [64, 65, 66].map((y) => block(y === 64 ? "stone" : "air", { x, y, z: 0 }))),
+          ...[first, second].map((position, index) => {
+            const berries = scenario.berries[index];
+            return block(scenario.name, position, {
+              boundingBox: "empty",
+              props: berries === undefined ? {} : { berries },
+            });
+          }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const result = await createMinecraftCapabilities({ body: adapter }).gather({
+        block: scenario.name,
+        matureOnly: scenario.matureOnly,
+        collectDrops: false,
+        maxRadius: 3,
+        authorization: { edit: true },
+      });
+      assert.equal(result.status, scenario.mined.length > 0 ? "completed" : "blocked", result.summary);
+      assert.deepEqual(result.minedCells, scenario.mined);
+      for (const position of [first, second]) {
+        assert.equal(
+          bot.getBlock(position)?.name,
+          scenario.mined.some((target) => target === position) ? "air" : scenario.name
+        );
+      }
+      if (scenario.expectSkippedHint !== undefined) {
+        assert.equal(result.stopReason, "no_observed_target");
+        assert.match(result.summary, scenario.expectSkippedHint);
       }
     });
   }
@@ -1246,4 +1503,20 @@ test("build_apply_batch template rejects mismatched item/tool fields instead of 
       }
     });
   }
+});
+
+test("MINECRAFT_BLUEPRINT_DESIGN_SPEC declares placement geometry failure reasons without target_occluded", () => {
+  const reasons = MINECRAFT_BLUEPRINT_DESIGN_SPEC.placementGeometryFailureReasons;
+  assert.deepEqual(reasons, [
+    "support_face_not_visible",
+    "support_face_mismatch",
+    "body_in_target",
+    "target_overlaps_body",
+    "support_not_solid",
+    "support_missing",
+    "target_occupied",
+    "target_not_replaceable",
+    "invalid_substrate",
+  ]);
+  assert.equal(reasons.includes("target_occluded"), false);
 });

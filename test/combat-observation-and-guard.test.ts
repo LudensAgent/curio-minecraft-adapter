@@ -4,6 +4,7 @@ import test from "node:test";
 import { isRecord } from "../src/base/input.ts";
 import { createMinecraftBaseTemplates } from "../src/base/templates.ts";
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import type { MinecraftTravelRequest, MinecraftTravelResult } from "../src/navigation/types.ts";
 import { block, createActionAdapter, createActionTransport, methods, startActionAdapter } from "./fixtures/action-owner.ts";
 import { createCapabilityBody, stubNavigation } from "./fixtures/capability-body.ts";
 
@@ -667,6 +668,152 @@ test("entity.engage guards the authorized approach and cooldown and releases at 
       assert.equal(result.shieldRaises, expectedRaises);
       assert.equal(result.shieldWearDelta, expectedWearDelta);
       assert.equal(bot.calls.some(({ method, args }) => method === "equip" && args[1] === "off-hand"), false);
+    });
+  }
+});
+
+test("entity.engage reports shield use as evidence without raising an unauthorized shield", async (t) => {
+  for (const [label, shieldOption, maxSwings, wearPerRelease, expectedTag, expectedRaises] of [
+    ["authorized shield with plural raises and wear", true, 2, 2, "[shield: 2 raises, -4 dur]", 2],
+    ["authorized shield with singular raise and wear", true, 1, 2, "[shield: 1 raise, -2 dur]", 1],
+    ["authorized shield without wear", true, 1, 0, "[shield: 1 raise]", 1],
+    ["authorization omitted", undefined, 1, 0, null, 0],
+    ["authorization false", false, 1, 0, null, 0],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        items: [
+          { name: "iron_sword", slot: 36, count: 1 },
+          { name: "shield", slot: 45, count: 1, durabilityUsed: 4 },
+        ],
+        blocks: [0, 1, 2, 3, 4, 5].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
+        entities: [{ id: 42, type: "hostile", name: "skeleton", isValid: true, position: { x: 5.5, y: 64, z: 0.5 } }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      bot.attack = (entity) => { bot.emit("entityHurt", entity, bot.entity); };
+      const shield = bot.inventory.slots[45];
+      assert.ok(shield);
+      const deactivate = bot.deactivateItem.bind(bot);
+      bot.deactivateItem = () => {
+        shield.durabilityUsed = (shield.durabilityUsed ?? 0) + wearPerRelease;
+        deactivate();
+      };
+      const navigation = stubNavigation(createCapabilityBody(), {
+        status: "ARRIVED",
+        after: () => { bot.entity.position = { x: 3.5, y: 64, z: 0.5 }; },
+      });
+      const result = await createMinecraftCapabilities({ body: adapter, navigation }).engageEntity({
+        delegationId: "shield-evidence", entityId: 42, maxSwings,
+        ...(shieldOption === undefined ? {} : { useOffHandShield: shieldOption }),
+      });
+      assert.equal(result.hitsConfirmed, maxSwings, result.summary);
+      assert.equal(result.swings, maxSwings, result.summary);
+      if (expectedTag === null) {
+        assert.equal(methods(bot).filter((method) => method === "activateItem").length, 0);
+        assert.equal(result.summary.includes("[shield:"), false, result.summary);
+        assert.equal(Object.hasOwn(result, "shieldRaises"), false);
+        assert.equal(Object.hasOwn(result, "shieldWearDelta"), false);
+      } else {
+        assert.equal(result.shieldRaises, expectedRaises, result.summary);
+        assert.ok(result.summary.includes(expectedTag), result.summary);
+      }
+    });
+  }
+});
+
+test("entity.engage budgets more approach wall time while the off-hand shield is authorized or raised", async (t) => {
+  for (const [label, useOffHandShield, callerGuard, expectedWallTimeMs] of [
+    ["authorized off-hand shield", true, false, 4_500],
+    ["caller-raised guard without authorization", false, true, 4_500],
+    ["unshielded approach", false, false, 1_200],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        items: [
+          { name: "iron_sword", slot: 36, count: 1 },
+          { name: "shield", slot: 45, count: 1 },
+        ],
+        blocks: [0, 1, 2, 3, 4, 5].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
+        entities: [{ id: 42, type: "hostile", name: "skeleton", isValid: true, position: { x: 5.5, y: 64, z: 0.5 } }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      bot.attack = (entity) => { bot.emit("entityHurt", entity, bot.entity); };
+      if (callerGuard) {
+        const raised = await invoke(baseSkills(adapter)("shield_guard"), { state: "raise", hand: "off-hand" });
+        assert.equal(raised.status, "completed", String(raised.summary));
+        assert.equal(adapter.actions.blocking, true);
+      }
+      const navigation = stubNavigation(createCapabilityBody(), {
+        status: "ARRIVED",
+        after: () => { bot.entity.position = { x: 3.5, y: 64, z: 0.5 }; },
+      });
+      const result = await createMinecraftCapabilities({ body: adapter, navigation }).engageEntity({
+        delegationId: "shield-budget", entityId: 42, maxSwings: 1,
+        ...(useOffHandShield ? { useOffHandShield: true } : {}),
+      });
+      assert.equal(result.hitsConfirmed, 1, result.summary);
+      assert.equal(navigation.requests.length, 1, result.summary);
+      assert.equal(navigation.requests[0]?.budget?.maxWallTimeMs, expectedWallTimeMs);
+    });
+  }
+});
+
+test("entity.engage retries an approach step that timed out after closing distance and stops when stalled", async (t) => {
+  for (const [label, useOffHandShield, timedOutPositionX, expectedStopReason, expectedSteps, expectContinue] of [
+    ["shielded step with progress", true, 2.4, "max_swings_reached", 2, true],
+    ["shielded step without progress", true, 0.55, "action_timeout", 1, false],
+    ["unshielded step with progress", false, 2.4, "max_swings_reached", 2, true],
+    ["unshielded step without progress", false, 0.55, "action_timeout", 1, false],
+  ] as const) {
+    await t.test(label, async (t) => {
+      const transport = createActionTransport({
+        items: [
+          { name: "iron_sword", slot: 36, count: 1 },
+          { name: "shield", slot: 45, count: 1 },
+        ],
+        blocks: [0, 1, 2, 3, 4, 5, 6].flatMap((x) => [64, 65].map((y) => block("air", { x, y, z: 0 }))),
+        entities: [{ id: 42, type: "hostile", name: "skeleton", isValid: true, position: { x: 6, y: 64, z: 0.5 } }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      bot.attack = (entity) => { bot.emit("entityHurt", entity, bot.entity); };
+      const timedOut = stubNavigation(createCapabilityBody(), {
+        status: "TIMEOUT", stopReason: "action_timeout",
+        after: () => { bot.entity.position = { x: timedOutPositionX, y: 64, z: 0.5 }; },
+      });
+      const arrived = stubNavigation(createCapabilityBody(), {
+        status: "ARRIVED",
+        after: () => { bot.entity.position = { x: 5.0, y: 64, z: 0.5 }; },
+      });
+      let steps = 0;
+      const navigation = {
+        async travelTo(request: MinecraftTravelRequest): Promise<MinecraftTravelResult> {
+          steps += 1;
+          return steps === 1 ? timedOut.travelTo(request) : arrived.travelTo(request);
+        },
+      };
+      const result = await createMinecraftCapabilities({ body: adapter, navigation }).engageEntity({
+        delegationId: "shield-timeout", entityId: 42, maxSwings: 1,
+        ...(useOffHandShield ? { useOffHandShield: true } : {}),
+      });
+      assert.equal(steps, expectedSteps, result.summary);
+      assert.equal(result.stopReason, expectedStopReason, result.summary);
+      const continuing = `${useOffHandShield ? "shielded approach" : "approach"} step 1 timed out after closing 5.5m->3.6m; continuing`;
+      if (expectContinue) {
+        assert.equal(result.hitsConfirmed, 1, result.summary);
+        assert.ok(result.diagnostics.includes(continuing), result.diagnostics.join("; "));
+      } else {
+        assert.equal(result.hitsConfirmed, 0, result.summary);
+        assert.equal(result.diagnostics.includes(continuing), false);
+      }
     });
   }
 });

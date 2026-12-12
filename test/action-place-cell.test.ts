@@ -872,6 +872,43 @@ test("place_cell reports a different placed block without calling it success", a
   await adapter.shutdown();
 });
 
+test("place_cell accepts wall-mounted block variants on side faces while rejecting mismatched blocks", async (t) => {
+  const cases = [
+    { label: "torch on side face becomes wall_torch", item: "torch", face: "east" as const, placed: "wall_torch", expected: "torch", status: "completed", stopReason: null },
+    { label: "soul_torch on side face becomes soul_wall_torch", item: "soul_torch", face: "east" as const, placed: "soul_wall_torch", expected: "soul_torch", status: "completed", stopReason: null },
+    { label: "redstone_torch on side face becomes redstone_wall_torch", item: "redstone_torch", face: "east" as const, placed: "redstone_wall_torch", expected: "redstone_torch", status: "completed", stopReason: null },
+    { label: "oak_sign on side face becomes oak_wall_sign", item: "oak_sign", face: "east" as const, placed: "oak_wall_sign", expected: "oak_sign", status: "completed", stopReason: null },
+    { label: "torch becoming redstone_wall_torch stays unexpected_block", item: "torch", face: "east" as const, placed: "redstone_wall_torch", expected: "torch", status: "unknown", stopReason: "unexpected_block" },
+  ];
+  for (const c of cases) {
+    await t.test(c.label, async () => {
+      const transport = placeTransport({
+        items: [{ name: c.item, count: 4, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      const place = bot.placeBlock.bind(bot);
+      bot.placeBlock = async (reference, normal) => {
+        await place(reference, normal);
+        bot.setBlock(block(c.placed, TARGET));
+      };
+
+      const result = await adapter.actions.placeCell({
+        position: TARGET,
+        item: c.item,
+        support: SUPPORT,
+        face: c.face,
+        inventorySlot: 36,
+        expectedPlacedBlock: c.expected,
+      });
+
+      assert.equal(result.status, c.status);
+      assert.equal(result.stopReason, c.stopReason);
+      await adapter.shutdown();
+    });
+  }
+});
+
 test("a cancelled placement reports the observed target and does not retry", async () => {
   const transport = placeTransport();
   const adapter = createActionAdapter(transport);

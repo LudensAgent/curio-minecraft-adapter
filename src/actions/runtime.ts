@@ -17,6 +17,7 @@ import { executeFishCast } from "./fishing.ts";
 import { executeSteerVehicle } from "./vehicle-drive.ts";
 import {
   executeChatSend,
+  executeClimbSegment,
   executeDismount,
   executeEquip,
   executeHitEntity,
@@ -71,6 +72,7 @@ import type {
   MinecraftActionType,
   MinecraftAnvilActionRequest,
   MinecraftChatSendActionRequest,
+  MinecraftClimbSegmentActionRequest,
   MinecraftControlKey,
   MinecraftControlLeaseReport,
   MinecraftCraftActionRequest,
@@ -133,6 +135,7 @@ export interface MinecraftActionRuntimeOptions {
 export interface MinecraftActionRuntime {
   readonly port: MinecraftActionPort;
   jumpTo?(request: MinecraftJumpToActionRequest): Promise<MinecraftActionResult>;
+  climbSegment?(request: MinecraftClimbSegmentActionRequest): Promise<MinecraftActionResult>;
   run(
     request: MinecraftActionRunRequest,
     execute: MinecraftActionExecutor
@@ -175,7 +178,7 @@ const HAND_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
 ]);
 
 const LOCOMOTION_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
-  "move_step", "jump_to", "walk_waypoints", "pillar_step", "press_keys", "steer_vehicle", "dismount", "respawn",
+  "move_step", "jump_to", "climb_segment", "walk_waypoints", "pillar_step", "press_keys", "steer_vehicle", "dismount", "respawn",
 ]);
 
 /**
@@ -188,6 +191,7 @@ const AUTO_CLOSE_BEFORE_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
   "press_keys",
   "move_step",
   "jump_to",
+  "climb_segment",
   "walk_waypoints",
   "pillar_step",
   "hit_entity",
@@ -209,6 +213,14 @@ async function tryCloseIdleContainerWindow(
   try {
     if (typeof bot.closeWindow === "function") {
       await Promise.resolve(bot.closeWindow(open));
+      if (
+        typeof open === "object" &&
+        open !== null &&
+        "emit" in open &&
+        typeof (open as { emit?: unknown }).emit === "function"
+      ) {
+        (open as { emit: (event: string) => unknown }).emit("close");
+      }
     } else if (
       typeof open === "object" &&
       open !== null &&
@@ -919,9 +931,22 @@ export function createMinecraftActionRuntime(
       ),
       (execution) => executeJumpTo(execution, request)
     );
+  const climbSegment = (request: MinecraftClimbSegmentActionRequest) =>
+    run(
+      requestFor(
+        "climb_segment",
+        { position: request.target },
+        {
+          ...(request.waypoints === undefined ? {} : { waypoints: request.waypoints }),
+        },
+        { ...request, timeoutMs: request.timeoutMs ?? 6_000 }
+      ),
+      (execution) => executeClimbSegment(execution, request)
+    );
 
   const portShape: MinecraftActionPort = {
     jumpTo,
+    climbSegment,
     get deflecting() { return deflect.deflecting; },
     deflectGuard: (request) => run(
       requestFor("deflect_guard", { kind: "self" }, {
@@ -947,7 +972,17 @@ export function createMinecraftActionRuntime(
     ),
     look: (request) =>
       run(
-        requestFor("look", null, { yaw: request.yaw, pitch: request.pitch }, request),
+        requestFor(
+          "look",
+          null,
+          {
+            ...(request.yaw === undefined ? {} : { yaw: request.yaw }),
+            ...(request.direction === undefined ? {} : { direction: request.direction }),
+            ...(request.target === undefined ? {} : { target: request.target }),
+            ...(request.pitch === undefined ? {} : { pitch: request.pitch }),
+          },
+          request
+        ),
         (execution) => executeLook(execution, request)
       ),
     pressKeys: (request) =>
@@ -1294,6 +1329,7 @@ export function createMinecraftActionRuntime(
   return Object.freeze({
     port,
     jumpTo,
+    climbSegment,
     run,
     abortActive,
     stop,

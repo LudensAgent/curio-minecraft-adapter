@@ -320,22 +320,46 @@ test("plain glass is traversed without becoming evidence", async () => {
   assert.equal(reader.readCount(1, 64, 0), 1);
 });
 
-test("fluids and unknown shape data stop the ray conservatively", async () => {
+test("fluids emit opaque surface hits without x-raying behind, while unverified empty shapes stop conservatively", async () => {
   const water = new WorldReader();
   water.air(0, 64, 0);
   water.set(1, 64, 0, solidSample("water", []));
   water.set(2, 64, 0, solidSample("stone"));
   const waterResult = await scan(water);
-  assert.equal(waterResult.surfaces.length, 0);
-  assert.equal(waterResult.rayStops.unsupported_material, 1);
-  assert.deepEqual(waterResult.diagnostics, [
+  assert.deepEqual(
+    waterResult.surfaces.map((surface) => [surface.position.x, surface.name]),
+    [[1, "water"]]
+  );
+  assert.equal(waterResult.rayStops.surface, 1);
+  assert.equal(water.readCount(2, 64, 0), 0, "must never read behind water (zero x-ray)");
+
+  const lava = new WorldReader();
+  lava.air(0, 64, 0);
+  lava.set(1, 64, 0, solidSample("lava", []));
+  lava.set(2, 64, 0, solidSample("diamond_ore"));
+  const lavaResult = await scan(lava);
+  assert.deepEqual(
+    lavaResult.surfaces.map((surface) => [surface.position.x, surface.name]),
+    [[1, "lava"]]
+  );
+  assert.equal(lavaResult.rayStops.surface, 1);
+  assert.equal(lava.readCount(2, 64, 0), 0, "must never read behind lava (zero x-ray)");
+
+  const powderSnow = new WorldReader();
+  powderSnow.air(0, 64, 0);
+  powderSnow.set(1, 64, 0, solidSample("powder_snow", []));
+  powderSnow.set(2, 64, 0, solidSample("stone"));
+  const powderResult = await scan(powderSnow);
+  assert.equal(powderResult.surfaces.length, 0);
+  assert.equal(powderResult.rayStops.unsupported_material, 1);
+  assert.deepEqual(powderResult.diagnostics, [
     {
       position: { x: 1, y: 64, z: 0 },
       reason: "unsupported_material",
-      detail: "water",
+      detail: "powder_snow",
     },
   ]);
-  assert.equal(water.readCount(2, 64, 0), 0);
+  assert.equal(powderSnow.readCount(2, 64, 0), 0);
 
   const unknown = new WorldReader();
   unknown.air(0, 64, 0);
@@ -860,7 +884,7 @@ test("a later slice re-read replaces the same cell's surface evidence", async ()
 test("unsupported-material diagnostics obey their own detail bound", async () => {
   const reader = new WorldReader();
   reader.air(0, 64, 0);
-  reader.set(1, 64, 0, solidSample("lava", []));
+  reader.set(1, 64, 0, solidSample("powder_snow", []));
   const result = await scan(reader, { maxDiagnostics: 0 });
   assert.equal(result.diagnostics.length, 0);
   assert.equal(result.diagnosticOverflow, 1);

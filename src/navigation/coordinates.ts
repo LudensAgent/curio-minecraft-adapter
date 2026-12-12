@@ -110,6 +110,26 @@ export function isSubCellDropGeometry(from: MinecraftNavigationVec3, to: Minecra
   return fall > 0 && fall <= MAX_FENCE_DISMOUNT_DROP && isSubCellCenteringMove(from, to);
 }
 
+/**
+ * Matches a short dismount from a fractional-Y climbable suspension (e.g. a
+ * vine or ladder mid-block) onto a centered solid surface at or directly below
+ * the current block cell, including purely vertical dismounts when already centered.
+ */
+export function isSubCellClimbDismountGeometry(
+  from: MinecraftNavigationVec3,
+  to: MinecraftNavigationVec3
+): boolean {
+  const fall = from.y - to.y;
+  return (
+    from.y - Math.floor(from.y) > FEET_CELL_SURFACE_TOLERANCE &&
+    fall > 0.05 &&
+    fall <= 1.25 + FEET_CELL_SURFACE_TOLERANCE &&
+    isCellCenteredHorizontal(to) &&
+    Math.abs(to.x - from.x) <= 0.85 &&
+    Math.abs(to.z - from.z) <= 0.85
+  );
+}
+
 export function feetCellY(y: number): number {
   return Math.floor(y + FEET_CELL_SURFACE_TOLERANCE);
 }

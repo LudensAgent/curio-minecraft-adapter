@@ -126,7 +126,7 @@ function planResources<Anchor extends ActiveAnchor>(
     counts.activeBefore++;
     labelCounts.activeBefore++;
 
-    if (!isResourceAnchorBlock(label)) {
+    if (!isResourceAnchorBlock(label, dim)) {
       counts.invalidRevoked++;
       invalidLabels.set(label, (invalidLabels.get(label) ?? 0) + 1);
       invalid.push(anchor);

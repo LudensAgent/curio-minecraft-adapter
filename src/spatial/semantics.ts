@@ -92,16 +92,18 @@ function isBulkResourceBlock(name: string): boolean {
     BULK_RESOURCE_BLOCKS.has(name);
 }
 
-export function isResourceAnchorBlock(name: string): boolean {
-  return EXACT_RESOURCE_BLOCKS.has(name) || name.endsWith("_ore") ||
-    name.endsWith("_stairs") || name.endsWith("_fence_gate") || name.endsWith("_wool") ||
-    isBulkResourceBlock(name) || RESOURCE_DEPOSIT_BLOCKS.has(name);
+export function isResourceAnchorBlock(name: string, dim?: string): boolean {
+  const bare = name.toLowerCase().replace(/^minecraft:/, "");
+  if (bare === "lava") return dim !== "the_nether";
+  return EXACT_RESOURCE_BLOCKS.has(bare) || bare.endsWith("_ore") ||
+    bare.endsWith("_stairs") || bare.endsWith("_fence_gate") || bare.endsWith("_wool") ||
+    isBulkResourceBlock(bare) || RESOURCE_DEPOSIT_BLOCKS.has(bare);
 }
 
 export function resourceMergeRadius(rawName: string): ResourceMergeRadius {
   const name = rawName.toLowerCase().replace(/^minecraft:/, "");
   if (EXACT_RESOURCE_BLOCKS.has(name)) return 0;
-  return isBulkResourceBlock(name) ? 16 : 6;
+  return isBulkResourceBlock(name) || name === "lava" ? 16 : 6;
 }
 
 export function isContainerAnchorBlock(name: string): boolean {
@@ -110,6 +112,51 @@ export function isContainerAnchorBlock(name: string): boolean {
 
 export function isPlaceFixtureBlock(name: string): boolean {
   return name.endsWith("_bed") || name === "respawn_anchor";
+}
+
+/**
+ * Persistent friendly animals and village utility mobs tracked by permanent
+ * Minecraft entity UUID in spatial memory (last-seen coordinates refreshed on
+ * observation and removed once confirmed absent in clear line of sight).
+ */
+export const TRACKED_MOB_SPECIES: ReadonlySet<string> = new Set([
+  "sheep",
+  "cow",
+  "mooshroom",
+  "pig",
+  "chicken",
+  "rabbit",
+  "horse",
+  "donkey",
+  "mule",
+  "llama",
+  "trader_llama",
+  "wolf",
+  "cat",
+  "fox",
+  "goat",
+  "bee",
+  "turtle",
+  "panda",
+  "camel",
+  "sniffer",
+  "frog",
+  "axolotl",
+  "strider",
+  "villager",
+  "iron_golem",
+]);
+
+export function isTrackedMobSpecies(rawName: string): boolean {
+  const bare = rawName.trim().toLowerCase().replace(/^minecraft:/, "");
+  return TRACKED_MOB_SPECIES.has(bare);
+}
+
+const MOB_OVERVIEW_WORDS = /\b(?:animals?|livestock|fauna|passive(?:\s+mobs?)?|mobs?|village\s+mobs?)\b/i;
+const MOB_OVERVIEW_CJK = /动物|家畜|牲畜|被动生物|友好生物|村庄生物/u;
+
+export function matchesSpatialMobOverviewQuery(rawQuery: string): boolean {
+  return MOB_OVERVIEW_WORDS.test(rawQuery) || MOB_OVERVIEW_CJK.test(rawQuery);
 }
 
 const CROPS = ["wheat", "carrots", "potatoes", "beetroots", "melon", "pumpkin", "hay_block", "sugar_cane"];
@@ -148,6 +195,29 @@ const ENGLISH_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
   ["fortress", FORTRESS],
   ["stronghold", STRONGHOLD],
   ["strongholds", STRONGHOLD],
+  ["cows", ["cow", "mooshroom"]],
+  ["pigs", ["pig"]],
+  ["chickens", ["chicken"]],
+  ["rabbits", ["rabbit"]],
+  ["horses", ["horse"]],
+  ["donkeys", ["donkey"]],
+  ["mules", ["mule"]],
+  ["llamas", ["llama", "trader_llama"]],
+  ["wolves", ["wolf"]],
+  ["cats", ["cat"]],
+  ["foxes", ["fox"]],
+  ["goats", ["goat"]],
+  ["bees", ["bee"]],
+  ["turtles", ["turtle"]],
+  ["pandas", ["panda"]],
+  ["camels", ["camel"]],
+  ["frogs", ["frog"]],
+  ["axolotls", ["axolotl"]],
+  ["striders", ["strider"]],
+  ["villagers", ["villager"]],
+  ["golem", ["iron_golem"]],
+  ["golems", ["iron_golem"]],
+  ["iron_golems", ["iron_golem"]],
 ]);
 
 const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
@@ -228,6 +298,7 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/萤石/u, ["glowstone"]],
   [/菌光体/u, ["shroomlight"]],
   [/岩浆块/u, ["magma_block"]],
+  [/熔岩|岩浆(?!块)/u, ["lava"]],
   [/镶金黑石/u, ["gilded_blackstone"]],
   [NETHER_BRICKS_CJK, ["nether_bricks"]],
   [FORTRESS_CJK, FORTRESS],
@@ -265,12 +336,36 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/重生锚/u, ["respawn_anchor"]],
   [/容器|仓储|仓库/u, ["container"]],
   [/站点|设施|工坊/u, ["station"]],
+  [/绵羊|(?<!山|羊驼)羊(?!毛|驼)/u, ["sheep"]],
+  [/山羊/u, ["goat"]],
+  [/羊驼/u, ["llama", "trader_llama"]],
+  [/哞菇/u, ["mooshroom"]],
+  [/奶牛|(?<!蜗)牛/u, ["cow", "mooshroom"]],
+  [/猪(?!灵)/u, ["pig"]],
+  [/鸡(?!蛋)/u, ["chicken"]],
+  [/兔子|兔/u, ["rabbit"]],
+  [/(?<!海|河)马(?!铃薯)/u, ["horse"]],
+  [/毛驴|驴/u, ["donkey"]],
+  [/骡子|骡/u, ["mule"]],
+  [/狼/u, ["wolf"]],
+  [/(?<!熊)猫/u, ["cat"]],
+  [/狐狸/u, ["fox"]],
+  [/蜜蜂/u, ["bee"]],
+  [/海龟/u, ["turtle"]],
+  [/熊猫/u, ["panda"]],
+  [/骆驼/u, ["camel"]],
+  [/青蛙/u, ["frog"]],
+  [/美西螈/u, ["axolotl"]],
+  [/炽足兽/u, ["strider"]],
+  [/村民/u, ["villager"]],
+  [/铁傀儡/u, ["iron_golem"]],
 ];
 
 const QUERY_NOISE_TOKENS = new Set([
   "nearest", "nearby", "closest", "near", "around", "at", "between", "overworld",
   "location", "position", "anchor", "anchors", "vein", "veins",
   "patch", "patches", "cluster", "clusters", "ores", "logs", "wood", "woods", "tree", "trees",
+  "pool", "pools", "lake", "lakes",
 ]);
 const BROAD_MODIFIER_TOKENS = new Set([
   "ore", "log", "block", "blocks", "deepslate", "nether", "raw", "stripped", "resource", "resources",
@@ -387,7 +482,13 @@ export function findUnmatchedExplicitQueryTargets(
   const rawTokens = tokenize(text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_")));
   const explicitTargets = new Set<string>();
   for (const token of rawTokens) {
-    if (EXACT_RESOURCE_BLOCKS.has(token) || STATION_BLOCKS.has(token) || CONTAINER_BLOCKS.has(token)) {
+    if (
+      token === "lava" ||
+      EXACT_RESOURCE_BLOCKS.has(token) ||
+      STATION_BLOCKS.has(token) ||
+      CONTAINER_BLOCKS.has(token) ||
+      TRACKED_MOB_SPECIES.has(token)
+    ) {
       explicitTargets.add(token);
     }
   }
@@ -395,7 +496,13 @@ export function findUnmatchedExplicitQueryTargets(
     // A structure name can match any of its block observations.
     if (aliases === FORTRESS || aliases === STRONGHOLD || !pattern.test(text)) continue;
     for (const alias of aliases) {
-      if (EXACT_RESOURCE_BLOCKS.has(alias) || STATION_BLOCKS.has(alias) || CONTAINER_BLOCKS.has(alias)) {
+      if (
+        alias === "lava" ||
+        EXACT_RESOURCE_BLOCKS.has(alias) ||
+        STATION_BLOCKS.has(alias) ||
+        CONTAINER_BLOCKS.has(alias) ||
+        TRACKED_MOB_SPECIES.has(alias)
+      ) {
         explicitTargets.add(alias);
       }
     }

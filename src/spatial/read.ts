@@ -220,8 +220,12 @@ export async function prepareSections(
   if (toLoad.length > 0 && runtime.manager !== null) {
     try {
       const batchSize = Math.max(1, runtime.maxPrepareBatchSections);
+      const pending: SectionKey[][] = [];
       for (let index = 0; index < toLoad.length; index += batchSize) {
-        const batch = toLoad.slice(index, index + batchSize);
+        pending.push(toLoad.slice(index, index + batchSize));
+      }
+      while (pending.length > 0) {
+        const batch = pending.shift()!;
         const prepared =
           runtime.prepareBatch !== undefined
             ? await runtime.prepareBatch(batch, signal)
@@ -230,6 +234,18 @@ export async function prepareSections(
         // successful prepare must still release the acquired pins.
         if (prepared.lease.token.length > 0) leaseTokens.push(prepared.lease.token);
         signal?.throwIfAborted();
+        if (
+          prepared.status === "failed" &&
+          prepared.capacity?.kind === "byte_capacity" &&
+          batch.length > 1
+        ) {
+          // A multi-section batch may exceed the resident byte ceiling while
+          // smaller sub-batches still fit; split so valid sections load instead
+          // of atomically dropping the entire batch.
+          const mid = Math.floor(batch.length / 2);
+          pending.unshift(batch.slice(0, mid), batch.slice(mid));
+          continue;
+        }
         for (const key of prepared.prepared) resident.add(partitionIdOf(key));
         for (const key of prepared.noRecord) absent.add(partitionIdOf(key));
         for (const key of prepared.notReady) loading.add(partitionIdOf(key));

@@ -680,7 +680,15 @@ export function createMinecraftBaseTemplates(
     mine,
     place,
     step,
-    ...createActionTemplates(actions as MinecraftActionPort),
+    ...createActionTemplates(actions as MinecraftActionPort, {
+      ...(body.capabilities === undefined
+        ? {}
+        : { capabilities: body.capabilities }),
+      ...(body.environment === undefined
+        ? {}
+        : { environment: body.environment }),
+      ...(body.now === undefined ? {} : { now: body.now }),
+    }),
     ...createCapabilityTemplates({
       ...(body.navigation === undefined ? {} : { navigation: body.navigation }),
       ...(body.capabilities === undefined

@@ -17,10 +17,13 @@ import {
   blockToSection,
   type ChangeReport,
   type ContainerAnchorFact,
+  type CorridorPruneOptions,
+  type CorridorPruneResult,
   type FactPage,
   type Observation,
   type ObservationGap,
   type PlaceFact,
+  type ResidencyLimits,
   type SectionKey,
 } from "@ludensagent/minecraft-3d-memory";
 import {
@@ -57,6 +60,7 @@ import type {
   SpatialWorldBinding,
 } from "@ludensagent/cognitive-resources/spatial/contracts";
 import { countAnchorLabels, type MinecraftSpatialAnchorCount } from "./anchor-counts.ts";
+import { CLIMBABLE_BLOCK_NAMES } from "../navigation/rules.ts";
 import { ResourcePatchIndex, type ResourceCellSyncInput } from "./resource-patches.ts";
 import {
   expandSpatialAnchorTokens,
@@ -64,7 +68,9 @@ import {
   isExplicitStructuralBulkQuery,
   isPlaceFixtureBlock,
   isResourceAnchorBlock,
+  isTrackedMobSpecies,
   matchesSpatialFortressQuery,
+  matchesSpatialMobOverviewQuery,
   matchesSpatialShaftQuery,
   matchesSpatialStairLandmarkQuery,
   matchesSpatialTopologyOrWaypointQuery,
@@ -72,6 +78,14 @@ import {
   stripSpatialCoordinateClauses,
   STRUCTURAL_BULK_RESOURCE_BLOCKS,
 } from "./semantics.ts";
+import {
+  createRecentQueriedResourceStore,
+  isRecordableResourceQuery,
+  MAX_RECENT_QUERIED_RESOURCES,
+  type MinecraftRecentlyQueriedResource,
+} from "./recent-queried-resources.ts";
+
+export type { MinecraftRecentlyQueriedResource } from "./recent-queried-resources.ts";
 
 export type {
   SpatialAnchorFact,
@@ -152,6 +166,7 @@ import type { MinecraftContainerFact } from "../inventory/types.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import {
   resolveConnectedShaftWaypoints,
+  isSealedVerticalStep,
   summarizeVisitedDecks,
   summarizeVisitedExtent,
   type BlockReadSeam,
@@ -272,8 +287,15 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
   readDiagnostics(): MinecraftSpatialDiagnostics;
   /** Lightweight synchronous summary of recorded spatial memory for one dimension. */
   readSummary(dim: string): MinecraftSpatialMemorySummary;
+  /** Most-recently-queried active resource anchors across dimensions (newest first, up to `limit`, default 5). */
+  readRecentlyQueriedResources(limit?: number): readonly MinecraftRecentlyQueriedResource[];
   /** Reads up to 4096 distinct in-memory stance cells in one dimension, oldest to newest. */
   readVisitedSpatialCells(spaceId?: string): readonly (readonly [number, number, number])[];
+  /**
+   * Read-only chunk-level check over resident and committed voxel sections for
+   * whether any vertical section in `(cx, cz)` has observed evidence in `dim`.
+   */
+  hasObservedChunk(dim: string, cx: number, cz: number): boolean;
   /** B09: bounded candidate search on this owner's map; never executable. */
   searchRouteCandidate(
     request: MinecraftRouteSearchRequest
@@ -298,6 +320,21 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
     position: MinecraftRouteVec3,
     dim: string
   ): { readonly recorded: boolean; readonly reason: string | null };
+  /** Measured corridor relays over grounded walking transitions (read-only hint). */
+  readonly resolveCorridorRelays: NonNullable<MinecraftNavigationSpatialPort["resolveCorridorRelays"]>;
+  /** Feeds one failed directed corridor segment back to the lattice. */
+  reportCorridorSegmentBlocked: NonNullable<MinecraftNavigationSpatialPort["reportCorridorSegmentBlocked"]>;
+  /** Records one gated, measured grounded walking transition. */
+  recordCorridorTransition: NonNullable<MinecraftNavigationSpatialPort["recordCorridorTransition"]>;
+  /** Read-only traversed vertical shaft/corridor entries. */
+  queryCorridorEntries: NonNullable<MinecraftNavigationSpatialPort["queryCorridorEntries"]>;
+  /** Read-only nearest traversed corridor point. */
+  queryNearestCorridor: NonNullable<MinecraftNavigationSpatialPort["queryNearestCorridor"]>;
+  /**
+   * Topology-safe expiration of single-visit non-doorway corridor buckets.
+   * Returns `null` when spatial memory is not open.
+   */
+  pruneCorridorLattice(options?: CorridorPruneOptions): CorridorPruneResult | null;
   /** Cross-distance lookup of remembered stations, places, containers, and resources. */
   searchAnchors(
     query: MinecraftSpatialAnchorSearchQuery,
@@ -316,6 +353,21 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
   markEndCrystalGone(
     dim: string,
     position: MinecraftBlockPosition,
+    observedAt?: number
+  ): Promise<boolean>;
+  /** Synchronous species counts of remembered (active) tracked mobs in one dimension. */
+  summarizeTrackedMobs(dim: string): readonly MinecraftSpatialAnchorCount[];
+  /**
+   * Immediately mark a tracked mob record as gone (e.g. after a confirmed kill).
+   * Matches by permanent Minecraft entity `uuid` across dimensions or by active
+   * session `entityId` in `dim`. Returns true when at least one record changed.
+   */
+  markTrackedMobGone(
+    dim: string,
+    target: {
+      readonly uuid?: string;
+      readonly entityId?: string;
+    },
     observedAt?: number
   ): Promise<boolean>;
   /** Read-only check of whether a cell currently holds an Agent-placed block. */
@@ -457,6 +509,25 @@ function coordinateKey({ x, y, z }: MinecraftBlockPosition): string {
   return `${x},${y},${z}`;
 }
 
+/**
+ * The corridor lattice keys per bare dimension name. Adapter evidence uses the
+ * same normalization for recording, relays and read-only entry queries so a
+ * `minecraft:overworld` caller and an `overworld` caller share one lattice.
+ */
+function corridorDimension(dim: string): string | null {
+  const normalized = dim.trim().toLowerCase().replace(/^minecraft:/, "");
+  return normalized.length === 0 || normalized.includes(":") ? null : normalized;
+}
+
+/** Corridor lattice positions are integer block coordinates. */
+function corridorBlockPoint(position: MinecraftRouteVec3): MinecraftRouteVec3 {
+  return {
+    x: Math.floor(position.x),
+    y: Math.floor(position.y),
+    z: Math.floor(position.z),
+  };
+}
+
 interface ObservedEndCrystalFact {
   readonly position: MinecraftBlockPosition;
   readonly barrier: { readonly label: string; readonly position: MinecraftBlockPosition } | null;
@@ -514,6 +585,168 @@ function observedEndCrystals(snapshot: MinecraftObservationSnapshot): readonly O
     position,
     barrier: barriers.get(entityId) ?? null,
   }));
+}
+
+interface ObservedEntityWithUuid {
+  readonly entityId: string;
+  readonly uuid: string;
+  readonly name: string;
+  readonly position: MinecraftBlockPosition | null;
+}
+
+const TRACKED_MOB_NOTE = "last-seen mobile entity (verify live upon arrival)";
+const TRACKED_MOB_HEARTBEAT_MS = 15_000;
+const TRACKED_MOB_MAX_GONE_RETENTION = 64;
+const TRACKED_MOB_MAX_VERIFY_RADIUS = 12;
+const TRACKED_MOB_MAX_VERIFY_DY = 6;
+const TRACKED_MOB_MISS_THRESHOLD = 2;
+
+const SIGHTLINE_TRANSPARENT_BLOCKS: ReadonlySet<string> = new Set([
+  "air",
+  "cave_air",
+  "void_air",
+  "water",
+  "flowing_water",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "snow",
+  "vine",
+  "sugar_cane",
+  "seagrass",
+  "tall_seagrass",
+  "kelp",
+  "kelp_plant",
+  "lily_pad",
+  "torch",
+  "wall_torch",
+  "soul_torch",
+  "soul_wall_torch",
+  "redstone_torch",
+  "redstone_wall_torch",
+  "lantern",
+  "soul_lantern",
+  "glass",
+  "glass_pane",
+  "iron_bars",
+  "dandelion",
+  "poppy",
+  "blue_orchid",
+  "allium",
+  "azure_bluet",
+  "oxeye_daisy",
+  "cornflower",
+  "lily_of_the_valley",
+  "wither_rose",
+  "sunflower",
+  "lilac",
+  "rose_bush",
+  "peony",
+  "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
+  "sweet_berry_bush",
+  "rail",
+  "powered_rail",
+  "detector_rail",
+  "activator_rail",
+  "ladder",
+  "cobweb",
+]);
+
+function isSightlineTransparentBlock(rawName: string): boolean {
+  const bare = rawName.toLowerCase().replace(/^minecraft:/, "");
+  if (SIGHTLINE_TRANSPARENT_BLOCKS.has(bare)) return true;
+  return (
+    bare.endsWith("_fence") ||
+    bare.endsWith("_fence_gate") ||
+    bare.endsWith("_glass") ||
+    bare.endsWith("_glass_pane") ||
+    bare.endsWith("_leaves") ||
+    bare.endsWith("_carpet") ||
+    bare.endsWith("_pressure_plate") ||
+    bare.endsWith("_sapling") ||
+    bare.endsWith("_tulip") ||
+    bare.endsWith("_sign") ||
+    bare.endsWith("_banner")
+  );
+}
+
+function normalizeEntityUuid(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.trim().toLowerCase();
+  return normalized.length > 0 && normalized.length <= 64 ? normalized : null;
+}
+
+/** Extracts observed entities that carry a permanent Minecraft UUID, plus total observed entity count. */
+function observedEntitiesWithUuid(snapshot: MinecraftObservationSnapshot): {
+  readonly entities: readonly ObservedEntityWithUuid[];
+  readonly totalObservedEntities: number;
+  readonly selfFeet: { readonly x: number; readonly y: number; readonly z: number } | null;
+} {
+  const names = new Map<string, string>();
+  const uuids = new Map<string, string>();
+  const positions = new Map<string, MinecraftBlockPosition>();
+  const entityIds = new Set<string>();
+  let selfFeet: { readonly x: number; readonly y: number; readonly z: number } | null = null;
+
+  for (const sample of snapshot.observations) {
+    if (sample.status !== "observed") continue;
+    if (
+      sample.subject.kind === "self" &&
+      sample.property.name === "self.position" &&
+      sample.value?.type === "json" &&
+      sample.value.schemaId === "minecraft.vec3.v1"
+    ) {
+      const raw = sample.value.value;
+      if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+        const { x, y, z } = raw as Record<string, unknown>;
+        if (
+          typeof x === "number" && Number.isFinite(x) &&
+          typeof y === "number" && Number.isFinite(y) &&
+          typeof z === "number" && Number.isFinite(z)
+        ) {
+          selfFeet = { x, y, z };
+        }
+      }
+      continue;
+    }
+    if (sample.subject.kind !== "entity") continue;
+    const entityId = sample.subject.entityId;
+    entityIds.add(entityId);
+    if (sample.property.name === "entity.name" && sample.value?.type === "string") {
+      names.set(entityId, sample.value.value.toLowerCase().replace(/^minecraft:/, ""));
+    } else if (sample.property.name === "entity.uuid" && sample.value?.type === "string") {
+      const uuid = normalizeEntityUuid(sample.value.value);
+      if (uuid !== null) uuids.set(entityId, uuid);
+    } else if (
+      sample.property.name === "entity.position" &&
+      sample.value?.type === "json" &&
+      sample.value.schemaId === "minecraft.vec3.v1"
+    ) {
+      const pos = blockPositionOf(sample.value.value);
+      if (pos !== null) positions.set(entityId, pos);
+    }
+  }
+
+  const byUuid = new Map<string, ObservedEntityWithUuid>();
+  for (const [entityId, uuid] of uuids) {
+    const name = names.get(entityId);
+    if (name === undefined) continue;
+    const position = positions.get(entityId) ?? null;
+    const prev = byUuid.get(uuid);
+    if (prev === undefined || (prev.position === null && position !== null)) {
+      byUuid.set(uuid, { entityId, uuid, name, position });
+    }
+  }
+  return {
+    entities: [...byUuid.values()],
+    totalObservedEntities: entityIds.size,
+    selfFeet,
+  };
 }
 
 function* factPages<T>(readPage: (after: string | undefined) => FactPage<T>) {
@@ -691,6 +924,37 @@ export const DEFAULT_SPATIAL_SNAPSHOT_LIMITS: Required<SnapshotLimits> = Object.
   maxFactBytes: 128 * 1024 * 1024,
 });
 
+/**
+ * Default resident voxel working-set limits. Decoded high-observation sections
+ * around a base/mine occupy ~1 MB each; sizing `maxResidentBytes` at 512 MiB
+ * keeps multi-chunk bases, vertical shafts, and portal corridors resident
+ * instead of failing `byte_capacity` at ~31 sections under the 32 MiB backend
+ * default. Explicit caller overrides in `config.residency` still take priority.
+ */
+export const DEFAULT_SPATIAL_RESIDENCY_LIMITS: Required<ResidencyLimits> = Object.freeze({
+  maxResidentSections: 1_000,
+  maxResidentBytes: 512 * 1024 * 1024,
+  maxLoadBatchSections: 256,
+  maxPins: 1_024,
+  maxPinnedSections: 10_000,
+});
+
+function resolveSpatialResidencyLimits(
+  overrides: ResidencyLimits | undefined
+): Required<ResidencyLimits> {
+  return {
+    maxResidentSections:
+      overrides?.maxResidentSections ?? DEFAULT_SPATIAL_RESIDENCY_LIMITS.maxResidentSections,
+    maxResidentBytes:
+      overrides?.maxResidentBytes ?? DEFAULT_SPATIAL_RESIDENCY_LIMITS.maxResidentBytes,
+    maxLoadBatchSections:
+      overrides?.maxLoadBatchSections ?? DEFAULT_SPATIAL_RESIDENCY_LIMITS.maxLoadBatchSections,
+    maxPins: overrides?.maxPins ?? DEFAULT_SPATIAL_RESIDENCY_LIMITS.maxPins,
+    maxPinnedSections:
+      overrides?.maxPinnedSections ?? DEFAULT_SPATIAL_RESIDENCY_LIMITS.maxPinnedSections,
+  };
+}
+
 const DEFAULT_SPATIAL_VOXEL_BATCH_MAX_BYTES = 8 * 1024 * 1024;
 
 function resolveSpatialSnapshotLimits(
@@ -718,6 +982,9 @@ export interface CreateMinecraftSpatialMemoryOptions extends MinecraftSpatialMem
  * Creates one spatial memory owner. No database is opened and no directory is
  * created until `initialize()` is called explicitly.
  */
+const CORRIDOR_PRUNE_INTERVAL_MS = 30 * 60 * 1_000;
+const MAX_ONLINE_ACTIVITY_GAP_MS = 5 * 60 * 1_000;
+
 export function createMinecraftSpatialMemory(
   config: CreateMinecraftSpatialMemoryOptions
 ): MinecraftSpatialMemory {
@@ -742,6 +1009,11 @@ export function createMinecraftSpatialMemory(
   let persistenceChain: Promise<unknown> = Promise.resolve();
   let initializeAttempt: Promise<void> | null = null;
   let closeAttempt: Promise<CloseResult> | null = null;
+  let lastOnlineActivityAt: number | null = null;
+  let lastObservedOnlineState: string | null = null;
+  let onlineActiveMs = 0;
+  let offlinePausedMs = 0;
+  let nextCorridorPruneOnlineMs = CORRIDOR_PRUNE_INTERVAL_MS;
 
   const subscriptions = new Map<symbol, SubscriptionEntry>();
   const changeQueue: ChangeReport[] = [];
@@ -1655,6 +1927,56 @@ export function createMinecraftSpatialMemory(
     }
   }
 
+  const recentQueriedResources = createRecentQueriedResourceStore(
+    MAX_RECENT_QUERIED_RESOURCES
+  );
+  const recentQueriedResourcesPath =
+    resolved.databasePath === ":memory:"
+      ? null
+      : join(dirname(resolved.databasePath), "recent-queried-resources.json");
+  let recentQueriedResourcesDirty = false;
+
+  function loadRecentQueriedResources(): void {
+    recentQueriedResources.clear();
+    recentQueriedResourcesDirty = false;
+    if (recentQueriedResourcesPath === null) return;
+    try {
+      recentQueriedResources.load(
+        readFileSync(recentQueriedResourcesPath, "utf8"),
+        resolved.backendWorldId
+      );
+    } catch {
+      // Missing or unreadable sidecar starts empty without breaking spatial open.
+    }
+  }
+
+  function serializeRecentQueriedResources(): string {
+    return recentQueriedResources.serialize(resolved.backendWorldId);
+  }
+
+  async function persistRecentQueriedResources(): Promise<void> {
+    if (recentQueriedResourcesPath === null || !recentQueriedResourcesDirty) return;
+    const tmpPath = `${recentQueriedResourcesPath}.${ownerToken}.tmp`;
+    recentQueriedResourcesDirty = false;
+    try {
+      await writeFile(tmpPath, serializeRecentQueriedResources(), "utf8");
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await rename(tmpPath, recentQueriedResourcesPath);
+          return;
+        } catch (error) {
+          const retryable = error instanceof Error && "code" in error &&
+            (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES");
+          if (!retryable || attempt === 3) throw error;
+        }
+        await delay(10 * attempt);
+      }
+    } catch {
+      recentQueriedResourcesDirty = true;
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
+  }
+
   function recordPlacedBlock(dim: string, pos: MinecraftBlockPosition, rawName: string): void {
     const key = `${dim}:${coordinateKey(pos)}`;
     const normalized = rawName.replace(/^minecraft:/, "").toLowerCase();
@@ -1680,6 +2002,270 @@ export function createMinecraftSpatialMemory(
 
   function isEndCrystalPlace(place: PlaceFact): boolean {
     return place.hostData?.kind === "end_crystal" || place.label === "end_crystal";
+  }
+
+  function isTrackedMobPlace(place: PlaceFact): boolean {
+    return place.hostData?.kind === "tracked_mob" || place.id.startsWith("mob:");
+  }
+
+  const missedMobChecks = new Map<string, { count: number; lastAt: number }>();
+
+  /**
+   * Conservative voxel sightline check between the player's eye and a
+   * remembered mob's body center. Returns false when any intermediate cell
+   * along the segment is an observed non-transparent solid block (wall,
+   * floor, ceiling, terrain ridge), preventing false removals across walls
+   * or between surface and underground levels.
+   */
+  function hasUnobstructedVoxelSightline(
+    active: SpatialSession,
+    dim: string,
+    feet: { readonly x: number; readonly y: number; readonly z: number },
+    target: MinecraftBlockPosition
+  ): boolean {
+    const startX = feet.x;
+    const startY = feet.y + 1.62;
+    const startZ = feet.z;
+    const endX = target.x + 0.5;
+    const endY = target.y + 0.9;
+    const endZ = target.z + 0.5;
+    const dx = endX - startX;
+    const dy = endY - startY;
+    const dz = endZ - startZ;
+    const dist = Math.hypot(dx, dy, dz);
+    if (dist < 0.75) return true;
+    const steps = Math.ceil(dist * 2);
+    const eyeCellKey = `${Math.floor(startX)},${Math.floor(startY)},${Math.floor(startZ)}`;
+    const targetCellKey = `${target.x},${target.y},${target.z}`;
+    let lastCheckedKey = eyeCellKey;
+    for (let step = 1; step < steps; step += 1) {
+      const t = step / steps;
+      const cx = Math.floor(startX + dx * t);
+      const cy = Math.floor(startY + dy * t);
+      const cz = Math.floor(startZ + dz * t);
+      const key = `${cx},${cy},${cz}`;
+      if (key === lastCheckedKey || key === eyeCellKey || key === targetCellKey) continue;
+      lastCheckedKey = key;
+      const view = active.voxel.cellAt(dim, cx, cy, cz);
+      if (view.observed && !isSightlineTransparentBlock(view.evidence.observation.state.name)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Synchronizes UUID-identified friendly animals, villagers, and iron golems
+   * with spatial memory on every online snapshot:
+   * - inserts newly observed tracked mobs with `observedAt` (no TTL expiry);
+   * - updates coordinates in place when a tracked mob moves (or resurrects it
+   *   if previously marked gone);
+   * - cleans up cross-dimension duplicates and species-transformation ghosts
+   *   (e.g. villager -> zombie_villager) immediately;
+   * - marks tracked mobs as gone after 2 consecutive distinct-timestamp
+   *   untruncated, unobstructed near-range snapshots confirm absence;
+   * - compacts excess gone history to prevent SQLite bloat.
+   *
+   * Ingestion itself must never fail because tracked-mob indexing did.
+   */
+  async function syncObservedTrackedMobs(
+    snapshot: MinecraftObservationSnapshot
+  ): Promise<void> {
+    if (snapshot.onlineState !== "online" || !isKnownDimension(snapshot.dimension)) {
+      return;
+    }
+    const active = session;
+    if (active === null) return;
+    try {
+      const { entities, totalObservedEntities, selfFeet } = observedEntitiesWithUuid(snapshot);
+      const allMobPlaces = [
+        ...factPages((after) => active.facts.places({ after, includeGone: true })),
+      ].filter(isTrackedMobPlace);
+
+      if (entities.length === 0 && allMobPlaces.every((place) => place.gone)) {
+        return;
+      }
+
+      const byId = new Map<string, PlaceFact>();
+      const activeByUuid = new Map<string, PlaceFact[]>();
+      const activeInDim: PlaceFact[] = [];
+      let goneTrackedCount = 0;
+
+      for (const place of allMobPlaces) {
+        byId.set(place.id, place);
+        if (place.gone) {
+          goneTrackedCount += 1;
+          continue;
+        }
+        if (place.dim === snapshot.dimension) {
+          activeInDim.push(place);
+        }
+        const placeUuid = normalizeEntityUuid(place.hostData?.uuid);
+        if (placeUuid !== null) {
+          const list = activeByUuid.get(placeUuid);
+          if (list === undefined) activeByUuid.set(placeUuid, [place]);
+          else list.push(place);
+        }
+      }
+
+      const provenance = { source: "vision", sessionId };
+      const observedTrackedUuids = new Set<string>();
+      const markedGoneIds = new Set<string>();
+      let changed = false;
+
+      // Step 1: upsert newly observed / moved tracked mobs, and clean up
+      // cross-dimension duplicates or entities that transformed out of whitelist.
+      for (const entity of entities) {
+        const activeRecordsForUuid = activeByUuid.get(entity.uuid) ?? [];
+        if (!isTrackedMobSpecies(entity.name)) {
+          for (const staleRecord of activeRecordsForUuid) {
+            const goneAt = Math.max(snapshot.capturedAt, staleRecord.observedAt + 1);
+            const marked = active.facts.markPlaceGone(staleRecord.id, {
+              observedAt: goneAt,
+              source: provenance,
+            });
+            if (marked.outcome === "updated") {
+              changed = true;
+              goneTrackedCount += 1;
+            }
+            markedGoneIds.add(staleRecord.id);
+            missedMobChecks.delete(staleRecord.id);
+          }
+          continue;
+        }
+
+        observedTrackedUuids.add(entity.uuid);
+        const id = `mob:${snapshot.dimension}:${entity.uuid}`;
+        missedMobChecks.delete(id);
+
+        // Clean up any stale record for this UUID in another dimension (e.g. portal transfer).
+        for (const otherRecord of activeRecordsForUuid) {
+          if (otherRecord.id === id) continue;
+          const goneAt = Math.max(snapshot.capturedAt, otherRecord.observedAt + 1);
+          const marked = active.facts.markPlaceGone(otherRecord.id, {
+            observedAt: goneAt,
+            source: provenance,
+          });
+          if (marked.outcome === "updated") {
+            changed = true;
+            goneTrackedCount += 1;
+          }
+          markedGoneIds.add(otherRecord.id);
+          missedMobChecks.delete(otherRecord.id);
+        }
+
+        if (entity.position === null) continue;
+        const previous = byId.get(id);
+        const prevTime = previous === undefined
+          ? -1
+          : Math.max(previous.observedAt, previous.goneAt ?? -1);
+        const isNew = previous === undefined;
+        const isResurrect = previous?.gone === true;
+        const moved =
+          previous !== undefined &&
+          (previous.location.kind !== "exact" ||
+            previous.location.pos.x !== entity.position.x ||
+            previous.location.pos.y !== entity.position.y ||
+            previous.location.pos.z !== entity.position.z);
+        const speciesChanged = previous !== undefined && previous.label !== entity.name;
+        const heartbeatDue =
+          previous !== undefined &&
+          !previous.gone &&
+          snapshot.capturedAt - previous.observedAt >= TRACKED_MOB_HEARTBEAT_MS;
+
+        if (!isNew && !isResurrect && !moved && !speciesChanged && !heartbeatDue) {
+          continue;
+        }
+        if (heartbeatDue && !isResurrect && !moved && !speciesChanged && snapshot.capturedAt <= prevTime) {
+          continue;
+        }
+
+        const writeAt =
+          previous !== undefined && snapshot.capturedAt <= prevTime
+            ? prevTime + 1
+            : snapshot.capturedAt;
+        const hostData = {
+          kind: "tracked_mob",
+          uuid: entity.uuid,
+          entityId: entity.entityId,
+          sessionId,
+          note: TRACKED_MOB_NOTE,
+        };
+        const upserted = active.facts.upsertPlace({
+          id,
+          kind: "place",
+          label: entity.name,
+          worldId: resolved.backendWorldId,
+          dim: snapshot.dimension,
+          location: { kind: "exact", pos: { ...entity.position } },
+          observedAt: writeAt,
+          source: provenance,
+          gone: false,
+          hostData,
+        });
+        if (upserted.outcome === "inserted" || upserted.outcome === "updated") {
+          changed = true;
+          if (isResurrect && goneTrackedCount > 0) goneTrackedCount -= 1;
+        }
+      }
+
+      // Step 2: visibility-verified disappearance removal when snapshot is
+      // complete (includes entities domain, untruncated, below maxEntities cap, >= 8m radius).
+      const canVerifyAbsence =
+        selfFeet !== null &&
+        snapshot.scope.domains.includes("entities") &&
+        snapshot.scope.radius >= 8 &&
+        !snapshot.scope.truncated &&
+        totalObservedEntities < snapshot.scope.maxEntities;
+
+      if (canVerifyAbsence && activeInDim.length > 0) {
+        const verifyRadius = Math.min(snapshot.scope.radius - 2, TRACKED_MOB_MAX_VERIFY_RADIUS);
+        for (const place of activeInDim) {
+          if (place.location.kind !== "exact" || markedGoneIds.has(place.id)) continue;
+          const placeUuid = normalizeEntityUuid(place.hostData?.uuid);
+          if (placeUuid !== null && observedTrackedUuids.has(placeUuid)) continue;
+          const { x, y, z } = place.location.pos;
+          const hDist = Math.hypot(x + 0.5 - selfFeet.x, z + 0.5 - selfFeet.z);
+          const dy = Math.abs(y - selfFeet.y);
+          if (hDist > verifyRadius || dy > TRACKED_MOB_MAX_VERIFY_DY) {
+            missedMobChecks.delete(place.id);
+            continue;
+          }
+          if (!hasUnobstructedVoxelSightline(active, snapshot.dimension, selfFeet, place.location.pos)) {
+            missedMobChecks.delete(place.id);
+            continue;
+          }
+          const prevMiss = missedMobChecks.get(place.id);
+          if (prevMiss !== undefined && snapshot.capturedAt <= prevMiss.lastAt) {
+            continue;
+          }
+          const nextCount = (prevMiss?.count ?? 0) + 1;
+          if (nextCount >= TRACKED_MOB_MISS_THRESHOLD) {
+            const goneAt = Math.max(snapshot.capturedAt, place.observedAt + 1);
+            const marked = active.facts.markPlaceGone(place.id, {
+              observedAt: goneAt,
+              source: provenance,
+            });
+            if (marked.outcome === "updated") {
+              changed = true;
+              goneTrackedCount += 1;
+            }
+            missedMobChecks.delete(place.id);
+          } else {
+            missedMobChecks.set(place.id, { count: nextCount, lastAt: snapshot.capturedAt });
+          }
+        }
+      }
+
+      if (changed) {
+        if (goneTrackedCount > TRACKED_MOB_MAX_GONE_RETENTION) {
+          active.facts.compactGone({ keepGonePlaces: TRACKED_MOB_MAX_GONE_RETENTION });
+        }
+        await persistFactChanges(active);
+      }
+    } catch {
+      // Spatial-entity indexing must never break voxel ingestion.
+    }
   }
 
   async function persistFactChanges(active: SpatialSession): Promise<boolean> {
@@ -1771,8 +2357,13 @@ export function createMinecraftSpatialMemory(
   function seedTrackedAnchors(active: SpatialSession): void {
     trackedPlaceCells.clear();
     trackedContainerCells.clear();
+    missedMobChecks.clear();
     for (const place of factPages((after) => active.facts.places({ after }))) {
-      if (place.location.kind === "exact" && !isWaypointPlace(place)) {
+      if (
+        place.location.kind === "exact" &&
+        !isWaypointPlace(place) &&
+        !isTrackedMobPlace(place)
+      ) {
         trackedPlaceCells.set(`${place.dim}:${coordinateKey(place.location.pos)}`, place);
       }
     }
@@ -1842,7 +2433,7 @@ export function createMinecraftSpatialMemory(
         source === "vision" || source === "agent_action";
       const isStation = STATION_BLOCKS.has(rawName);
       const isPlaceFixture = isPlaceFixtureBlock(rawName);
-      const isResource = isResourceAnchorBlock(rawName);
+      const isResource = isResourceAnchorBlock(rawName, obs.dim);
       const isContainer = isContainerAnchorBlock(rawName);
       const indexesPlace = isStation || isPlaceFixture;
       const existingPlace = trackedPlaceCells.get(cellKey);
@@ -2047,6 +2638,40 @@ export function createMinecraftSpatialMemory(
     }
   }
 
+  function trackOnlineActivityAndMaybePrune(
+    snapshot: MinecraftObservationSnapshot
+  ): void {
+    const capturedAt = snapshot.capturedAt;
+    if (!Number.isFinite(capturedAt)) return;
+    if (lastOnlineActivityAt !== null && capturedAt > lastOnlineActivityAt) {
+      const delta = capturedAt - lastOnlineActivityAt;
+      if (
+        lastObservedOnlineState === "online" &&
+        snapshot.onlineState === "online" &&
+        delta <= MAX_ONLINE_ACTIVITY_GAP_MS
+      ) {
+        onlineActiveMs += delta;
+      } else {
+        offlinePausedMs += delta;
+      }
+    }
+    if (lastOnlineActivityAt === null || capturedAt >= lastOnlineActivityAt) {
+      lastOnlineActivityAt = capturedAt;
+      lastObservedOnlineState = snapshot.onlineState;
+    }
+    if (
+      snapshot.onlineState === "online" &&
+      session !== null &&
+      onlineActiveMs >= nextCorridorPruneOnlineMs
+    ) {
+      nextCorridorPruneOnlineMs = onlineActiveMs + CORRIDOR_PRUNE_INTERVAL_MS;
+      session.corridor.pruneExpiredSingleVisitCells({
+        now: capturedAt,
+        currentSessionOfflineMs: offlinePausedMs,
+      });
+    }
+  }
+
   async function ingestSnapshot(
     snapshot: MinecraftObservationSnapshot
   ): Promise<MinecraftSpatialIngestReport> {
@@ -2065,6 +2690,7 @@ export function createMinecraftSpatialMemory(
       if (envelope !== null) {
         return rejectReport(envelope.code, envelope.detail);
       }
+      trackOnlineActivityAndMaybePrune(snapshot);
       advanceEpochIfNewer(snapshot.sourceEpoch);
       const mapped = mapSnapshotObservations(snapshot, mappingContext(), rejections);
       if (!mapped.ok) {
@@ -2106,6 +2732,7 @@ export function createMinecraftSpatialMemory(
         sensorContacts
       );
       await recordObservedEndCrystals(snapshot);
+      await syncObservedTrackedMobs(snapshot);
       return ingestReport(
         mapped.observations.length + mapped.gaps.length,
         rejections,
@@ -2900,6 +3527,7 @@ export function createMinecraftSpatialMemory(
           DEFAULT_SPATIAL_VOXEL_BATCH_MAX_BYTES,
           snapshotLimits.maxBytes
         );
+        const residencyLimits = resolveSpatialResidencyLimits(resolved.residency);
         opened = await openSpatialSession({
           databasePath: resolved.databasePath,
           worldId: resolved.backendWorldId,
@@ -2908,9 +3536,7 @@ export function createMinecraftSpatialMemory(
           timeoutMs: resolved.timeoutMs,
           snapshotLimits,
           voxelBatchMaxBytes,
-          ...(resolved.residency === undefined
-            ? {}
-            : { residencyLimits: resolved.residency }),
+          residencyLimits,
         });
         const workingSet = new WorkingSetManager(opened);
         opened.voxel.beginSession(sessionId);
@@ -2918,6 +3544,7 @@ export function createMinecraftSpatialMemory(
         manager = workingSet;
         seedTrackedAnchors(opened);
         loadPlacedBlocks();
+        loadRecentQueriedResources();
         unsubscribeMap = opened.voxel.subscribeChanges(onMapChange, {
           onError: () => {
             changeDeliveryErrors += 1;
@@ -2965,6 +3592,7 @@ export function createMinecraftSpatialMemory(
       }
       const result = await active.checkpoint();
       await persistPlacedBlocks();
+      await persistRecentQueriedResources();
       return result;
     })
       .then((result) => {
@@ -3025,6 +3653,14 @@ export function createMinecraftSpatialMemory(
           writer.markDirty(false);
           writer.flush();
         }
+        if (recentQueriedResourcesDirty && recentQueriedResourcesPath !== null) {
+          const writer = createLedgerFileWriter(
+            recentQueriedResourcesPath,
+            serializeRecentQueriedResources
+          );
+          writer.markDirty(false);
+          writer.flush();
+        }
         return await active.close();
       } finally {
         lifecycle = "closed";
@@ -3062,7 +3698,11 @@ export function createMinecraftSpatialMemory(
       adapterOwnerId: resolved.adapterOwnerId ?? null,
       worldGeneration: resolved.world.generation,
       pendingChanges:
-        session !== null && (session.voxel.hasPendingChanges() || (placedBlocksPath !== null && placedBlocksDirty)),
+        session !== null &&
+        (session.voxel.hasPendingChanges() ||
+          session.corridor.hasPendingChanges() ||
+          (placedBlocksPath !== null && placedBlocksDirty) ||
+          (recentQueriedResourcesPath !== null && recentQueriedResourcesDirty)),
       lastCheckpointId,
       changeSubscriptions: subscriptions.size,
       changeBatchesDelivered,
@@ -3090,7 +3730,9 @@ export function createMinecraftSpatialMemory(
     const persistence = active.getPersistenceState();
     const residentSections = active.voxel.residentSize().sections;
     const restoredVoxelBaseline = persistence.voxelBaselineCheckpointId !== null;
-    const places = readPlaceAnchors(active, dim);
+    const places = readPlaceAnchors(active, dim).filter(
+      (item) => !isTrackedMobPlace(item.place)
+    );
     const containers = [...factPages((after) => active.facts.containers({ dim, after, includeGone: false, limit: 500 }))];
     const resources = resourcePatches.projectDimension(dim);
     const countsByLabel = new Map<string, number>();
@@ -3120,6 +3762,22 @@ export function createMinecraftSpatialMemory(
     });
   }
 
+  function readRecentlyQueriedResources(
+    limit = MAX_RECENT_QUERIED_RESOURCES
+  ): readonly MinecraftRecentlyQueriedResource[] {
+    if (lifecycle !== "open" || session === null) {
+      return Object.freeze([]);
+    }
+    const { entries, changed } = recentQueriedResources.reconcileAndRead(
+      (dim) => resourcePatches.projectDimension(dim),
+      limit
+    );
+    if (changed) {
+      recentQueriedResourcesDirty = true;
+    }
+    return entries;
+  }
+
   const memory: MinecraftSpatialMemory = {
     initialize,
     checkpoint,
@@ -3131,6 +3789,7 @@ export function createMinecraftSpatialMemory(
     readContainerAnchors,
     readDiagnostics,
     readSummary,
+    readRecentlyQueriedResources,
     readVisitedSpatialCells(spaceId) {
       if (lifecycle !== "open" || spaceId === undefined || config.readFootprints === undefined) return [];
       const normalize = (dimension: string) => dimension.trim().toLowerCase().replace(/^minecraft:/, "");
@@ -3153,6 +3812,33 @@ export function createMinecraftSpatialMemory(
       }
       return [...cells.values()].slice(-4096);
     },
+    hasObservedChunk(dim, cx, cz) {
+      if (lifecycle !== "open" || session === null) return false;
+      if (!Number.isInteger(cx) || !Number.isInteger(cz)) return false;
+      const dimension = corridorDimension(dim);
+      if (dimension === null) return false;
+      const syOrder =
+        dimension === "the_nether"
+          ? [2, 3, 4, 1, 5, 0, 6, 7]
+          : dimension === "the_end"
+            ? [3, 4, 2, 5, 1, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            : [4, 3, 5, 2, 1, 0, -1, -2, -3, -4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19];
+      const worldId = session.voxel.worldId;
+      for (const sy of syOrder) {
+        const residency = session.voxel.sectionResidency({
+          worldId,
+          dim: dimension,
+          cx,
+          cz,
+          sy,
+        }).residency;
+        if (residency === "no_record") continue;
+        if (residency !== "resident") return true;
+        const ref = session.voxel.sectionRef(dimension, cx * 16, sy * 16, cz * 16);
+        if (ref !== null && ref.evidence.size > 0) return true;
+      }
+      return false;
+    },
     searchRouteCandidate: (request) => searchRouteCandidate(runtime(), request),
     resolveShaftWaypoints: ({ dim, from, to, maxVerticalStep, collarDescentStep }) =>
       resolveConnectedShaftWaypoints(config.readFootprints?.() ?? [], {
@@ -3170,6 +3856,296 @@ export function createMinecraftSpatialMemory(
       prepareRouteSections(runtime(), sections, signal),
     recordMeasuredStance: (position, dim) =>
       recordMeasuredStance(runtime(), position, dim),
+    resolveCorridorRelays: ({ dim, from, to, maxSpacingMeters, maxHops, allowFluid }) => {
+      const dimension = corridorDimension(dim);
+      if (lifecycle !== "open" || session === null || dimension === null) return null;
+      const corridor = session.corridor;
+      const fromPoint = corridorBlockPoint(from);
+      const toPoint = corridorBlockPoint(to);
+      const readBlocks = readFootprintBlocks(dim);
+      const allowFluidWaypoints = allowFluid === true;
+      const bareCorridorName = (name: string): string => name.replace(/^minecraft:/, "").toLowerCase();
+      const isCorridorAir = (bare: string): boolean =>
+        bare === "air" || bare === "cave_air" || bare === "void_air";
+      const isCorridorFluid = (bare: string): boolean =>
+        bare === "water" || bare === "lava" || bare === "bubble_column";
+      const isCorridorDoorway = (bare: string): boolean =>
+        bare.endsWith("_door") || bare.endsWith("_fence_gate") || bare.endsWith("_trapdoor");
+      const isCorridorPassableFixture = (bare: string): boolean =>
+        bare === "torch" ||
+        bare === "wall_torch" ||
+        bare === "soul_torch" ||
+        bare === "soul_wall_torch" ||
+        bare === "redstone_torch" ||
+        bare === "redstone_wall_torch";
+      const isCorridorBodyBlocked = (blockName: string): boolean => {
+        const bare = bareCorridorName(blockName);
+        if (bare === "lava") return true;
+        if (isCorridorFluid(bare)) return !allowFluidWaypoints;
+        return !isCorridorAir(bare) && !isCorridorDoorway(bare) && !isCorridorPassableFixture(bare);
+      };
+      const isCorridorFloorUnsupported = (blockName: string): boolean => {
+        const bare = bareCorridorName(blockName);
+        if (isCorridorAir(bare) || bare === "lava" || isCorridorPassableFixture(bare)) return true;
+        return !allowFluidWaypoints && isCorridorFluid(bare);
+      };
+      const isCorridorCellStandable = (cell: {
+        readonly bx: number;
+        readonly by: number;
+        readonly bz: number;
+        readonly anchor: { readonly x: number; readonly y: number; readonly z: number };
+      }): boolean => {
+        const { anchor } = cell;
+        const [feetFact, headFact, floorFact] = readBlocks([
+          anchor,
+          { x: anchor.x, y: anchor.y + 1, z: anchor.z },
+          { x: anchor.x, y: anchor.y - 1, z: anchor.z },
+        ]).facts;
+        const anchorBlocked =
+          (feetFact?.status === "observed" && feetFact.block !== null && isCorridorBodyBlocked(feetFact.block)) ||
+          (headFact?.status === "observed" && headFact.block !== null && isCorridorBodyBlocked(headFact.block)) ||
+          (floorFact?.status === "observed" && floorFact.block !== null && isCorridorFloorUnsupported(floorFact.block));
+        if (!anchorBlocked) return true;
+        // Mirror CorridorLattice.resolveStandableWaypoint: stair tread below anchor
+        // plus the 8 cells of the 2x2x2 bucket require observed standable feet/head/floor.
+        const candidates: MinecraftBlockPosition[] = [
+          { x: anchor.x, y: anchor.y - 1, z: anchor.z },
+        ];
+        for (let dx = 0; dx <= 1; dx += 1) {
+          for (let dy = 0; dy <= 1; dy += 1) {
+            for (let dz = 0; dz <= 1; dz += 1) {
+              candidates.push({
+                x: cell.bx * 2 + dx,
+                y: cell.by * 2 + dy,
+                z: cell.bz * 2 + dz,
+              });
+            }
+          }
+        }
+        for (const candidate of candidates) {
+          const [cFeet, cHead, cFloor] = readBlocks([
+            candidate,
+            { x: candidate.x, y: candidate.y + 1, z: candidate.z },
+            { x: candidate.x, y: candidate.y - 1, z: candidate.z },
+          ]).facts;
+          if (
+            cFeet?.status === "observed" && cFeet.block !== null && !isCorridorBodyBlocked(cFeet.block) &&
+            cHead?.status === "observed" && cHead.block !== null && !isCorridorBodyBlocked(cHead.block) &&
+            cFloor?.status === "observed" && cFloor.block !== null && !isCorridorFloorUnsupported(cFloor.block)
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+      // `CorridorLattice.findStartCell`/`findEndCell` snap purely by distance without
+      // checking standability; snapping to an observed-blocked bucket (e.g. a portal
+      // obsidian frame cell) cools the endpoint's own incident edges on attempt 0 and
+      // truncates the entire corridor to a short prefix. Prefer the nearest standable
+      // corridor bucket within the same bucket search window when the closest bucket
+      // is observed-unstandable.
+      const selectStandableCorridorEndpoint = (
+        point: MinecraftBlockPosition,
+        bucketRadius: number,
+        maxFallbackDistance: number
+      ): MinecraftBlockPosition => {
+        const bx = Math.floor(point.x / 2);
+        const by = Math.floor(point.y / 2);
+        const bz = Math.floor(point.z / 2);
+        let nearestAny: ReturnType<typeof corridor.cell> = null;
+        let nearestAnyDist = Number.POSITIVE_INFINITY;
+        let nearestStandable: ReturnType<typeof corridor.cell> = null;
+        let nearestStandableDist = Number.POSITIVE_INFINITY;
+        for (let dx = -bucketRadius; dx <= bucketRadius; dx += 1) {
+          for (let dy = -bucketRadius; dy <= bucketRadius; dy += 1) {
+            for (let dz = -bucketRadius; dz <= bucketRadius; dz += 1) {
+              const cell = corridor.cell(dimension, bx + dx, by + dy, bz + dz);
+              if (cell === null) continue;
+              const dist = Math.hypot(
+                cell.anchor.x - point.x,
+                cell.anchor.y - point.y,
+                cell.anchor.z - point.z
+              );
+              if (dist < nearestAnyDist) {
+                nearestAny = cell;
+                nearestAnyDist = dist;
+              }
+              if (dist <= maxFallbackDistance && dist < nearestStandableDist && isCorridorCellStandable(cell)) {
+                nearestStandable = cell;
+                nearestStandableDist = dist;
+              }
+            }
+          }
+        }
+        if (nearestAny === null || isCorridorCellStandable(nearestAny)) return point;
+        return nearestStandable === null ? point : nearestStandable.anchor;
+      };
+      const resolvedFrom = selectStandableCorridorEndpoint(fromPoint, 1, 2.5);
+      const resolvedTo = selectStandableCorridorEndpoint(toPoint, 2, Number.POSITIVE_INFINITY);
+      const isSealedCorridorBlock = (
+        fact: ReturnType<typeof readBlocks>["facts"][number]
+      ): boolean => {
+        if (fact.status !== "observed" || fact.block === null) return false;
+        const bare = bareCorridorName(fact.block);
+        if (
+          isCorridorAir(bare) ||
+          isCorridorFluid(bare) ||
+          isCorridorDoorway(bare) ||
+          isCorridorPassableFixture(bare) ||
+          CLIMBABLE_BLOCK_NAMES.has(bare)
+        ) {
+          return false;
+        }
+        return true;
+      };
+      const parseKey = (bucketKey: string): { bx: number; by: number; bz: number } | null => {
+        const sep = bucketKey.indexOf("|");
+        const parts = (sep >= 0 ? bucketKey.slice(sep + 1) : bucketKey).split(",");
+        if (parts.length !== 3) return null;
+        const bx = Number(parts[0]);
+        const by = Number(parts[1]);
+        const bz = Number(parts[2]);
+        return Number.isInteger(bx) && Number.isInteger(by) && Number.isInteger(bz)
+          ? { bx, by, bz }
+          : null;
+      };
+      let bestTruncatedPrefix: ReturnType<typeof corridor.resolveCorridorRelays> = null;
+      let bestTruncatedDistance = Number.POSITIVE_INFINITY;
+      let lastTruncatedSignature: string | null = null;
+      const endpointDistance = (point: MinecraftBlockPosition): number =>
+        Math.hypot(point.x - resolvedTo.x, point.y - resolvedTo.y, point.z - resolvedTo.z);
+      const hasSealedVerticalEdge = (
+        bucketKeys: readonly string[]
+      ): { readonly fromBucketKey: string; readonly toBucketKey: string } | null => {
+        for (let i = 0; i + 1 < bucketKeys.length; i += 1) {
+          const fromKey = bucketKeys[i]!;
+          const toKey = bucketKeys[i + 1]!;
+          const fromCoords = parseKey(fromKey);
+          const toCoords = parseKey(toKey);
+          if (fromCoords === null || toCoords === null) continue;
+          const fromCell = corridor.cell(dimension, fromCoords.bx, fromCoords.by, fromCoords.bz);
+          const toCell = corridor.cell(dimension, toCoords.bx, toCoords.by, toCoords.bz);
+          if (fromCell === null || toCell === null) continue;
+          if (isSealedVerticalStep(readBlocks, fromCell.anchor, toCell.anchor, isSealedCorridorBlock)) {
+            return { fromBucketKey: fromKey, toBucketKey: toKey };
+          }
+        }
+        return null;
+      };
+      // `CorridorLattice.resolveCorridorRelays` caps internal blocked-cell cooling
+      // retries per call (`MAX_CORRIDOR_RELAY_RETRIES`). In dense mines with several
+      // parallel sealed branches, one call can exhaust those retries and fall back to
+      // a short attempt-0 prefix while the cooled edges already clear the path for the
+      // next round. Continue bounded rounds while a truncated prefix is returned and
+      // new branches are still being cooled, preserving the closest valid prefix if no
+      // complete corridor survives.
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const plan = corridor.resolveCorridorRelays({
+          dim: dimension,
+          from: resolvedFrom,
+          to: resolvedTo,
+          ...(maxSpacingMeters === undefined ? {} : { maxSpacingMeters }),
+          ...(maxHops === undefined ? {} : { maxHops }),
+          ...(allowFluid === undefined ? {} : { allowFluid }),
+        });
+        if (plan === null) return bestTruncatedPrefix;
+        if (plan.bucketKeys.length < 2) return bestTruncatedPrefix ?? plan;
+        const blockedEdge = hasSealedVerticalEdge(plan.bucketKeys);
+        if (blockedEdge !== null) {
+          corridor.reportCorridorBlocked({
+            dim: dimension,
+            fromBucketKey: blockedEdge.fromBucketKey,
+            toBucketKey: blockedEdge.toBucketKey,
+            reason: "blocked_geometry",
+          });
+          continue;
+        }
+        const lastWaypoint = plan.waypoints[plan.waypoints.length - 1];
+        const remainingToTarget = lastWaypoint === undefined ? 0 : endpointDistance(lastWaypoint);
+        if (remainingToTarget <= 6) return plan;
+        if (remainingToTarget < bestTruncatedDistance) {
+          bestTruncatedPrefix = plan;
+          bestTruncatedDistance = remainingToTarget;
+        }
+        const signature = `${plan.bucketKeys[0]}->${plan.bucketKeys[plan.bucketKeys.length - 1]}#${plan.bucketKeys.length}`;
+        if (signature === lastTruncatedSignature) return bestTruncatedPrefix;
+        lastTruncatedSignature = signature;
+      }
+      return bestTruncatedPrefix;
+    },
+    reportCorridorSegmentBlocked: ({ dim, fromBucketKey, toBucketKey, reason }) => {
+      const dimension = corridorDimension(dim);
+      if (lifecycle !== "open" || session === null || dimension === null) return;
+      session.corridor.reportCorridorBlocked({
+        dim: dimension,
+        fromBucketKey,
+        toBucketKey,
+        reason,
+      });
+    },
+    recordCorridorTransition: ({
+      dim,
+      position,
+      observedAt,
+      operationId,
+      isDoorway,
+      bidirectional,
+      maxGapMs,
+    }) => {
+      const dimension = corridorDimension(dim);
+      if (lifecycle !== "open" || session === null || dimension === null) return;
+      session.corridor.recordMeasuredTransition({
+        dim: dimension,
+        position: corridorBlockPoint(position),
+        observedAt,
+        ...(operationId === undefined ? {} : { operationId }),
+        ...(isDoorway === undefined ? {} : { isDoorway }),
+        ...(bidirectional === undefined ? {} : { bidirectional }),
+        ...(maxGapMs === undefined ? {} : { maxGapMs }),
+      });
+    },
+    queryCorridorEntries: ({ dim, reference, minVerticalSpan, limit }) => {
+      const dimension = corridorDimension(dim);
+      if (lifecycle !== "open" || session === null || dimension === null) return [];
+      return session.corridor.queryCorridorEntries({
+        dim: dimension,
+        reference: corridorBlockPoint(reference),
+        ...(minVerticalSpan === undefined ? {} : { minVerticalSpan }),
+        ...(limit === undefined ? {} : { limit }),
+      });
+    },
+    queryNearestCorridor: ({ dim, target, reference, maxRadius }) => {
+      const dimension = corridorDimension(dim);
+      if (lifecycle !== "open" || session === null || dimension === null) return null;
+      return session.corridor.queryNearestCorridor({
+        dim: dimension,
+        target: corridorBlockPoint(target),
+        ...(reference === undefined ? {} : { reference: corridorBlockPoint(reference) }),
+        ...(maxRadius === undefined ? {} : { maxRadius }),
+      });
+    },
+    pruneCorridorLattice: (options = {}) => {
+      if (lifecycle !== "open" || session === null) return null;
+      const { dim: rawDim, ...rest } = options;
+      const dimension = rawDim === undefined ? undefined : corridorDimension(rawDim);
+      if (dimension === null) {
+        return Object.freeze({
+          prunedCells: 0,
+          protectedBridgeCells: 0,
+          protectedDeepShaftCells: 0,
+          byDim: Object.freeze({}),
+        });
+      }
+      const result = session.corridor.pruneExpiredSingleVisitCells({
+        ...rest,
+        ...(dimension === undefined ? {} : { dim: dimension }),
+        currentSessionOfflineMs: rest.currentSessionOfflineMs ?? offlinePausedMs,
+      });
+      return Object.freeze({
+        ...result,
+        byDim: Object.freeze({ ...result.byDim }),
+      });
+    },
     createScope: scopeFor,
     createWorldBinding: () =>
       createSpatialWorldBinding(currentConfig(), currentEpoch, sessionId),
@@ -3300,8 +4276,9 @@ export function createMinecraftSpatialMemory(
       const recallsWaypoints = hasQueryFilter && matchesSpatialTopologyOrWaypointQuery(strippedQuery);
       const recallsStairLandmarks = hasQueryFilter && matchesSpatialStairLandmarkQuery(strippedQuery);
       const recallsFortress = hasQueryFilter && matchesSpatialFortressQuery(strippedQuery);
+      const recallsMobs = hasQueryFilter && matchesSpatialMobOverviewQuery(strippedQuery);
       const tokens = expandSpatialAnchorTokens(strippedQuery);
-      if (hasQueryFilter && tokens.length === 0 && !recallsWaypoints) {
+      if (hasQueryFilter && tokens.length === 0 && !recallsWaypoints && !recallsMobs) {
         return anchorSearchResult([], 0, []);
       }
       const dim = query.scope.spaceId;
@@ -3406,9 +4383,17 @@ export function createMinecraftSpatialMemory(
           typeof place.hostData?.note === "string" && place.hostData.note.length > 0
             ? place.hostData.note
             : undefined;
+        const isTrackedMob = isTrackedMobPlace(place);
+        if (isTrackedMob && !hasQueryFilter) continue;
         const isWaypoint = placedByAgent && place.kind === "place" && place.hostData?.kind === "waypoint";
-        const searchLabel = `${place.label} ${place.kind}${isWaypoint ? " waypoint" : ""} ${note ?? ""}`;
-        if (!(recallsWaypoints && isWaypoint) && !matchesTokens(searchLabel, category, origin, isWaypoint)) continue;
+        const searchLabel = `${place.label} ${place.kind}${isWaypoint ? " waypoint" : ""}${isTrackedMob ? " animal mob" : ""} ${note ?? ""}`;
+        if (
+          !(recallsWaypoints && isWaypoint) &&
+          !(recallsMobs && isTrackedMob) &&
+          !matchesTokens(searchLabel, category, origin, isWaypoint)
+        ) {
+          continue;
+        }
         addCandidate({
           id: place.id,
           category,
@@ -3577,7 +4562,39 @@ export function createMinecraftSpatialMemory(
         if (tier !== undefined) ranked[tier]!.push(fact);
         else if (!isDeferred(fact)) ranked[3]!.push(fact);
       }
-      return anchorSearchResult(ranked.flat().slice(0, limit), totalMatched, labelCounts);
+      const results = ranked.flat().slice(0, limit);
+      if (isRecordableResourceQuery(strippedQuery)) {
+        const resourceMatches = results.flatMap((fact) =>
+          fact.category === "resource" &&
+          !isDeferred(fact) &&
+          fact.coordinates.length >= 3
+            ? [
+                {
+                  id: fact.id,
+                  label: fact.label,
+                  coordinates: [
+                    fact.coordinates[0]!,
+                    fact.coordinates[1]!,
+                    fact.coordinates[2]!,
+                  ] as const,
+                  ...(fact.observedCount === undefined
+                    ? {}
+                    : { observedCount: fact.observedCount }),
+                  ...(fact.patchCount === undefined
+                    ? {}
+                    : { patchCount: fact.patchCount }),
+                },
+              ]
+            : []
+        );
+        if (
+          resourceMatches.length > 0 &&
+          recentQueriedResources.recordMatches(dim, resourceMatches, Date.now())
+        ) {
+          recentQueriedResourcesDirty = true;
+        }
+      }
+      return anchorSearchResult(results, totalMatched, labelCounts);
     },
 
     async markPlace(
@@ -3760,6 +4777,74 @@ export function createMinecraftSpatialMemory(
         }
         await persistFactChanges(active);
         return true;
+      });
+    },
+
+    summarizeTrackedMobs(dim: string): readonly MinecraftSpatialAnchorCount[] {
+      if (lifecycle !== "open" || session === null) return Object.freeze([]);
+      const counts = new Map<string, number>();
+      for (const place of factPages((after) => session!.facts.places({ dim, after }))) {
+        if (!isTrackedMobPlace(place)) continue;
+        counts.set(place.label, (counts.get(place.label) ?? 0) + 1);
+      }
+      return Object.freeze(
+        [...counts.entries()]
+          .sort(([labelA, countA], [labelB, countB]) => countB - countA || labelA.localeCompare(labelB))
+          .map(([label, count]) => Object.freeze({ category: "place" as const, label, count }))
+      );
+    },
+
+    async markTrackedMobGone(
+      dim: string,
+      target: {
+        readonly uuid?: string;
+        readonly entityId?: string;
+      },
+      observedAt?: number
+    ): Promise<boolean> {
+      if (lifecycle !== "open" || session === null) return false;
+      const targetUuid = normalizeEntityUuid(target.uuid);
+      const targetEntityId =
+        typeof target.entityId === "string" && target.entityId.trim().length > 0
+          ? target.entityId.trim()
+          : null;
+      if (targetUuid === null && targetEntityId === null) return false;
+      return enqueue(async () => {
+        const active = session;
+        if (active === null) return false;
+        const matches = [
+          ...factPages((after) =>
+            active.facts.places(
+              targetUuid !== null ? { after } : { dim, after }
+            )
+          ),
+        ].filter((place) => {
+          if (!isTrackedMobPlace(place)) return false;
+          if (targetUuid !== null) {
+            return normalizeEntityUuid(place.hostData?.uuid) === targetUuid;
+          }
+          return (
+            place.dim === dim &&
+            place.hostData?.sessionId === sessionId &&
+            place.hostData?.entityId === targetEntityId
+          );
+        });
+        if (matches.length === 0) return false;
+        const at =
+          observedAt !== undefined && Number.isFinite(observedAt)
+            ? Math.floor(observedAt)
+            : Date.now();
+        let changed = false;
+        for (const place of matches) {
+          const marked = active.facts.markPlaceGone(place.id, {
+            observedAt: Math.max(at, place.observedAt + 1),
+            source: { source: "agent_action", sessionId },
+          });
+          if (marked.outcome === "updated") changed = true;
+          missedMobChecks.delete(place.id);
+        }
+        if (changed) await persistFactChanges(active);
+        return changed;
       });
     },
 

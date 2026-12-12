@@ -278,7 +278,7 @@ test("the exact binding map materializes five-field implementations", async () =
     registrations,
     templates,
   });
-  assert.equal(bindings.length, 54);
+  assert.equal(bindings.length, 55);
   const implementations = createMinecraftBaseImplementations(bindings);
   assert.deepEqual(
     implementations.map((entry) => entry.identity),
@@ -1245,4 +1245,70 @@ test("implementations without optional hooks remain valid", async () => {
   const implementations = createMinecraftBaseImplementations(bindings);
   assert.equal(implementations[0]!.declareEffects, undefined);
   assert.equal(implementations[0]!.validateInputs, undefined);
+});
+
+test("dismount template delegates recover=true to capabilities.dismountVehicle and fails closed when capability seam is missing", async () => {
+  let received: unknown;
+  const templatesWithCap = createMinecraftBaseTemplates({
+    actions: {
+      mineCell: async () => syntheticReceipt(),
+      placeCell: async () => syntheticReceipt(),
+      moveStep: async () => syntheticReceipt(),
+      dismount: async () => syntheticReceipt({ actionType: "dismount" }),
+    } as never,
+    capabilities: () =>
+      ({
+        dismountVehicle: async (req: unknown) => {
+          received = req;
+          return {
+            status: "completed",
+            stopReason: null,
+            summary: "dismounted and recovered oak_boat into inventory",
+            startedAt: 10,
+            returnedAt: 20,
+            beforeCaptureId: "cap-1",
+            afterCaptureId: "cap-2",
+            actions: [],
+            diagnostics: [],
+            scope: null,
+            position: { x: 1, y: 64, z: 2 },
+            dismounted: true,
+            recovered: true,
+            vehicleEntityId: "5",
+            recoveredItem: "oak_boat",
+          };
+        },
+      }) as never,
+    environment: () => ({
+      worldIdentity: "world-1",
+      worldGeneration: "gen-1",
+      dimension: "overworld",
+      sourceEpoch: 1,
+      environmentRevision: "rev-1",
+      ownerId: "bot-1",
+    }),
+    now: () => 25,
+  });
+  const dismount = template(templatesWithCap, "minecraft.base.dismount");
+  const outcome = await invoke(dismount, { recover: true, recoverTimeoutMs: 4000 });
+  assert.deepEqual(received, { recover: true, recoverTimeoutMs: 4000 });
+  assert.equal(outcome.receipt.status, "completed");
+  assert.equal(outcome.output.dismounted, true);
+  assert.equal(outcome.output.recovered, true);
+  assert.equal(outcome.output.vehicleEntityId, "5");
+  assert.equal(outcome.output.recoveredItem, "oak_boat");
+  assert.deepEqual(outcome.output.position, { x: 1, y: 64, z: 2 });
+
+  const templatesWithoutCap = createMinecraftBaseTemplates({
+    actions: {
+      mineCell: async () => syntheticReceipt(),
+      placeCell: async () => syntheticReceipt(),
+      moveStep: async () => syntheticReceipt(),
+      dismount: async () => syntheticReceipt({ actionType: "dismount" }),
+    } as never,
+  });
+  const dismountNoCap = template(templatesWithoutCap, "minecraft.base.dismount");
+  const rejected = await invoke(dismountNoCap, { recover: true });
+  assert.equal(rejected.receipt.status, "rejected");
+  assert.equal(rejected.receipt.stopReason, "capability_unavailable");
 });

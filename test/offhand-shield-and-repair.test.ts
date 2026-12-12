@@ -8,11 +8,24 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftActionRuntime } from "../src/actions/runtime.ts";
+import {
+  formatLowerTierPickaxes,
+  formatOverTierPickaxeWearFact,
+  highTierPickaxeOverkillForBlock,
+} from "../src/actions/targets.ts";
 import type { MinecraftActionBotView } from "../src/actions/bot.ts";
 import { createMinecraftBaseTemplates } from "../src/base/index.ts";
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { holdItem } from "../src/capabilities/interaction.ts";
 import { captureMinecraftSnapshot } from "../src/perception/snapshot.ts";
 import type { MinecraftSnapshotBotView } from "../src/perception/snapshot.ts";
+import {
+  block,
+  createActionAdapter,
+  createActionTransport,
+  methods,
+  startActionAdapter,
+} from "./fixtures/action-owner.ts";
 
 interface FakeSlotItem {
   name: string;
@@ -640,20 +653,30 @@ test("item.repair enforces enchantment guard, damageability, grid/cursor/contain
   assert.equal(resStone.stopReason, "item_not_repairable");
   assert.equal(envStone.clickCalls.length, 0);
 
-  // 3. Undamaged pair rejected
-  const envFresh = makeInventoryBot({
-    slots: {
-      9: makeFakeSlot(9, "stone_pickaxe", { durabilityUsed: 0, maxDurability: 131 }),
-      10: makeFakeSlot(10, "stone_pickaxe", { durabilityUsed: 0, maxDurability: 131 }),
-    },
-  });
-  const resFresh = await makeRuntime(envFresh.bot).port.repair!({
-    item: "stone_pickaxe",
-    firstSlot: { namespace: "player", slot: 9 },
-    secondSlot: { namespace: "player", slot: 10 },
-  });
-  assert.equal(resFresh.status, "rejected");
-  assert.equal(resFresh.stopReason, "items_not_damaged");
+  // 3. Undamaged pair or single full-durability copy rejected with zero clicks
+  for (const [label, used1, used2, expectedSlot] of [
+    ["both undamaged", 0, 0, null],
+    ["first slot full + second damaged", 0, 90, "player:9"],
+    ["first damaged + second slot full", 90, 0, "player:10"],
+  ] as const) {
+    const envFresh = makeInventoryBot({
+      slots: {
+        9: makeFakeSlot(9, "stone_pickaxe", { durabilityUsed: used1, maxDurability: 131 }),
+        10: makeFakeSlot(10, "stone_pickaxe", { durabilityUsed: used2, maxDurability: 131 }),
+      },
+    });
+    const resFresh = await makeRuntime(envFresh.bot).port.repair!({
+      item: "stone_pickaxe",
+      firstSlot: { namespace: "player", slot: 9 },
+      secondSlot: { namespace: "player", slot: 10 },
+    });
+    assert.equal(resFresh.status, "rejected", label);
+    assert.equal(resFresh.stopReason, "items_not_damaged", label);
+    assert.equal(envFresh.clickCalls.length, 0, label);
+    if (expectedSlot !== null) {
+      assert.match(resFresh.summary, new RegExp(`${expectedSlot}.*full-durability.*wastes`, "i"), label);
+    }
+  }
 
   // 4. Open container window rejected
   const envContainer = makeInventoryBot({
@@ -866,4 +889,161 @@ test("item.repair enforces enchantment guard, damageability, grid/cursor/contain
     envCancel.slots.filter((s) => s?.name === "stone_pickaxe").length,
     2
   );
+});
+
+test("high-tier pickaxe over-tier wear lookup and formatting report factual cost without nagging or auto-switching", async (t) => {
+  const lookupCases: ReadonlyArray<{
+    readonly label: string;
+    readonly tool: string;
+    readonly blockName: string;
+    readonly expected: { heldTier: string; minimumTier: string } | null;
+  }> = [
+    { label: "diamond on netherrack", tool: "diamond_pickaxe", blockName: "netherrack", expected: { heldTier: "diamond", minimumTier: "wooden" } },
+    { label: "iron on stone", tool: "iron_pickaxe", blockName: "stone", expected: { heldTier: "iron", minimumTier: "wooden" } },
+    { label: "iron on iron_ore (stone tier)", tool: "iron_pickaxe", blockName: "iron_ore", expected: { heldTier: "iron", minimumTier: "stone" } },
+    { label: "iron on diamond_ore (matching tier)", tool: "iron_pickaxe", blockName: "diamond_ore", expected: null },
+    { label: "diamond on obsidian (matching tier)", tool: "diamond_pickaxe", blockName: "obsidian", expected: null },
+    { label: "stone on stone (already low tier)", tool: "stone_pickaxe", blockName: "stone", expected: null },
+    { label: "diamond on dirt (non-pickaxe block)", tool: "diamond_pickaxe", blockName: "dirt", expected: null },
+  ];
+  for (const row of lookupCases) {
+    assert.deepEqual(highTierPickaxeOverkillForBlock(row.tool, row.blockName), row.expected, row.label);
+  }
+
+  const lower = formatLowerTierPickaxes(
+    [
+      { name: "golden_pickaxe", slot: 36, durabilityRemaining: 32, maxDurability: 32 },
+      { name: "stone_pickaxe", slot: 19, durabilityRemaining: 131, maxDurability: 131 },
+      { name: "stone_pickaxe", slot: 38, durabilityRemaining: 24, maxDurability: 131 },
+      { name: "iron_pickaxe", slot: 37, durabilityRemaining: 200, maxDurability: 250 },
+    ],
+    "iron",
+    "wooden"
+  );
+  assert.deepEqual(lower, ["stone_pickaxe slot 19 (131/131)", "stone_pickaxe slot 38 (24/131)"]);
+
+  assert.equal(
+    formatOverTierPickaxeWearFact({
+      toolName: "iron_pickaxe",
+      heldTier: "iron",
+      minimumTier: "wooden",
+      wearCount: 1,
+      blockScope: "stone",
+      remainingDurability: 240,
+      maxDurability: 250,
+      lowerTierPickaxes: [],
+    }),
+    null,
+    "iron_pickaxe without a lower-tier pickaxe in inventory must stay quiet"
+  );
+  assert.match(
+    formatOverTierPickaxeWearFact({
+      toolName: "diamond_pickaxe",
+      heldTier: "diamond",
+      minimumTier: "wooden",
+      wearCount: 12,
+      blockScope: "12 block(s)",
+      remainingDurability: 1500,
+      maxDurability: 1561,
+      lowerTierPickaxes: [],
+    }) ?? "",
+    /used diamond_pickaxe \(-12 dur, 1500\/1561 left\) on 12 block\(s\) harvestable by wooden_pickaxe\+/
+  );
+
+  await t.test("block.mine reports factual over-tier wear when iron_pickaxe mines stone alongside a stone_pickaxe without auto-equipping", async (t) => {
+    const transport = createActionTransport({
+      blocks: [
+        block("stone", { x: 2, y: 64, z: 0 }),
+        block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+      ],
+      items: [
+        { name: "iron_pickaxe", slot: 36, count: 1, durabilityUsed: 10, maxDurability: 250 },
+        { name: "stone_pickaxe", slot: 19, count: 1, durabilityUsed: 0, maxDurability: 131 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.heldItem = bot.inventory.slots[36];
+
+    const res = await adapter.actions.mineCell({
+      position: { x: 2, y: 64, z: 0 },
+      expectedBlock: "stone",
+    });
+
+    assert.equal(res.status, "completed", res.summary);
+    assert.match(res.summary, /used iron_pickaxe \(-1 dur.*\) on stone harvestable by wooden_pickaxe\+/);
+    assert.match(res.summary, /lower-tier pickaxe in inventory: stone_pickaxe slot 19 \(131\/131\)/);
+    assert.equal(methods(bot).includes("equip"), false, "must never auto-switch to lower-tier pickaxe");
+  });
+
+  await t.test("block.excavate reports factual over-tier wear when diamond_pickaxe excavates netherrack without auto-equipping", async (t) => {
+    const blocks = [];
+    for (let x = -1; x <= 3; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        for (let y = 63; y <= 66; y += 1) {
+          const isPlayerSpace = x === 0 && z === 0 && (y === 64 || y === 65);
+          blocks.push(
+            isPlayerSpace
+              ? block("air", { x, y, z }, { boundingBox: "empty", diggable: false })
+              : block("netherrack", { x, y, z })
+          );
+        }
+      }
+    }
+    const transport = createActionTransport({
+      blocks,
+      items: [
+        { name: "diamond_pickaxe", slot: 36, count: 1, durabilityUsed: 61, maxDurability: 1561 },
+        { name: "stone_pickaxe", slot: 19, count: 1, durabilityUsed: 5, maxDurability: 131 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.heldItem = bot.inventory.slots[36];
+
+    const res = await createMinecraftCapabilities({ body: adapter }).excavate({
+      mode: "tunnel",
+      direction: "E",
+      length: 1,
+      authorization: { edit: true },
+    });
+
+    assert.equal(res.cells.length, 2, res.summary);
+    assert.match(res.summary, /used diamond_pickaxe \(-2 dur, 1500\/1561 left\) on 2 block\(s\) harvestable by wooden_pickaxe\+/);
+    assert.match(res.summary, /lower-tier pickaxe in inventory: stone_pickaxe slot 19 \(126\/131\)/);
+    assert.equal(methods(bot).includes("equip"), false, "excavate must never auto-switch to lower-tier pickaxe");
+  });
+
+  await t.test("block.gather reports factual over-tier wear when iron_pickaxe gathers cobblestone alongside a stone_pickaxe without auto-equipping", async (t) => {
+    const transport = createActionTransport({
+      blocks: [
+        block("cobblestone", { x: 2, y: 64, z: 0 }),
+        block("air", { x: 1, y: 64, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("air", { x: 1, y: 65, z: 0 }, { boundingBox: "empty", diggable: false }),
+      ],
+      items: [
+        { name: "iron_pickaxe", slot: 36, count: 1, durabilityUsed: 10, maxDurability: 250 },
+        { name: "stone_pickaxe", slot: 19, count: 1, durabilityUsed: 0, maxDurability: 131 },
+      ],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.heldItem = bot.inventory.slots[36];
+
+    const res = await createMinecraftCapabilities({ body: adapter }).gather({
+      block: "cobblestone",
+      count: 1,
+      collectDrops: false,
+      authorization: { edit: true },
+    });
+
+    assert.equal(res.minedCount, 1, res.summary);
+    assert.match(res.summary, /used iron_pickaxe \(-1 dur.*\) on 1 cobblestone block\(s\) harvestable by wooden_pickaxe\+/);
+    assert.match(res.summary, /lower-tier pickaxe in inventory: stone_pickaxe slot 19 \(131\/131\)/);
+    assert.equal(methods(bot).includes("equip"), false, "gather must never auto-switch to lower-tier pickaxe");
+  });
 });

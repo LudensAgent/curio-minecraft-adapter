@@ -12,10 +12,24 @@
         "minimum": 1,
         "maximum": 5000,
         "unit": "ms"
+      },
+      "recover": {
+        "type": "boolean",
+        "description": "when true, break the dismounted boat or raft and pick up its drop into inventory"
+      },
+      "recoverTimeoutMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1000,
+        "maximum": 15000,
+        "unit": "ms",
+        "description": "wall-time bound for boat recovery after dismount (default 8000)"
       }
     },
     "optional": [
-      "timeoutMs"
+      "timeoutMs",
+      "recover",
+      "recoverTimeoutMs"
     ]
   },
   "output": {

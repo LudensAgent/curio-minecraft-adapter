@@ -60,6 +60,7 @@ import type {
 } from "./perception/sound.ts";
 import {
   attachMinecraftVisibilitySeam,
+  getBotPerceptionWorldSource,
   readMinecraftVisibilityBlock,
   readMinecraftVisibilityEntities,
   readMinecraftVisibilityPose,
@@ -162,6 +163,7 @@ export type {
   MinecraftAnvilActionRequest,
   MinecraftBlockFace,
   MinecraftChatSendActionRequest,
+  MinecraftClimbSegmentActionRequest,
   MinecraftCraftActionRequest,
   MinecraftEnchantActionRequest,
   MinecraftFurnaceActionRequest,
@@ -466,6 +468,17 @@ export interface MinecraftAdapterOptions {
    */
   readonly footprintLedgerPath?: string;
   /**
+   * Optional observer invoked when an online, grounded, support-loaded stance
+   * is measured outside internal navigation/edit-assist loops (used to feed
+   * free-walk transitions into the spatial backend's CorridorLattice).
+   */
+  readonly onMeasuredFootprint?: (event: {
+    readonly dimension: string;
+    readonly position: MinecraftBlockPosition;
+    readonly capturedAt: number;
+    readonly isDoorway?: boolean;
+  }) => void;
+  /**
    * Test/composition wall clock for observation capture time and game-clock
    * sampling. It never fabricates game ticks.
    */
@@ -707,6 +720,7 @@ interface ConnectionHandlers {
   readonly messagestr: (message?: unknown) => void;
   readonly forcedMove: () => void;
   readonly move: () => void;
+  readonly blockUpdate: (oldBlock?: unknown, newBlock?: unknown) => void;
   readonly soundEffect: (
     name?: unknown,
     position?: unknown,
@@ -817,6 +831,8 @@ const ENTITY_APPROACH_COOLDOWN_MS = 4_000;
 const HOSTILE_APPROACH_ENTER_RADIUS = 10;
 const HOSTILE_APPROACH_EXIT_RADIUS = 13;
 const HOSTILE_APPROACH_COOLDOWN_MS = 15_000;
+const HOSTILE_APPROACH_CLOSE_URGENT_RADIUS = 8;
+const ENTITY_APPROACH_CLOSER_DELTA = 2.0;
 const GHAST_APPROACH_ENTER_RADIUS = 64;
 const GHAST_APPROACH_EXIT_RADIUS = 72;
 const GHAST_APPROACH_COOLDOWN_MS = 10_000;
@@ -831,6 +847,64 @@ const FIXED_EQUIPMENT_SLOTS = new Map<number, MinecraftEquipmentSlot>([
   [5, "helmet"], [6, "chestplate"], [7, "leggings"], [8, "boots"], [45, "off_hand"],
 ]);
 const PLAYER_EYE_HEIGHT = 1.62;
+const HAZARD_BREACH_MAX_DISTANCE = 5;
+const HAZARD_EXPOSED_COOLDOWN_MS = 1_500;
+const HAZARD_EXPOSED_TRACKER_MAX = 64;
+const HAZARD_FLUID_NAMES: ReadonlySet<string> = new Set(["lava", "water"]);
+const PASSABLE_BREACH_BLOCKS: ReadonlySet<string> = new Set([
+  "air",
+  "cave_air",
+  "void_air",
+]);
+const CARDINAL_FACE_OFFSETS: readonly (readonly [number, number, number])[] =
+  Object.freeze([
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 1, 0],
+    [0, -1, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ]);
+const FLUID_POOL_NEIGHBOR_OFFSETS: readonly (readonly [number, number, number])[] =
+  Object.freeze([
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+    [0, 1, 0],
+  ]);
+
+function normalizeBlockName(value: unknown): string | null {
+  return typeof value === "string" ? value.replace(/^minecraft:/, "") : null;
+}
+
+function readBlockIntPosition(block: unknown): MinecraftBlockPosition | null {
+  const rec = recordOrNull(block);
+  const pos = recordOrNull(rec?.position);
+  const x = finiteOrNull(pos?.x);
+  const y = finiteOrNull(pos?.y);
+  const z = finiteOrNull(pos?.z);
+  if (x === null || y === null || z === null) return null;
+  return { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) };
+}
+
+function readFluidIsSource(block: unknown): boolean {
+  const rec = recordOrNull(block);
+  if (rec === null || typeof rec.getProperties !== "function") return false;
+  try {
+    const props = recordOrNull((rec.getProperties as () => unknown)());
+    const level = props?.level;
+    if (typeof level === "number" && Number.isFinite(level)) {
+      return level === 0;
+    }
+    if (typeof level === "string" && level.length > 0) {
+      return level === "0";
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
 
 function quarterBlockKey({ x, y, z }: MinecraftVec3): string {
   return `${Math.round(x * 4)},${Math.round(y * 4)},${Math.round(z * 4)}`;
@@ -1084,6 +1158,7 @@ export function createMinecraftAdapter(
     worldIdentity,
     worldGeneration: options.worldGeneration ?? "",
   });
+  const onMeasuredFootprint = options.onMeasuredFootprint;
   const footprintLedger = createMinecraftFootprintLedger({
     ...(options.footprintLedgerPath === undefined
       ? {}
@@ -1175,16 +1250,21 @@ export function createMinecraftAdapter(
   let sourceEpoch = 0;
   let observedDimension = UNKNOWN_DIMENSION;
   let observedVersion: string | null = null;
+  let personalRespawn: { readonly position: MinecraftBlockPosition; readonly dimension: string } | null = null;
   let lastHealth: number | null = null;
   let lastFood: number | null = null;
   let lastOxygen: number | null = null;
   let lastHurtSource: string | null = null;
   let lastHurtAt = 0;
   let lastApproachMoveScanAt = 0;
-  const approachedEntities = new Map<string, { inside: boolean; lastEmittedAt: number }>();
+  const approachedEntities = new Map<
+    string,
+    { inside: boolean; lastEmittedAt: number; lastEmittedDistance: number }
+  >();
   const approachOcclusionChecks = new Map<string, { poses: string; checkedAt: number }>();
   const ignitedCreepers = new Map<string, number>();
   const lastCreeperSwellState = new Map<string, number>();
+  const hazardExposedCooldowns = new Map<string, number>();
   let snapshotSeq = 0;
   const endWaiters = new Set<() => void>();
   // Package-internal wakeups for the Host visibility sampler. The callback
@@ -1247,6 +1327,7 @@ export function createMinecraftAdapter(
     approachOcclusionChecks.clear();
     ignitedCreepers.clear();
     lastCreeperSwellState.clear();
+    hazardExposedCooldowns.clear();
     lastApproachMoveScanAt = 0;
   }
 
@@ -1256,6 +1337,7 @@ export function createMinecraftAdapter(
       const client = (connection.bot as MinecraftBotWithClient)._client;
       connection.bot.removeListener?.("move", connection.handlers.move);
       connection.bot.removeListener?.("forcedMove", connection.handlers.forcedMove);
+      connection.bot.removeListener?.("blockUpdate", connection.handlers.blockUpdate);
       connection.bot.removeListener?.("soundEffectHeard", connection.handlers.soundEffect);
       client?.removeListener?.("sound_effect", connection.handlers.soundEffectPacket);
       client?.removeListener?.("attach_entity", connection.handlers.attachEntityPacket);
@@ -1269,6 +1351,7 @@ export function createMinecraftAdapter(
     detachObservationListeners(connection);
     notifyBotLifecycle("detached", connection.bot);
     clearProximityTracking();
+    personalRespawn = null;
     active = null;
     retiredToken = connection.token;
     sourceEpoch += 1;
@@ -1348,6 +1431,132 @@ export function createMinecraftAdapter(
     }
   }
 
+  function maybeRecordHazardExposed(
+    bot: MinecraftSnapshotBotView,
+    oldBlock: unknown,
+    newBlock: unknown
+  ): void {
+    const oldRec = recordOrNull(oldBlock);
+    const newRec = recordOrNull(newBlock);
+    const oldName = normalizeBlockName(oldRec?.name);
+    const newName = normalizeBlockName(newRec?.name);
+    if (
+      oldName === null ||
+      PASSABLE_BREACH_BLOCKS.has(oldName) ||
+      HAZARD_FLUID_NAMES.has(oldName)
+    ) {
+      return;
+    }
+    if (newName === null || !PASSABLE_BREACH_BLOCKS.has(newName)) {
+      return;
+    }
+    const breachPos =
+      readBlockIntPosition(newRec) ?? readBlockIntPosition(oldRec);
+    if (breachPos === null) return;
+    const selfPos = entityPositionOf(bot);
+    if (selfPos === null) return;
+    const breachDistance = Math.hypot(
+      breachPos.x + 0.5 - selfPos.x,
+      breachPos.y + 0.5 - selfPos.y,
+      breachPos.z + 0.5 - selfPos.z
+    );
+    if (breachDistance > HAZARD_BREACH_MAX_DISTANCE) return;
+
+    const eye: MinecraftVec3 = {
+      x: selfPos.x,
+      y: selfPos.y + PLAYER_EYE_HEIGHT,
+      z: selfPos.z,
+    };
+    const feetY = Math.floor(selfPos.y);
+    const readNameForVisibility = (
+      x: number,
+      y: number,
+      z: number
+    ): string | null =>
+      x === breachPos.x && y === breachPos.y && z === breachPos.z
+        ? newName
+        : readBlockNameAt(bot, x, y, z);
+    const ts = now();
+
+    for (const [ox, oy, oz] of CARDINAL_FACE_OFFSETS) {
+      const fluidPos: MinecraftBlockPosition = {
+        x: breachPos.x + ox,
+        y: breachPos.y + oy,
+        z: breachPos.z + oz,
+      };
+      let fluidBlock: unknown;
+      try {
+        fluidBlock = bot.blockAt?.(new Vec3(fluidPos.x, fluidPos.y, fluidPos.z));
+      } catch {
+        continue;
+      }
+      const fluidRec = recordOrNull(fluidBlock);
+      const fluidName = normalizeBlockName(fluidRec?.name);
+      if (fluidName !== "lava" && fluidName !== "water") continue;
+
+      // Zero-X-Ray guard: never emit for a fluid block occluded behind solid terrain.
+      if (!isBlockVisuallyObserved(readNameForVisibility, eye, fluidPos)) {
+        continue;
+      }
+
+      const cooldownKey = `${breachPos.x},${breachPos.y},${breachPos.z}:${fluidPos.x},${fluidPos.y},${fluidPos.z}`;
+      const lastEmitted = hazardExposedCooldowns.get(cooldownKey);
+      if (lastEmitted !== undefined && ts - lastEmitted < HAZARD_EXPOSED_COOLDOWN_MS) {
+        continue;
+      }
+
+      const isSource = readFluidIsSource(fluidBlock);
+      const dy = fluidPos.y - feetY;
+      // Only fluids at/above the breach (side breach or overhead leak) whose
+      // breach opening is at least at feetY - 1 can flow toward the player.
+      const canFlowTowardPlayer =
+        fluidPos.y >= breachPos.y && breachPos.y >= feetY - 1;
+
+      let adjacentSameFluidCount = 0;
+      for (const [nx, ny, nz] of FLUID_POOL_NEIGHBOR_OFFSETS) {
+        const ax = fluidPos.x + nx;
+        const ay = fluidPos.y + ny;
+        const az = fluidPos.z + nz;
+        if (ax === breachPos.x && ay === breachPos.y && az === breachPos.z) {
+          continue;
+        }
+        const adjName = normalizeBlockName(readBlockNameAt(bot, ax, ay, az));
+        if (
+          adjName === fluidName &&
+          isBlockVisuallyObserved(readNameForVisibility, eye, { x: ax, y: ay, z: az })
+        ) {
+          adjacentSameFluidCount += 1;
+        }
+      }
+
+      const dist =
+        Math.round(
+          Math.hypot(
+            fluidPos.x + 0.5 - selfPos.x,
+            fluidPos.y + 0.5 - selfPos.y,
+            fluidPos.z + 0.5 - selfPos.z
+          ) * 100
+        ) / 100;
+
+      if (lastEmitted === undefined) {
+        pruneBoundedMap(hazardExposedCooldowns, HAZARD_EXPOSED_TRACKER_MAX);
+      }
+      hazardExposedCooldowns.set(cooldownKey, ts);
+
+      ownerEventSource.record({
+        type: "world.hazard_exposed",
+        blockName: fluidName,
+        isSource,
+        position: fluidPos,
+        breachPosition: breachPos,
+        dy,
+        canFlowTowardPlayer,
+        adjacentSameFluidCount,
+        distance: dist,
+      });
+    }
+  }
+
   function maybeRecordEntityApproached(bot: MinecraftSnapshotBotView, entity: unknown): void {
     const selfPos = entityPositionOf(bot);
     if (selfPos === null) return;
@@ -1385,8 +1594,19 @@ export function createMinecraftAdapter(
     }
     if (fact.distance > enterRadius) return;
     const ts = now();
-    if (prev !== undefined && prev.inside && ts - prev.lastEmittedAt < cooldownMs) {
-      return;
+    if (prev !== undefined && prev.inside) {
+      const crossedIntoCloseUrgent =
+        isHostile &&
+        prev.lastEmittedDistance > HOSTILE_APPROACH_CLOSE_URGENT_RADIUS &&
+        fact.distance <= HOSTILE_APPROACH_CLOSE_URGENT_RADIUS;
+      const closedMeaningfully =
+        fact.distance <= prev.lastEmittedDistance - ENTITY_APPROACH_CLOSER_DELTA;
+      if (
+        !crossedIntoCloseUrgent &&
+        (!closedMeaningfully || ts - prev.lastEmittedAt < cooldownMs)
+      ) {
+        return;
+      }
     }
     const poses = `${quarterBlockKey(fact.position)}:${quarterBlockKey({
       ...selfPos,
@@ -1418,7 +1638,11 @@ export function createMinecraftAdapter(
     if (prev === undefined) {
       pruneBoundedMap(approachedEntities, ENTITY_APPROACH_TRACKER_MAX);
     }
-    approachedEntities.set(fact.entityId, { inside: true, lastEmittedAt: ts });
+    approachedEntities.set(fact.entityId, {
+      inside: true,
+      lastEmittedAt: ts,
+      lastEmittedDistance: fact.distance,
+    });
     const aggressive =
       fact.name?.replace(/^minecraft:/, "") === "zombified_piglin"
         ? isAggressiveMobMetadata(entity)
@@ -1937,6 +2161,20 @@ export function createMinecraftAdapter(
         messagestr: (message?: unknown) => {
           if (!isActive(connection) || state !== "ready") return;
           const text = String(message ?? "").trim();
+          if (/^Respawn point set$/i.test(text)) {
+            const pos = entityPositionOf(bot);
+            if (pos !== null && observedDimension !== UNKNOWN_DIMENSION) {
+              personalRespawn = {
+                position: { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+                dimension: observedDimension,
+              };
+            }
+            return;
+          }
+          if (/^(?:You have no home bed or charged respawn anchor|Your home bed was missing or obstructed)/i.test(text)) {
+            personalRespawn = null;
+            return;
+          }
           const selfName = isNonEmptyString(bot.username)
             ? bot.username
             : settings.username;
@@ -1949,6 +2187,10 @@ export function createMinecraftAdapter(
           }
         },
         forcedMove: settleDimensionPose,
+        blockUpdate: (oldBlock?: unknown, newBlock?: unknown) => {
+          if (!isActive(connection) || state !== "ready" || eventsClosing) return;
+          maybeRecordHazardExposed(bot, oldBlock, newBlock);
+        },
         move: () => {
           if (!isActive(connection) || state !== "ready") return;
           settleDimensionPose();
@@ -2141,6 +2383,7 @@ export function createMinecraftAdapter(
     connection.bot.on("chat", connection.handlers.chat);
     connection.bot.on("messagestr", connection.handlers.messagestr);
     connection.bot.on("forcedMove", connection.handlers.forcedMove);
+    connection.bot.on("blockUpdate", connection.handlers.blockUpdate);
     connection.bot.on("move", connection.handlers.move);
     connection.bot.on("soundEffectHeard", connection.handlers.soundEffect);
     const client = (connection.bot as MinecraftBotWithClient)._client;
@@ -2269,6 +2512,7 @@ export function createMinecraftAdapter(
       ...(bot === null ? {} : { shieldBlocking: actionRuntime.port.blocking }),
       ...(bot === null ? {} : { floating: actionRuntime.port.floating, deflecting: actionRuntime.port.deflecting }),
       ...(bot === null ? {} : { leashHolders: leashTracker.snapshot() }),
+      ...(bot === null ? {} : { personalRespawn }),
       ...(onlineState === "online" ? {} : { unavailableReason }),
       ...(options === undefined ? {} : { options }),
     };
@@ -2294,12 +2538,36 @@ export function createMinecraftAdapter(
     }
     const biomeObs = snapshot.observations.find((o) => o.key === "self.biome" && o.status === "observed")?.value;
     const biome = biomeObs?.type === "string" && biomeObs.value.length > 0 ? biomeObs.value : undefined;
+    const cell = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
     footprintLedger.record(
       snapshot.dimension,
-      { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) },
+      cell,
       snapshot.capturedAt,
       biome
     );
+    if (onMeasuredFootprint !== undefined && options?.includeNotableBlocks !== false) {
+      let isDoorway: boolean | undefined;
+      if (typeof bot.blockAt === "function") {
+        const feetName = readBlockNameAt(bot, cell.x, cell.y, cell.z);
+        const headName = readBlockNameAt(bot, cell.x, cell.y + 1, cell.z);
+        const observed = [feetName, headName].filter(
+          (name): name is string => name !== null
+        );
+        if (observed.length > 0) {
+          isDoorway = observed.some((name) => /_(?:door|fence_gate|trapdoor)$/.test(name));
+        }
+      }
+      try {
+        onMeasuredFootprint({
+          dimension: snapshot.dimension,
+          position: cell,
+          capturedAt: snapshot.capturedAt,
+          ...(isDoorway === undefined ? {} : { isDoorway }),
+        });
+      } catch {
+        // Derived corridor indexing must never disrupt snapshot capture.
+      }
+    }
     return snapshot;
   }
 
@@ -2620,6 +2888,7 @@ export function createMinecraftAdapter(
       sourceEpoch += 1;
       observedDimension = UNKNOWN_DIMENSION;
       observedVersion = null;
+      personalRespawn = null;
       lastHealth = null;
       lastFood = null;
       // Mineflayer exposes `_syncWindow` and `_client.write`; the B07 window
@@ -2920,6 +3189,10 @@ export function createMinecraftAdapter(
         return { status: "unknown", diagnostic: `the connection is ${state}` };
       }
       return readMinecraftVisibilityBlock(active.bot, position, now());
+    },
+    readWorldSource() {
+      if (state !== "ready" || active === null) return null;
+      return getBotPerceptionWorldSource(active.bot);
     },
     subscribePose(listener) {
       visibilityPoseListeners.add(listener);

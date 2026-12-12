@@ -987,6 +987,74 @@ test("mine_cell reports effective tools observed in player storage without switc
 });
 
 
+test("mine_cell treats prismarine-block falsy canHarvest returns as not harvestable", async (t) => {
+  // Real prismarine-block `Block.prototype.canHarvest(type)` returns `true`,
+  // `null` (empty hand), or `undefined` (type absent from `harvestTools`) —
+  // never strict `false`. It also reads `this.harvestTools`, so it must be
+  // called with the block as `this`.
+  const cases = [
+    {
+      label: "empty hand canHarvest returns null",
+      heldSlot: null,
+      items: [{ name: "stone_pickaxe", count: 1, slot: 37, type: 821 }],
+      canHarvest: false,
+      hint: /harvest-capable tool\(s\) observed in inventory: stone_pickaxe slot 37/,
+    },
+    {
+      label: "wrong held item canHarvest returns undefined",
+      heldSlot: 36,
+      items: [
+        { name: "cobblestone", count: 4, slot: 36, type: 30 },
+        { name: "stone_pickaxe", count: 1, slot: 37, type: 821 },
+      ],
+      canHarvest: false,
+      hint: /harvest-capable tool\(s\) observed in inventory: stone_pickaxe slot 37/,
+    },
+    {
+      label: "matching pickaxe canHarvest returns true",
+      heldSlot: 36,
+      items: [{ name: "stone_pickaxe", count: 1, slot: 36, type: 821 }],
+      canHarvest: true,
+      hint: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const stoneBlock = {
+        ...block("stone", TARGET),
+        harvestTools: { 821: true } as Record<number, boolean>,
+        canHarvest(this: { harvestTools?: Record<number, boolean> }, toolType: number | null) {
+          return !this.harvestTools || (toolType && this.harvestTools[toolType]);
+        },
+      };
+      const transport = createActionTransport({
+        blocks: [stoneBlock],
+        items: [...row.items],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.heldItem = row.heldSlot === null ? null : bot.inventory.slots[row.heldSlot];
+
+      const result = await adapter.actions.mineCell({ position: TARGET });
+
+      assert.equal(result.status, "completed", result.summary);
+      // Autonomy invariant: a non-harvestable held tool is reported, never swapped.
+      assert.equal(methods(bot).includes("equip"), false);
+      const harvest = result.observedEffects.find(({ kind }) => kind === "block.harvest")?.observed;
+      assert.equal((harvest as { canHarvest?: boolean }).canHarvest, row.canHarvest);
+      if (!row.canHarvest) {
+        assert.match(result.summary, /\(broke with .*; no item drop\)/);
+        assert.match(result.summary, /requires proper pickaxe\/tool tier to harvest/);
+        assert.match(result.summary, row.hint!);
+      } else {
+        assert.doesNotMatch(result.summary, /no item drop/);
+      }
+    });
+  }
+});
+
 test("the vanilla mining wear rule separates instant blocks and item classes", () => {
   const cases = [
     ["diamond_pickaxe", "grass", 0],
@@ -1006,5 +1074,163 @@ test("the vanilla mining wear rule separates instant blocks and item classes", (
   ] as const;
   for (const [item, target, expected] of cases) {
     assert.equal(vanillaBlockMineDurabilityCost(item, target), expected, `${item} on ${target}`);
+  }
+});
+
+test("mine_cell waits for a short bounded landing settle only after mining underfoot support", async (t) => {
+  const cases = [
+    {
+      label: "underfoot 1-block dig settles before overhead block.place",
+      target: { x: 0, y: 63, z: 0 },
+      mode: "land_1_block" as const,
+      expectSettleEffect: true,
+      expectOnGround: true,
+      expectY: 63,
+      expectAirborneNote: false,
+      followUpOverheadPlace: true,
+    },
+    {
+      label: "side block dig skips underfoot settle wait",
+      target: { x: 2, y: 63, z: 0 },
+      mode: "static" as const,
+      expectSettleEffect: false,
+      expectOnGround: null,
+      expectY: 64,
+      expectAirborneNote: false,
+      followUpOverheadPlace: false,
+    },
+    {
+      label: "underfoot deep pit exits at bounded cap with honest airborne state",
+      target: { x: 0, y: 63, z: 0 },
+      mode: "deep_pit" as const,
+      expectSettleEffect: true,
+      expectOnGround: false,
+      expectY: 61.5,
+      expectAirborneNote: true,
+      followUpOverheadPlace: false,
+    },
+    {
+      label: "AbortSignal cancels underfoot settle wait immediately",
+      target: { x: 0, y: 63, z: 0 },
+      mode: "abort_mid_fall" as const,
+      expectSettleEffect: true,
+      expectOnGround: false,
+      expectY: 63.6,
+      expectAirborneNote: true,
+      followUpOverheadPlace: false,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const startPos = { x: 0.5, y: 64, z: 0.5 };
+      const blocks = [
+        block("stone", { x: 0, y: 63, z: 0 }),
+        block("stone", { x: 0, y: 62, z: 0 }),
+        block("stone", { x: 2, y: 63, z: 0 }),
+        // Loaded air cell + side wall support for optional overhead placement at (0, 65, 0)
+        block("air", { x: 0, y: 65, z: 0 }),
+        block("stone", { x: 1, y: 65, z: 0 }),
+      ];
+      const transport = createActionTransport({
+        position: startPos,
+        onGround: true,
+        blocks,
+        items: [{ name: "cobblestone", count: 4, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport, { now: () => Date.now() });
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+
+      const originalDig = bot.dig.bind(bot);
+      const controller = new AbortController();
+      let fallStep = 0;
+      let digDone = false;
+      bot.dig = async (targetBlock: unknown) => {
+        await originalDig(targetBlock as never);
+        digDone = true;
+        if (row.mode !== "static") {
+          bot.entity.onGround = false;
+        }
+      };
+
+      let done = false;
+      const pending = adapter.actions
+        .mineCell({ position: row.target, signal: controller.signal })
+        .finally(() => {
+          done = true;
+        });
+
+      for (let tick = 0; tick < 80 && !done; tick += 1) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (done) break;
+        if (digDone) {
+          fallStep += 1;
+          if (row.mode === "land_1_block") {
+            if (fallStep === 4) {
+              bot.entity.position = { x: 0.5, y: 63.6, z: 0.5 };
+              bot.entity.onGround = false;
+            } else if (fallStep >= 7) {
+              bot.entity.position = { x: 0.5, y: 63, z: 0.5 };
+              bot.entity.onGround = true;
+            }
+          } else if (row.mode === "deep_pit") {
+            bot.entity.position = { x: 0.5, y: Math.max(61.5, 64 - fallStep * 0.25), z: 0.5 };
+            bot.entity.onGround = false;
+          } else if (row.mode === "abort_mid_fall") {
+            bot.entity.position = { x: 0.5, y: 63.6, z: 0.5 };
+            bot.entity.onGround = false;
+            if (fallStep === 4) controller.abort();
+          }
+        }
+        t.mock.timers.tick(25);
+      }
+
+      assert.ok(done, `${row.label}: mineCell must finish within bounded ticks`);
+      const result = await pending;
+      assert.equal(result.status, "completed", result.summary);
+      const settle = result.observedEffects.find(({ kind }) => kind === "self.position");
+      if (!row.expectSettleEffect) {
+        assert.equal(settle, undefined);
+      } else {
+        assert.ok(settle !== undefined, `${row.label}: expected self.position settle effect`);
+        const obs = settle.observed as { position: { y: number }; onGround: boolean | null; settled: boolean };
+        assert.equal(obs.onGround, row.expectOnGround);
+        assert.equal(obs.position.y, row.expectY);
+        assert.equal(obs.settled, row.expectOnGround === true);
+      }
+      if (row.expectAirborneNote) {
+        assert.match(result.summary, /body still airborne at y=/);
+      } else {
+        assert.doesNotMatch(result.summary, /body still airborne/);
+      }
+      if (row.mode === "abort_mid_fall") {
+        assert.ok(controller.signal.aborted);
+        assert.match((result.diagnostics ?? []).join(" "), /aborted/i);
+      }
+      if (row.followUpOverheadPlace) {
+        let placeDone = false;
+        const placePending = adapter.actions
+          .placeCell({
+            position: { x: 0, y: 65, z: 0 },
+            support: { x: 1, y: 65, z: 0 },
+            face: "west",
+            item: "cobblestone",
+            inventorySlot: 36,
+          })
+          .finally(() => {
+            placeDone = true;
+          });
+        for (let tick = 0; tick < 20 && !placeDone; tick += 1) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (placeDone) break;
+          t.mock.timers.tick(25);
+        }
+        const placed = await placePending;
+        assert.equal(placed.status, "completed", placed.summary);
+        assert.notEqual(placed.stopReason, "body_in_target");
+      }
+    });
   }
 });

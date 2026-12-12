@@ -558,7 +558,7 @@ test("travel request validation returns structured failures", async () => {
       {
         delegationId: "d",
         target: { kind: "feet", position: { x: 1, y: 64, z: 1 } },
-        allowedModes: ["ladder"],
+        allowedModes: ["swim"],
       },
     ],
     [
@@ -2717,7 +2717,7 @@ test("local_sensor entities alone do not satisfy until-visible", async () => {
   assert.equal(result.sighting, null);
 });
 
-test("unsupported ladder candidates stop with a capability reason, not a replan loop", async () => {
+test("ladder candidates stop cleanly when ladder is disallowed or body lacks climbSegment", async () => {
   const spatial = createScriptedSpatial();
   spatial.setSearch((request) =>
     Object.freeze({
@@ -2727,14 +2727,25 @@ test("unsupported ladder candidates stop with a capability reason, not a replan 
       ]),
     })
   );
-  const body = createFakeBody({ solid: eastStep });
+  const body = createFakeBody({ solid: eastStep, disableClimbSegment: true });
   const navigation = navigationFor(body, spatial);
-  const result = await navigation.travelTo({
-    delegationId: "ladder",
+  const disallowed = await navigation.travelTo({
+    delegationId: "ladder-disallowed",
     target: { kind: "feet", position: { x: 1.5, y: 65, z: 0.5 } },
+    allowedModes: ["walk", "step", "drop", "jump"],
   });
-  assert.equal(result.status, "BLOCKED");
-  assert.ok(result.stopReason.includes("unsupported_segment"), result.stopReason);
+  assert.equal(disallowed.status, "BLOCKED");
+  assert.equal(disallowed.stopReason, "disallowed_mode:ladder");
+  assert.equal(body.calls.moveStep, 0);
+  assert.equal(body.calls.pressKeys, 0);
+
+  const missingExecutor = await navigation.travelTo({
+    delegationId: "ladder-no-executor",
+    target: { kind: "feet", position: { x: 1.5, y: 65, z: 0.5 } },
+    allowedModes: ["ladder"],
+  });
+  assert.equal(missingExecutor.status, "BLOCKED");
+  assert.ok(missingExecutor.stopReason.includes("unsupported_segment"), missingExecutor.stopReason);
   assert.equal(body.calls.moveStep, 0);
   assert.equal(body.calls.pressKeys, 0);
 });
@@ -4839,7 +4850,11 @@ test("near travel chooses its first search stance from the live, delegated arriv
       const spatial = createScriptedSpatial();
       spatial.setDiagnostics(() => diagnostics({ sourceEpoch: owner.readEnvironmentIdentity().sourceEpoch }));
       spatial.setSearch(request => {
-        assert.equal(captures.length, radius > 2.5 ? 0 : 1, "target captures before A*");
+        // Radius 3-4 may now prove an invalid target volume before A*; radius
+        // >4 still defers to search without pre-captures.
+        if (radius > 4) assert.equal(captures.length, 0, "target captures before A*");
+        else if (radius > 2.5) assert.ok(captures.length >= 1, "target captures before A*");
+        else assert.equal(captures.length, 1, "target captures before A*");
         requests.push(request);
         return { ...searchStatus("BUDGET_EXHAUSTED"), reason, budget: "nodes" };
       });
@@ -6760,3 +6775,209 @@ test("an exhausted search budget without a walkable prefix still stops immediate
   }
 });
 
+test("T-BASE-03: an observed invalid near(4) target volume fast-fails before A*", async () => {
+  // A five-high stone pillar at the target column leaves no standable stance
+  // inside the radius-4 volume; the volume is fully observed.
+  const solid = (x: number, y: number, z: number) =>
+    x === 6 && z === 0 && y >= 64 && y <= 68;
+  const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 }, solid });
+  const spatial = createScriptedSpatial();
+  spatial.setSearch(() => assert.fail("A* must not run for a proven-unstandable near volume"));
+  const result = await navigationFor(body, spatial).travelTo({
+    delegationId: "t-base-03-near-4",
+    target: { kind: "cell", position: { x: 6, y: 64, z: 0 } },
+    arrival: { kind: "near", radius: 4, metric: "3d" },
+  });
+  assert.equal(result.status, "NO_PATH", result.summary);
+  assert.equal(result.stopReason, "no_path_geometry", result.summary);
+  assert.match(result.summary, /TARGET_OCCUPIED:/, result.summary);
+  assert.equal(spatial.calls.search, 0);
+  assert.equal(result.segments.length, 0);
+});
+
+test("short-range INSUFFICIENT_EVIDENCE at a sealed wall reports no_path_geometry, not unknown evidence", async (t) => {
+  const blocked = {
+    from: { x: 0.5, y: 64, z: 0.5 },
+    to: { x: 1.5, y: 64, z: 0.5 },
+    status: "BLOCKED" as const,
+    reason: "collision with stone",
+  };
+  const farUnknown = {
+    from: { x: -8.5, y: 64, z: 0.5 },
+    to: { x: -9.5, y: 64, z: 0.5 },
+    status: "UNKNOWN" as const,
+    reason: "unobserved cell",
+  };
+  for (const [label, westOpen] of [["sealed wall", false], ["observed west exit", true]] as const) {
+    await t.test(label, async () => {
+      const body = createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        solid: (x, y, z) => y === 63 ||
+          (y >= 64 && y <= 65 && (
+            x === 1 ||
+            Math.abs(z) === 1 ||
+            (x === -1 && !westOpen)
+          )),
+      });
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body: requestBody, target }) => ({
+        ...walkRoute(requestBody.feet, 0, target),
+        status: "INSUFFICIENT_EVIDENCE",
+        boundaries: [blocked, farUnknown],
+      }));
+      const result = await navigationFor(body, spatial).travelTo({
+        delegationId: `t-base-03-${label}`,
+        target: { kind: "cell", position: { x: 5, y: 64, z: 0 } },
+        arrival: { kind: "exact" },
+      });
+      if (westOpen) {
+        assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
+        assert.equal(result.stopReason, "insufficient_evidence", result.summary);
+      } else {
+        assert.equal(result.status, "NO_PATH", result.summary);
+        assert.equal(result.stopReason, "no_path_geometry", result.summary);
+        assert.match(result.summary, /local geometric blockage/, result.summary);
+        assert.match(result.summary, /collision with stone/, result.summary);
+      }
+    });
+  }
+});
+
+test("T-DIG-03: known openings suppress the mechanical dig-authorization hint", async (t) => {
+  await t.test("closed doorway in a local wall", async () => {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(({ body, target }) => ({
+      ...walkRoute(body.feet, 0, target),
+      status: "NO_PATH_IN_MEMORY",
+      reason: "collision with oak_door at (2,64,3)",
+      boundaries: [{
+        from: body.feet,
+        to: { x: 1.5, y: 64, z: 0.5 },
+        status: "BLOCKED",
+        reason: "collision with cobblestone",
+      }],
+    }));
+    const fake = createFakeBody();
+    const door = blockStateObservation({ x: 2, y: 64, z: 3 }, "birch_door", { open: "false" });
+    const nav = createMinecraftNavigation({
+      spatial,
+      now: () => NAVIGATION_NOW,
+      body: {
+        ...fake,
+        captureSnapshot(options) {
+          const snapshot = fake.captureSnapshot(options);
+          return { ...snapshot, observations: [...snapshot.observations, door] };
+        },
+      },
+    });
+    const result = await nav.travelTo({
+      delegationId: "t-dig-03-door",
+      target: { kind: "feet", position: { x: 4.5, y: 64, z: 0.5 } },
+      arrival: { kind: "exact" },
+    });
+    assert.equal(result.status, "NO_PATH", result.summary);
+    assert.match(result.summary, /nearbyDoorway=birch_door@\(2,64,3\) \[closed\]/, result.summary);
+    assert.doesNotMatch(result.summary, /editAuthorization not supplied/, result.summary);
+    assert.deepEqual(result.actions, []);
+  });
+
+  await t.test("known shaft entry on a long vertical failure", async () => {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(({ body, target }) => ({
+      ...walkRoute(body.feet, 0, target),
+      status: "NO_PATH_IN_MEMORY",
+      reason: "collision with gravel at (0, 63, 0)",
+      boundaries: [{
+        from: body.feet,
+        to: { x: 0.5, y: 63, z: 0.5 },
+        status: "BLOCKED",
+        reason: "collision with gravel",
+      }],
+    }));
+    const body = createFakeBody({ position: { x: 0.5, y: 64, z: 0.5 } });
+    const nav = createMinecraftNavigation({
+      spatial: {
+        ...spatial,
+        resolveShaftWaypoints: () => [{ x: 1.5, y: 52, z: 0.5 }],
+      } as never,
+      body,
+      now: () => NAVIGATION_NOW,
+    });
+    const result = await nav.travelTo({
+      delegationId: "t-dig-03-shaft",
+      target: { kind: "feet", position: { x: 1.5, y: 44, z: 0.5 } },
+      arrival: { kind: "near", radius: 2 },
+    });
+    assert.equal(result.status, "NO_PATH", result.summary);
+    assert.match(result.summary, /nearbyShaftRelay=\(1,52,0\)/, result.summary);
+    assert.doesNotMatch(result.summary, /editAuthorization not supplied/, result.summary);
+  });
+});
+
+test("E-EXP-02: an observed void edge classifies as no_path_geometry with cliff evidence", async (t) => {
+  for (const [label, solid, expectedStatus, expectedReason] of [
+    ["void edge ahead", (x: number, y: number) => x <= 0 && y === 63, "BLOCKED", "no_path_geometry"],
+    ["level ground ahead", () => true, "INSUFFICIENT_EVIDENCE", "unknown_boundary"],
+  ] as const) {
+    await t.test(label, async () => {
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body, target }) => ({
+        ...walkRoute(body.feet, 0, target),
+        status: "INSUFFICIENT_EVIDENCE",
+        reason: "unknown boundary",
+        boundaries: [],
+      }));
+      const body = createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        solid,
+      });
+      const result = await navigationFor(body, spatial).exploreToward({
+        delegationId: `e-exp-02-${label}`,
+        direction: "E",
+        distance: 8,
+        maxLateral: 1,
+      });
+      assert.equal(result.status, expectedStatus, result.summary);
+      assert.equal(result.stopReason, expectedReason, result.summary);
+      if (expectedReason === "no_path_geometry") {
+        assert.match(result.summary, /void_edge: cliffDrop>=4/, result.summary);
+        assert.doesNotMatch(result.summary, /unknown_boundary/, result.summary);
+      }
+    });
+  }
+
+  await t.test("unobserved sub-floor cells in the_end stay unknown_boundary", async () => {
+    const spatial = createScriptedSpatial();
+    spatial.setSearch(({ body, target }) => ({
+      ...walkRoute(body.feet, 0, target),
+      status: "INSUFFICIENT_EVIDENCE",
+      reason: "unknown boundary",
+      boundaries: [],
+    }));
+    const baseBody = createFakeBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      dimension: "the_end",
+      solid: (x, y) => x <= 0 && y === 63,
+    });
+    const body = {
+      ...baseBody,
+      captureSnapshot(request?: Parameters<typeof baseBody.captureSnapshot>[0]) {
+        const snap = baseBody.captureSnapshot(request);
+        return {
+          ...snap,
+          observations: snap.observations.filter(
+            (obs) => !(obs.subject.kind === "block" && obs.subject.position.x > 0 && obs.subject.position.y < 64)
+          ),
+        };
+      },
+    };
+    const result = await navigationFor(body, spatial).exploreToward({
+      delegationId: "e-exp-02-unobserved-end",
+      direction: "E",
+      distance: 8,
+      maxLateral: 1,
+    });
+    assert.equal(result.status, "INSUFFICIENT_EVIDENCE", result.summary);
+    assert.equal(result.stopReason, "unknown_boundary", result.summary);
+  });
+});

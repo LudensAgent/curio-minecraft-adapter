@@ -95,8 +95,13 @@ const cases: readonly {
     target: { x: 49.5, y: 64, z: 0.5 }, firstResult: {}, status: "NO_PATH", bounds: [originalBounds],
   },
   {
-    name: "a large vertical delta skips the local box",
-    target: { x: 24.5, y: 51, z: 0.5 }, firstResult: {}, status: "NO_PATH", bounds: [noBounds],
+    name: "a vertical shaft delta (dy=-24) stays inside the local box",
+    target: { x: 24.5, y: 40, z: 0.5 }, firstResult: {}, status: "NO_PATH",
+    bounds: [{ corridor: { ...localCorridor, bearing: { x: 24, z: 0 }, maxAlong: 40 }, minY: 34, maxY: 70 }],
+  },
+  {
+    name: "a very large vertical delta (dy=-65) skips the local box",
+    target: { x: 24.5, y: -1, z: 0.5 }, firstResult: {}, status: "NO_PATH", bounds: [noBounds],
   },
   {
     name: "a vertical target uses a fixed bearing",

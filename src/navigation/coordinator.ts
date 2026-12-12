@@ -18,14 +18,24 @@ import type {
   MinecraftWaypointProgress,
 } from "../actions/types.ts";
 import { REPLACEABLE_BLOCKS } from "../actions/targets.ts";
-import { AIR_BLOCKS, FLUID_BLOCKS, NON_SUPPORT_BLOCKS, heldItemOf, inventorySlotOf } from "../capabilities/observe.ts";
+import { AIR_BLOCKS, FLUID_BLOCKS, NON_SUPPORT_BLOCKS, heldItemOf, inventoryCounts, inventorySlotOf } from "../capabilities/observe.ts";
 import { describeNetherPortalOpening } from "../capabilities/portal.ts";
-import type { CollisionShape } from "@ludensagent/minecraft-3d-memory";
-import { standingTargetSnapshotOptions, type MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import {
+  corridorBucketCoords,
+  corridorBucketKey,
+  type CollisionShape,
+} from "@ludensagent/minecraft-3d-memory";
+import { MAX_BLOCK_READS } from "../perception/blocks.ts";
+import {
+  standingTargetSnapshotOptions,
+  type MinecraftBlockPosition,
+  type MinecraftObservationSnapshot,
+} from "../perception/snapshot.ts";
 import { createHostileApproachWatch, validateStopOnHostileDistance, type HostileApproachWatch } from "../perception/hostile-watch.ts";
 import { blockStateOfSample } from "../spatial/ingest.ts";
 import type { MinecraftSpatialMemory } from "../spatial/memory.ts";
 import type {
+  MinecraftCorridorRelayPlan,
   MinecraftRouteBoundary,
   MinecraftRouteFrontierResult,
   MinecraftRouteSearchResult,
@@ -73,13 +83,29 @@ import {
 } from "./boundary-evidence.ts";
 import {
   MAX_SAFE_DROP_EDIT_DEPTH,
+  THIN_BARRIER_MAX_DEPTH,
   attemptAuthorizedLocalEdit,
+  findLocalPillarReconnect,
   isProtectedEditBlock,
+  isWalkableStepDownBridgeCell,
+  localEditCellKey,
+  localEditProbeCells,
   normalizeNavigationEditAuthorization,
+  probeThinBarrierAhead,
+  rankLocalEditCandidates,
+  type LocalEditCandidateDescriptor,
+  type LocalEditGate,
   type NormalizedNavigationEditAuthorization,
 } from "./edit-assist.ts";
+import {
+  nextPreviousStepDy,
+  recordDescentStep,
+  shouldClearDescentTrail,
+  type DescentTrailEntry,
+} from "./descent-trail.ts";
 import { findVisibleEntity, isInFluid, measureOf } from "./observation.ts";
 import {
+  CLIMBABLE_BLOCK_NAMES,
   createMinecraftNavigationRules,
   minecraftCollisionShapeProvider,
   protrudingSupportFacesOf,
@@ -101,6 +127,8 @@ import type {
   MinecraftExploreResult,
   MinecraftExploreStatus,
   MinecraftNavigation,
+  MinecraftNavigationBlockerKind,
+  MinecraftNavigationBody,
   MinecraftNavigationBudget,
   MinecraftNavigationBudgetReport,
   MinecraftNavigationContinuation,
@@ -111,6 +139,7 @@ import type {
   MinecraftNavigationLimits,
   MinecraftNavigationMeasure,
   MinecraftNavigationMode,
+  MinecraftNavigationNearbyEntry,
   MinecraftNavigationProgressUpdate,
   MinecraftNavigationScope,
   MinecraftNavigationSegmentReceipt,
@@ -170,12 +199,14 @@ const DEFAULT_TRAVEL_MODES: readonly MinecraftNavigationMode[] = Object.freeze([
   "step",
   "drop",
   "jump",
+  "ladder",
 ]);
 const SUPPORTED_MODES = new Set<MinecraftNavigationMode>([
   "walk",
   "step",
   "drop",
   "jump",
+  "ladder",
 ]);
 const DEFAULT_REACH_RADIUS = 3.2;
 const FEET_CELL_ALIGNMENT_RADIUS = 0.5;
@@ -189,6 +220,10 @@ const DIG_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { dig: true, maxEdits: 4, tool: { item: "<pickaxe>" } } to authorize clearing blocking cells)';
 const BRIDGE_AUTHORIZATION_HINT =
   'editAuthorization not supplied (pass editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 4 } to authorize bridging gaps)';
+const WATER_BARRIER_DETAIL =
+  /\b(?:route enters water|body is in water|refused to mine fluid|water_barrier|open_water_ahead|is water\b|water gap)\b/i;
+const WATER_CROSSING_FACT_HINT =
+  "water barrier ahead (foot local water bridging is capped at <=8 cells; swimming or vehicle.place/mount/drive can cross open water)";
 const MISSING_SUPPORT_DETAIL = /missing support|no support within the requested step\/drop range/i;
 const CLIFF_DROP_DEPTH = 4;
 const FRONTIER_RELAY_RADIUS = 32;
@@ -202,11 +237,58 @@ const WALL_OPENING_CARDINALS = [
   ["W", -1, 0],
 ] as const;
 const INVALID_STANDING_TARGET = /\bTARGET_(?:OCCUPIED|NO_SUPPORT|HEADROOM_BLOCKED):/;
+/**
+ * A standing-target capture admits 175 sample cells; split larger volumes so
+ * a radius up to 4 can be proven fully observed before A* is allowed to run.
+ */
+const STANDING_TARGET_CAPTURE_CHUNK = 160;
+/** Largest near-arrival radius that can be fully proven unstandable. */
+const MAX_PROVEN_NEAR_RADIUS = 4;
+/** Extra distance an unobserved boundary must keep beyond a local wall. */
+const LOCAL_WALL_EVIDENCE_MARGIN = 2;
 const NON_EDITABLE_BLOCKER_DETAIL =
   /route enters (?:[a-z0-9_]+ hazard|water)|no standable support beneath start position|reachable: hazard\b|stop=(?:hazard|edge)\b/i;
 const BLOCKER_BLOCK_NAME = /(?:collision with|is occupied by|is blocked by)\s+([a-z0-9_:.]+)/i;
 const SOLID_OBSTRUCTION = /\bcollision\b|\b(?:obstructed|occupied|blocked) by\b|\b(?:wall|fence)\b|TARGET_FEET_WALL_OVERLAP|\bclosed (?:door|gate)\b/i;
 const DOOR_OR_GATE = /_(?:door|fence_gate)$/;
+/** Door, fence gate or trapdoor cells mark a corridor doorway bucket. */
+const DOORWAY_BLOCK = /_(?:door|fence_gate|trapdoor)$/;
+/**
+ * Ultra-long horizontal/vertical thresholds where proactive corridor relays run
+ * before direct voxel A*. Within 96m horizontal / 64m vertical, direct voxel A*
+ * runs first on resident spatial memory to find exact shortest paths without
+ * coarse 2x2x2 bucket through-wall shortcuts; corridor relays remain available
+ * as a reactive fallback whenever direct A* cannot finish.
+ */
+const CORRIDOR_RELAY_HORIZONTAL_TRIGGER = 96;
+/** Vertical delta threshold for proactive corridor/shaft relays. */
+const SHAFT_RELAY_VERTICAL_TRIGGER = 64;
+/** Maximum step-count multiplier tolerated on a single corridor relay hop. */
+const CORRIDOR_RELAY_DETOUR_MULTIPLIER = 3.5;
+const CORRIDOR_RELAY_DETOUR_MIN_STEPS = 20;
+/** Brief ground settle pause before retrying a drifted walk window. */
+const STALE_WALK_SETTLE_MS = 150;
+/** Maximum sections pre-warmed around a corridor relay plan so waypoint validation reads real voxels. */
+const MAX_CORRIDOR_PREWARM_SECTIONS = 24;
+/** Vertical drop height (blocks) considered an irreversible one-way drop without climb/place. */
+const ONE_WAY_DROP_THRESHOLD = 1.75;
+/** Maximum horizontal distance eligible for a bounded local-box A* pass. */
+const LOCAL_BOX_MAX_HORIZONTAL = 48;
+/** Maximum vertical span eligible for a bounded local-box A* pass (covers deep shafts). */
+const LOCAL_BOX_MAX_VERTICAL = 64;
+/** Maximum distance to the active target where a BUDGET_EXHAUSTED stop may still trigger a local edit. */
+const MAX_BUDGET_EXHAUSTED_EDIT_DISTANCE = 6;
+/** Maximum alternative corridor replans after consecutive unreachable relays. */
+const MAX_CORRIDOR_BLOCKED_REPLANS = 2;
+/** Per-search wall-time budgets (always capped by remaining delegation schedule). */
+const SEARCH_TIME_BASE_MS = 2_500;
+const SEARCH_TIME_VERTICAL_MS = 5_500;
+const SEARCH_TIME_LONG_MS = 7_500;
+const SEARCH_TIME_DESCENT_RETRY_MS = 2_000;
+/** Bounded per-hop node cap for intermediate corridor relays to avoid stalling on blocked hops. */
+const CORRIDOR_RELAY_MIN_NODES_CAP = 3_072;
+const CORRIDOR_RELAY_MAX_NODES_CAP = 8_192;
+const CORRIDOR_RELAY_NODES_PER_METER = 384;
 
 function protectedBlockerName(detail: string): string | null {
   const match = BLOCKER_BLOCK_NAME.exec(detail);
@@ -219,22 +301,37 @@ function protectedBlockHint(block: string): string {
   return `${block} is a protected structure/utility block that navigation editAuthorization will not auto-dig (route around it or use an existing doorway/opening)`;
 }
 
-function withProtectedOrMissingEditHint(detail: string, editAuthorized: boolean, cliff?: string, doorway?: string): string {
-  if (doorway !== undefined) detail = withoutEditAuthorizationHint(detail);
+function withProtectedOrMissingEditHint(
+  detail: string,
+  editAuthorized: boolean,
+  cliff?: string,
+  doorway?: string,
+  entryFact?: string
+): string {
+  if (doorway !== undefined || entryFact !== undefined) detail = withoutEditAuthorizationHint(detail);
   if (NON_EDITABLE_BLOCKER_DETAIL.test(detail)) return detail;
+  if (WATER_BARRIER_DETAIL.test(detail)) {
+    return detail.includes("open_water_ahead:") || detail.includes("vehicle.place")
+      ? detail
+      : withLeadingStopNote(detail, WATER_CROSSING_FACT_HINT);
+  }
   const missing = MISSING_SUPPORT_DETAIL.test(detail);
   if (missing && cliff !== undefined) return withLeadingStopNote(detail, cliff);
   const protectedBlock = missing ? null : protectedBlockerName(detail);
   if (protectedBlock !== null) {
     const hint = protectedBlockHint(protectedBlock);
-    const doorHelp = doorway === undefined && DOOR_OR_GATE.test(protectedBlock)
+    const doorHelp = doorway === undefined && entryFact === undefined && DOOR_OR_GATE.test(protectedBlock)
       ? protectedBlock.endsWith("iron_door")
         ? " (closed iron_door blocks walking; requires redstone power to open, or route around)"
         : " (closed door/gate blocks walking; interact to open it or route around)"
       : "";
     return detail.includes(hint) ? detail : `${detail}${doorHelp}; ${hint}`;
   }
-  return editAuthorized || doorway !== undefined ? detail : withLeadingStopNote(detail, missing ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT);
+  // A known doorway, shaft or corridor entry is an existing opening fact.
+  // Never pair it with a mechanical "pass dig: true" suggestion.
+  return editAuthorized || doorway !== undefined || entryFact !== undefined
+    ? detail
+    : withLeadingStopNote(detail, missing ? BRIDGE_AUTHORIZATION_HINT : DIG_AUTHORIZATION_HINT);
 }
 
 function isHighSignalEditDiagnostic(diagnostic: string): boolean {
@@ -245,7 +342,14 @@ function isHighSignalEditDiagnostic(diagnostic: string): boolean {
     diagnostic.startsWith("clearing ") ||
     diagnostic.startsWith("bridging ") ||
     diagnostic.startsWith("no authorized bridgeItems ") ||
-    diagnostic.includes("is outside edit reach")
+    diagnostic.includes("is outside edit reach") ||
+    diagnostic.startsWith("solid_terrain_ahead:") ||
+    diagnostic.startsWith("open_water_ahead:") ||
+    diagnostic.startsWith("water_or_gap_exceeds_edit_budget:") ||
+    diagnostic.startsWith("open_passage_overhead:") ||
+    diagnostic.startsWith("descent_tread_protection:") ||
+    diagnostic.startsWith("unrecoverable_drop_in_solid_terrain:") ||
+    diagnostic.startsWith("self_support_protection:")
   );
 }
 
@@ -446,44 +550,132 @@ function travelPrefixRelief(
     : 0;
 }
 
+/**
+ * Maximum remaining 3D distance for which a closed-cavity `NO_PATH_IN_MEMORY`
+ * partial prefix (confirmed `BLOCKED`/`UNSUPPORTED` boundaries, no unobserved
+ * frontier) may still advance without `arrival.allowFrontier: true` (e.g.,
+ * stepping up to a nearby thin barrier for authorized local editing). Larger
+ * remaining gaps prove the cavity is a dead end behind solid terrain; marching
+ * deeper into it wanders into cul-de-sacs instead of stopping cleanly.
+ */
+const MAX_NO_PATH_PREFIX_REMAINING_DISTANCE = 6;
+/** Recent trace window inspected by the stalled route-oscillation detector. */
+const OSCILLATION_TRACE_WINDOW = 32;
+
 function travelSearchTransitions(
   search: MinecraftRouteSearchResult,
   feet: MinecraftNavigationVec3,
   target: MinecraftNavigationVec3,
-  diagnostics: string[]
+  diagnostics: string[],
+  allowFrontier = false,
+  allowBlockedPrefixApproach = false,
+  options?: {
+    readonly readBlocks?: MinecraftNavigationBody["readBlocks"];
+    readonly finalTarget?: MinecraftNavigationVec3;
+  }
 ): readonly MinecraftRouteTransition[] {
-  if (search.status === "FOUND") return search.transitions;
+  const startDist = distance3d(feet, target);
+  if (search.status === "FOUND") {
+    // Reject excessive labyrinth detours on a single intermediate corridor relay hop:
+    // a 3-block bucket hop that takes 60+ steps proves the coarse corridor edge crosses
+    // a solid wall and must be cooled/cleared instead of marched through.
+    if (
+      options?.finalTarget !== undefined &&
+      search.transitions.length >
+        Math.max(CORRIDOR_RELAY_DETOUR_MIN_STEPS, Math.ceil(startDist * CORRIDOR_RELAY_DETOUR_MULTIPLIER))
+    ) {
+      diagnostics.push(
+        `skipped excessive ${search.transitions.length}-step detour toward corridor relay ${formatCell(target)} (hopDist=${round2(startDist)}m)`
+      );
+      return [];
+    }
+    return search.transitions;
+  }
   const prefix = search.prefix;
   if (prefix === null || search.status === "CANCELLED" || search.status === "INVALIDATED") return [];
+  const remaining = prefixRemainingDistance(prefix, target);
+  if (
+    options?.finalTarget !== undefined &&
+    (search.status === "NO_PATH_IN_MEMORY" ||
+      search.status === "INSUFFICIENT_EVIDENCE" ||
+      search.status === "BUDGET_EXHAUSTED")
+  ) {
+    if (
+      distance3d(prefix.endpoint, options.finalTarget) >
+      distance3d(feet, options.finalTarget) + 0.5
+    ) {
+      diagnostics.push(
+        `skipped regressive partial prefix toward unreachable relay ${formatCell(target)} (endpoint ${formatCell(prefix.endpoint)} moves away from final target ${formatCell(options.finalTarget)})`
+      );
+      return [];
+    }
+    if (
+      remaining > 3 &&
+      prefix.transitions.length > Math.max(24, Math.ceil(startDist * 4))
+    ) {
+      diagnostics.push(
+        `skipped excessive ${prefix.transitions.length}-step unverified partial prefix toward unreachable relay ${formatCell(target)} (startDist=${round2(startDist)}m, remaining=${round2(remaining)}m)`
+      );
+      return [];
+    }
+  }
   const relief = !prefix.atStart && prefix.transitions.length > 0
     ? travelPrefixRelief(
         feet,
         target,
         prefix.endpoint,
-        prefixRemainingDistance(prefix, target),
+        remaining,
         search.status === "BUDGET_EXHAUSTED"
       )
     : 0;
   const maxY = Math.max(feet.y, target.y);
   const maxAllowedY = maxY + Math.max(relief, 1.5);
+  const descendingDip = target.y < feet.y - 2 &&
+    remaining < startDist - 2;
+  const minAllowedY = Math.min(feet.y, target.y) - Math.max(relief, descendingDip ? 4.5 : 0.5);
+  const guardUnverifiedOneWayDrops = (
+    transitions: readonly MinecraftRouteTransition[]
+  ): readonly MinecraftRouteTransition[] => {
+    if (allowFrontier || transitions.length === 0) return transitions;
+    const dropIndex = transitions.findIndex(
+      (step) => step.from.y - step.to.y >= ONE_WAY_DROP_THRESHOLD
+    );
+    if (dropIndex === -1) return transitions;
+    const step = transitions[dropIndex]!;
+    if (dropIndex === 0) {
+      diagnostics.push(
+        `skipped unverified partial prefix starting with irreversible one-way drop (${round2(step.from.y)}->${round2(step.to.y)})`
+      );
+      return [];
+    }
+    diagnostics.push(
+      `truncated unverified partial prefix before irreversible one-way drop (${round2(step.from.y)}->${round2(step.to.y)})`
+    );
+    return transitions.slice(0, dropIndex);
+  };
   if (prefix.endpoint.y > maxAllowedY) {
+    for (let i = prefix.transitions.length - 1; i >= 0; i -= 1) {
+      const stepEnd = prefix.transitions[i]!.to;
+      if (stepEnd.y <= maxAllowedY && stepEnd.y >= minAllowedY && distance3d(stepEnd, target) < startDist - 1) {
+        diagnostics.push(
+          `truncated upward partial prefix from y=${round2(prefix.endpoint.y)} to y=${round2(stepEnd.y)} (maxAllowedY=${round2(maxAllowedY)})`
+        );
+        return guardUnverifiedOneWayDrops(prefix.transitions.slice(0, i + 1));
+      }
+    }
     diagnostics.push(
       `skipped upward partial prefix to y=${round2(prefix.endpoint.y)} above max(current,target) y=${round2(maxY)}`
     );
     return [];
   }
-  const descendingDip = target.y < feet.y - 2 &&
-    prefixRemainingDistance(prefix, target) < distance3d(feet, target) - 2;
-  const minAllowedY = Math.min(feet.y, target.y) - Math.max(relief, descendingDip ? 4.5 : 0.5);
   if (prefix.endpoint.y < minAllowedY) {
-    const startDist = distance3d(feet, target);
     for (let i = prefix.transitions.length - 1; i >= 0; i -= 1) {
       const stepEnd = prefix.transitions[i]!.to;
       if (stepEnd.y >= minAllowedY && stepEnd.y <= maxAllowedY && distance3d(stepEnd, target) < startDist - 1) {
         diagnostics.push(
           `truncated downward partial prefix from y=${round2(prefix.endpoint.y)} to y=${round2(stepEnd.y)} (minAllowedY=${round2(minAllowedY)})`
         );
-        return prefix.transitions.slice(0, i + 1);
+        return guardUnverifiedOneWayDrops(prefix.transitions.slice(0, i + 1));
       }
     }
     const reasonDetail =
@@ -495,7 +687,71 @@ function travelSearchTransitions(
     );
     return [];
   }
-  return prefix.transitions;
+  const closedBlockedCavity =
+    search.status === "NO_PATH_IN_MEMORY" &&
+    search.boundaries.length > 0 &&
+    search.boundaries.every((b) => b.status === "BLOCKED" || b.status === "UNSUPPORTED");
+  if (closedBlockedCavity && !allowFrontier) {
+    if (remaining > startDist + 0.5) {
+      diagnostics.push(
+        `skipped regressive dead-end NO_PATH_IN_MEMORY prefix leaving ${round2(remaining)}m remaining (start=${round2(startDist)}m)`
+      );
+      return [];
+    }
+    if (remaining > MAX_NO_PATH_PREFIX_REMAINING_DISTANCE) {
+      if (!allowBlockedPrefixApproach) {
+        diagnostics.push(
+          `skipped dead-end NO_PATH_IN_MEMORY prefix leaving ${round2(remaining)}m remaining`
+        );
+        return [];
+      }
+      if (typeof options?.readBlocks === "function") {
+        const endpointCell = {
+          x: Math.floor(prefix.endpoint.x),
+          y: Math.floor(prefix.endpoint.y),
+          z: Math.floor(prefix.endpoint.z),
+        };
+        const ux = Math.sign(Math.floor(target.x) - endpointCell.x);
+        const uy = Math.sign(Math.floor(target.y) - endpointCell.y);
+        const uz = Math.sign(Math.floor(target.z) - endpointCell.z);
+        if (ux !== 0 || uz !== 0) {
+          const horizontalProbe = probeThinBarrierAhead({
+            readBlocks: options.readBlocks,
+            feet: prefix.endpoint,
+            to: {
+              x: prefix.endpoint.x + ux,
+              y: prefix.endpoint.y,
+              z: prefix.endpoint.z + uz,
+            },
+            target,
+            digCount: 2,
+            landingFeetSolid: true,
+          });
+          const slopedBlocked =
+            uy === 0 ||
+            probeThinBarrierAhead({
+              readBlocks: options.readBlocks,
+              feet: prefix.endpoint,
+              to: {
+                x: prefix.endpoint.x + ux,
+                y: prefix.endpoint.y + uy,
+                z: prefix.endpoint.z + uz,
+              },
+              target,
+              digCount: 2,
+              landingFeetSolid: true,
+            }).kind === "solid_terrain_ahead";
+          if (horizontalProbe.kind === "solid_terrain_ahead" && slopedBlocked) {
+            diagnostics.push(
+              `skipped dead-end NO_PATH_IN_MEMORY prefix facing solid_terrain_ahead leaving ${round2(remaining)}m remaining`
+            );
+            return [];
+          }
+        }
+      }
+    }
+  }
+  return guardUnverifiedOneWayDrops(prefix.transitions);
 }
 
 function searchStopDetail(
@@ -551,7 +807,7 @@ function searchStopDetail(
     const modeNote =
       primary.status === "UNSUPPORTED" &&
       primary.reason.includes("outside the requested movement kinds")
-        ? " (omit allowedModes to allow walk/step/drop/jump by default)"
+        ? " (omit allowedModes to allow walk/step/drop/jump/ladder by default)"
         : "";
     const endpointGap =
       search.status === "INSUFFICIENT_EVIDENCE"
@@ -823,14 +1079,37 @@ interface RunState {
   used: MinecraftNavigationUsage;
   /** Candidate to consume before searching again; null means search next. */
   route: RetainedRoute | null;
+  /** True when `route` comes from a complete `FOUND` search rather than a partial prefix. */
+  routeIsComplete: boolean;
   /**
    * Executable transitions of the most recent search result. Unlike `route`
    * this cache survives `discardRoute`, so an exhausted search budget can
    * still finish a prefix the search already computed and verified.
    */
   prefixTransitions: readonly MinecraftRouteTransition[] | null;
+  /**
+   * Unified relay pipeline: measured corridor relays first, footprint shaft
+   * relays as the vertical fallback. Waypoints are routing hints only.
+   */
   shaftWaypoints: readonly MinecraftNavigationVec3[] | null;
   shaftWaypointIndex: number;
+  /** Full directed bucket path aligned with a corridor relay plan. */
+  relayBucketKeys: readonly string[] | null;
+  relaySource: "corridor" | "shaft" | null;
+  /** A proactive or reactive relay resolution was already tried in this run. */
+  relayAttempted: boolean;
+  /**
+   * A stalled corridor relay plan was already reported and replanned once after
+   * `route_oscillation`; a second oscillation stops instead of replanning.
+   */
+  corridorOscillationReplanned: boolean;
+  /**
+   * Number of times an unreachable corridor relay plan was replanned onto an
+   * alternative measured corridor in this run (bounded by `MAX_CORRIDOR_BLOCKED_REPLANS`).
+   */
+  corridorBlockedReplans: number;
+  /** Set while an authorized local edit (dig/bridge) executes; never recorded. */
+  editAssistActive: boolean;
   readonly runStartedAt: number;
   readonly trace: MinecraftNavigationVec3[];
   readonly segments: MinecraftNavigationSegmentReceipt[];
@@ -887,12 +1166,22 @@ interface RunState {
   editsUsed: number;
   /** Blocked boundary cells already attempted for local edit in this run. */
   triedEditKeys: Set<string>;
+  /** Footholds abandoned by recent downward local edits, newest last. */
+  descentTrail: readonly DescentTrailEntry[];
+  /** Sign of the vertical delta of the last successful local edit step; 0 when none. */
+  previousStepDy: number;
+  /** Consecutive solid-rock dig steps without entering an open walkable corridor (>=1.75m). */
+  consecutiveSolidRockDigSteps: number;
   /** Whether a near-arrival standable target re-anchor was already attempted. */
   anchoredNearTargetTried: boolean;
   /** Whether post-search near-arrival column resolution has already been checked. */
   nearAnchorChecked: boolean;
   /** Lowest-Y reachable point observed in spatial route searches during this run. */
   deepestReachable: MinecraftNavigationVec3 | null;
+  /** Count of executed single-step drops >= 2 blocks (cannot be retraced by walk/jump). */
+  oneWayDrops: number;
+  /** Tallest executed one-way drop height in blocks during this run. */
+  maxOneWayDrop: number;
 }
 
 type UnresolvedReason =
@@ -1522,6 +1811,72 @@ export function createMinecraftNavigation(
     }
   }
 
+  /**
+   * Feeds one measured, grounded, non-edit-assist walking transition into the
+   * owner's disposable corridor lattice. Planned routes and temporary
+   * dig/bridge hops are never recorded, so clearing the lattice cannot change
+   * voxel truth or any capability.
+   */
+  function recordCorridorPoint(
+    state: RunState,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
+    dimension: string,
+    feet: MinecraftNavigationVec3,
+    observedAt: number
+  ): void {
+    if (typeof spatial.recordCorridorTransition !== "function") return;
+    const feetCell = vec(Math.floor(feet.x), feetCellY(feet.y), Math.floor(feet.z));
+    let isDoorway: boolean | undefined;
+    if (typeof body.readBlocks === "function") {
+      try {
+        const { facts } = body.readBlocks([
+          feetCell,
+          vec(feetCell.x, feetCell.y + 1, feetCell.z),
+        ]);
+        const observed = facts.filter(
+          (fact) => fact.status === "observed" && fact.block !== null
+        );
+        if (observed.length > 0) {
+          isDoorway = observed.some((fact) => DOORWAY_BLOCK.test(fact.block!));
+        }
+      } catch {
+        // Doorway detection is optional evidence; an unreadable cell stays unknown.
+      }
+    }
+    try {
+      spatial.recordCorridorTransition({
+        dim: dimension,
+        position: feet,
+        observedAt,
+        operationId: intent.delegationId,
+        bidirectional: true,
+        ...(isDoorway === undefined ? {} : { isDoorway }),
+      });
+    } catch (error) {
+      state.diagnostics.push(`corridor transition was not recorded: ${String(error)}`);
+    }
+  }
+
+  function recordCorridorTransition(
+    state: RunState,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
+    measure: MinecraftNavigationMeasure,
+    crossedWaypoints?: readonly MinecraftNavigationVec3[]
+  ): void {
+    if (typeof spatial.recordCorridorTransition !== "function") return;
+    if (state.editAssistActive) return;
+    if (measure.onlineState !== "online" || measure.onGround !== true) return;
+    if (measure.feet === null || measure.support === null || measure.support.block === null) {
+      return;
+    }
+    if (crossedWaypoints !== undefined && crossedWaypoints.length > 0) {
+      for (const waypoint of crossedWaypoints) {
+        recordCorridorPoint(state, intent, measure.dimension, waypoint, measure.capturedAt);
+      }
+    }
+    recordCorridorPoint(state, intent, measure.dimension, measure.feet, measure.capturedAt);
+  }
+
   function assertScopeAndSignal(state: RunState, signal: AbortSignal): void {
     if (signal.aborted) {
       throw new NavigationStop("cancelled", active?.reason ?? "cancelled");
@@ -1550,6 +1905,7 @@ export function createMinecraftNavigation(
 
   function discardRoute(state: RunState): void {
     state.route = null;
+    state.routeIsComplete = false;
   }
 
   function beginStaleWalkRetry(state: RunState): boolean {
@@ -1650,6 +2006,7 @@ export function createMinecraftNavigation(
     }
     if (bestIndex < 0) return null;
     state.route = { transitions: cached, nextIndex: bestIndex };
+    state.routeIsComplete = false;
     state.diagnostics.push(
       `resuming verified search prefix at transition ${bestIndex + 1}/${cached.length} after the search budget was exhausted`
     );
@@ -1681,10 +2038,10 @@ export function createMinecraftNavigation(
     if (route === null) return;
     if (plan.kind !== "walk") {
       // Classification only leaves a non-walk segment unstopped after a
-      // confirmed landing within the near-cell tolerance.
+      // confirmed landing (or climbable stance) within tolerance.
       state.route = {
         transitions: route.transitions,
-        nextIndex: route.nextIndex + 1,
+        nextIndex: Math.min(route.transitions.length, route.nextIndex + plan.cells),
       };
       return;
     }
@@ -1710,18 +2067,51 @@ export function createMinecraftNavigation(
     };
   }
 
+  function isMeasuredOnClimbable(feet: MinecraftNavigationVec3 | null): boolean {
+    if (feet === null || typeof body.readBlocks !== "function") return false;
+    const fx = Math.floor(feet.x);
+    const fy = Math.floor(feet.y);
+    const fz = Math.floor(feet.z);
+    const { facts } = body.readBlocks([
+      { x: fx, y: fy, z: fz },
+      { x: fx, y: fy - 1, z: fz },
+    ]);
+    return facts.some(
+      (fact) =>
+        fact.status === "observed" &&
+        fact.block !== null &&
+        CLIMBABLE_BLOCK_NAMES.has(fact.block.replace(/^minecraft:/, ""))
+    );
+  }
+
   async function measureAfterMovement(
     state: RunState,
     signal: AbortSignal,
-    expected?: MinecraftNavigationVec3
+    expected?: MinecraftNavigationVec3,
+    allowClimbableUnsettled = false
   ): Promise<{ snapshot: MinecraftObservationSnapshot; measure: MinecraftNavigationMeasure } | null> {
     const settled = (value: {
       readonly measure: MinecraftNavigationMeasure;
-    }): boolean =>
-      value.measure.onGround === true &&
-      (expected === undefined ||
-        (value.measure.feet !== null &&
-          landingReached(value.measure.feet, expected)));
+    }): boolean => {
+      if (
+        allowClimbableUnsettled &&
+        expected !== undefined &&
+        value.measure.feet !== null &&
+        horizontalDistance(value.measure.feet, expected) <= 0.65 &&
+        Math.abs(value.measure.feet.y - expected.y) <= 0.6 &&
+        (value.measure.onGround === true ||
+          typeof body.readBlocks !== "function" ||
+          isMeasuredOnClimbable(value.measure.feet))
+      ) {
+        return true;
+      }
+      return (
+        value.measure.onGround === true &&
+        (expected === undefined ||
+          (value.measure.feet !== null &&
+            landingReached(value.measure.feet, expected)))
+      );
+    };
     let latest: {
       snapshot: MinecraftObservationSnapshot;
       measure: MinecraftNavigationMeasure;
@@ -1798,6 +2188,7 @@ export function createMinecraftNavigation(
     state: RunState,
     feet: MinecraftNavigationVec3
   ): boolean {
+    if (feet.y - Math.floor(feet.y) > FEET_CELL_SURFACE_TOLERANCE) return true;
     return !state.centeredCells.has(`${Math.floor(feet.x)},${feetCellY(feet.y)},${Math.floor(feet.z)}`);
   }
 
@@ -1860,7 +2251,7 @@ export function createMinecraftNavigation(
     const padXZ = 16;
     const padY = 6;
     const localBox = options?.useLocalBox === true && intent.kind !== "explore" && searchCorridor === undefined &&
-      distXZ <= 48 && Math.abs(target.y - feet.y) <= 12
+      distXZ <= LOCAL_BOX_MAX_HORIZONTAL && Math.abs(target.y - feet.y) <= LOCAL_BOX_MAX_VERTICAL
       ? {
           corridor: {
             origin: feet,
@@ -1881,7 +2272,13 @@ export function createMinecraftNavigation(
     const remaining = scheduleRemaining(state, searchStartedAt);
     if (remaining <= 0) throw new NavigationStop("timeout", "maxWallTimeMs");
     const perSearchMs = Math.min(
-      options?.ignoreTravelDescentLimit === true ? 600 : longTravel || options?.wallDetour ? 5_000 : verticalTravel ? 3_500 : 1_500,
+      options?.ignoreTravelDescentLimit === true
+        ? SEARCH_TIME_DESCENT_RETRY_MS
+        : longTravel || options?.wallDetour
+          ? SEARCH_TIME_LONG_MS
+          : verticalTravel
+            ? SEARCH_TIME_VERTICAL_MS
+            : SEARCH_TIME_BASE_MS,
       remaining
     );
     const result = await spatial.searchRouteCandidate({
@@ -1900,7 +2297,9 @@ export function createMinecraftNavigation(
       ...(state.failedTransitions.size === 0
         ? {}
         : { avoidTransitions: [...state.failedTransitions.values()] }),
-      calibrate: (intent.allowedModes.includes("walk") || intent.allowedModes.includes("drop")) &&
+      calibrate: (intent.allowedModes.includes("walk") ||
+        intent.allowedModes.includes("drop") ||
+        intent.allowedModes.includes("ladder")) &&
         canCalibrateTravelSearch(state, feet),
       ...(minY === undefined ? {} : { minY }),
       ...(maxY === undefined ? {} : { maxY }),
@@ -1932,7 +2331,10 @@ export function createMinecraftNavigation(
         deadlineMs: searchStartedAt + perSearchMs,
         maxPrepareSections: Math.max(
           0,
-          Math.min(longTravel ? 320 : 96, state.limits.maxSections - state.used.sectionsPrepared)
+          Math.min(
+            longTravel ? 320 : verticalTravel ? 192 : 96,
+            state.limits.maxSections - state.used.sectionsPrepared
+          )
         ),
       },
       signal,
@@ -1971,15 +2373,31 @@ export function createMinecraftNavigation(
       (result.prefix === null || result.prefix.atStart || result.prefix.transitions.length === 0) &&
       result.boundaries.some(boundary => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason));
     // An elevation rejection matters here only when the box tightened that cap.
+    const localBoxElevationClipped =
+      localBox !== undefined &&
+      ((localBox.minY !== minY && (result.elevationRejected?.descent || result.reason === "descent_limit")) ||
+        (localBox.maxY !== maxY && (result.elevationRejected?.ascent || result.reason === "ascent_limit")));
+    const localBoxCorridorClipped =
+      wallDetour ||
+      result.corridorLimited ||
+      result.stats.corridorSkipped > 0 ||
+      localBoxElevationClipped ||
+      result.boundaries.some(({ reason }) =>
+        reason.includes("behind_corridor_window") || reason.includes("past_corridor_distance")
+      );
+    // In real terrain, touching even one unobserved wall cell inside the 16-block
+    // local box turns a corridor-clipped search into `INSUFFICIENT_EVIDENCE` with
+    // `corridorSkipped > 0` and `unavailableSections.length === 0`. Widen the box
+    // whenever open candidates were actually clipped at the local box boundary.
+    const localBoxInsufficientClipped =
+      result.status === "INSUFFICIENT_EVIDENCE" &&
+      result.unavailableSections.length === 0 &&
+      (result.stats.corridorSkipped > 0 || localBoxElevationClipped);
     if (
       localBox !== undefined &&
-      (result.status === "NO_PATH_IN_MEMORY" || result.status === "BUDGET_EXHAUSTED") &&
-      (wallDetour || result.corridorLimited || result.stats.corridorSkipped > 0 ||
-        (localBox.minY !== minY && (result.elevationRejected?.descent || result.reason === "descent_limit")) ||
-        (localBox.maxY !== maxY && (result.elevationRejected?.ascent || result.reason === "ascent_limit")) ||
-        result.boundaries.some(({ reason }) =>
-          reason.includes("behind_corridor_window") || reason.includes("past_corridor_distance")
-        )) &&
+      (((result.status === "NO_PATH_IN_MEMORY" || result.status === "BUDGET_EXHAUSTED") &&
+        localBoxCorridorClipped) ||
+        localBoxInsufficientClipped) &&
       exhaustedSearchField(state.limits, state.used) === null &&
       scheduleRemaining(state) > 0
     ) {
@@ -2094,7 +2512,13 @@ export function createMinecraftNavigation(
     actual: MinecraftNavigationVec3,
     signal: AbortSignal,
     preVerified: TransitionCheck | null = null
-  ): Promise<{ readonly ok: boolean; readonly reason: string; readonly detail: string }> {
+  ): Promise<{
+    readonly ok: boolean;
+    readonly reason: string;
+    readonly detail: string;
+    readonly failedCheck?: TransitionCheck;
+    readonly failedStatus?: MinecraftRouteTransitionVerdict["status"];
+  }> {
     const plannedFromIfMatching = (
       kind: MinecraftNavigationMode,
       target: MinecraftNavigationVec3,
@@ -2119,11 +2543,13 @@ export function createMinecraftNavigation(
               from.y > waypoint.y + FEET_CELL_SURFACE_TOLERANCE &&
               from.y - waypoint.y <= MAX_WALK_STEP_HEIGHT;
             const kind: MinecraftNavigationMode =
-              transition?.kind === "step" || transition?.kind === "drop"
-                ? transition.kind
-                : perchedDrop
-                  ? "drop"
-                  : "walk";
+              plan.kind === "ladder"
+                ? "ladder"
+                : transition?.kind === "step" || transition?.kind === "drop"
+                  ? transition.kind
+                  : perchedDrop
+                    ? "drop"
+                    : "walk";
             return Object.freeze({
               kind,
               from,
@@ -2157,6 +2583,8 @@ export function createMinecraftNavigation(
           ok: false,
           reason: "invalidated",
           detail: `${verdict.status}: ${verdict.reasons[0]?.detail ?? "transition is not current"}`,
+          failedCheck: check,
+          failedStatus: verdict.status,
         };
       }
     }
@@ -2377,7 +2805,7 @@ export function createMinecraftNavigation(
       | null => rollingTask;
     const suppliedWaypoints: MinecraftNavigationVec3[] = [];
     let staleRollingWindow = false;
-    const actions: typeof body.actions & Pick<MinecraftActionPort, "jumpTo"> = body.actions;
+    const actions: typeof body.actions & Pick<MinecraftActionPort, "jumpTo" | "climbSegment"> = body.actions;
     assertDispatchAllowed(state, signal);
     if (plan.kind === "walk") {
       const routeHasStepUp =
@@ -2784,6 +3212,65 @@ export function createMinecraftNavigation(
           state.lastStopDetail = detail;
         }
       }
+    } else if (plan.kind === "ladder") {
+      if (!intent.allowedModes.includes("ladder")) {
+        throw new NavigationStop("blocked", "disallowed_mode:ladder");
+      }
+      if (typeof actions.climbSegment !== "function") {
+        state.lastStopDetail =
+          "route requires climbing a ladder/vine/scaffolding, but the body executor does not provide climbSegment";
+        throw new NavigationStop("blocked", "unsupported_segment:ladder_executor_unavailable");
+      }
+      if (state.used.actions + 1 > state.limits.maxActions) {
+        throw new NavigationStop("budget", "maxActions");
+      }
+      const climb = await actions.climbSegment({
+        target: plan.expectedTo,
+        ...(plan.waypoints === undefined ? {} : { waypoints: plan.waypoints }),
+        timeoutMs: Math.max(100, Math.min(timeoutMs, 15_000)),
+        signal,
+      });
+      actionDispatched = true;
+      lockUnresolved(climb);
+      charge(state, { actions: 1 });
+      state.actions.push(climb);
+      actionIds.push(climb.actionId);
+      actionStatuses.push(climb.status);
+      observedStopReason = climb.stopReason;
+      if (
+        climb.stopReason === "shutdown" ||
+        climb.stopReason === "connection_lost" ||
+        climb.stopReason === "environment_changed"
+      ) {
+        stopReason = climb.stopReason;
+      } else if (climb.status === "unknown") {
+        stopReason = "action_unknown";
+      } else if (
+        climb.stopReason === "climbable_missing" ||
+        climb.stopReason === "not_climbable" ||
+        climb.stopReason === "blocked"
+      ) {
+        stopReason = "blocked";
+      } else if (
+        climb.stopReason === "deviation" ||
+        climb.stopReason === "landing_unconfirmed" ||
+        climb.stopReason === "timeout"
+      ) {
+        stopReason = climb.stopReason;
+      } else if (climb.status === "cancelled" || climb.stopReason === "aborted") {
+        stopReason = "cancelled";
+      } else if (climb.status === "rejected" || climb.status === "failed") {
+        stopReason = "action_failed";
+      }
+      if (stopReason !== null && state.lastStopDetail === null) {
+        const detail =
+          typeof climb.summary === "string" && climb.summary.length > 0
+            ? climb.summary
+            : climb.stopReason;
+        if (detail !== null && detail.length > 0) {
+          state.lastStopDetail = detail;
+        }
+      }
     } else if ((plan.kind === "jump" || plan.kind === "step" || plan.kind === "drop") && typeof actions.jumpTo === "function") {
       if (state.used.actions + 1 > state.limits.maxActions) {
         throw new NavigationStop("budget", "maxActions");
@@ -2900,7 +3387,8 @@ export function createMinecraftNavigation(
       measured = await measureAfterMovement(
         state,
         signal,
-        plan.kind === "walk" ? undefined : plan.expectedTo
+        plan.kind === "walk" ? undefined : plan.expectedTo,
+        plan.kind === "ladder" && stopReason === null
       );
       if (measured === null) {
         state.displacementUnknown = true;
@@ -2949,6 +3437,22 @@ export function createMinecraftNavigation(
           }
         } else if (feet === null) {
           // Already classified above.
+        } else if (plan.kind === "ladder") {
+          deviation = distance3d(feet, plan.expectedTo);
+          if (stopReason === null) {
+            const climbReached =
+              horizontalDistance(feet, plan.expectedTo) <= 0.65 &&
+              Math.abs(feet.y - plan.expectedTo.y) <= 0.6;
+            const supported =
+              measured.measure.onGround === true ||
+              isMeasuredOnClimbable(feet) ||
+              (typeof body.readBlocks !== "function" && actionStatuses[0] === "completed");
+            if (!supported) {
+              stopReason = "landing_unconfirmed";
+            } else if (!climbReached) {
+              stopReason = "deviation";
+            }
+          }
         } else if (stopReason === null) {
           deviation = distance3d(feet, plan.expectedTo);
           if (measured.measure.onGround !== true) {
@@ -2969,6 +3473,14 @@ export function createMinecraftNavigation(
           } catch (error) {
             state.diagnostics.push(`measured stance was not recorded: ${String(error)}`);
           }
+          if (state.lastMeasure !== null) {
+            recordCorridorTransition(state, intent, state.lastMeasure);
+          }
+          const crossedWaypoints =
+            windowReached !== null && windowReached > 0
+              ? suppliedWaypoints.slice(0, windowReached)
+              : undefined;
+          recordCorridorTransition(state, intent, measured.measure, crossedWaypoints);
         }
         ingestSummary = await ingest(state, measured.snapshot);
         state.lastMeasure = measured.measure;
@@ -2991,7 +3503,9 @@ export function createMinecraftNavigation(
       state.displacementUnknown = true;
     }
     let chargedDistance: number | null = moved;
-    if (windowReached !== null) {
+    if (plan.kind === "ladder" && measured?.measure.feet != null) {
+      chargedDistance = distance3d(actual, measured.measure.feet);
+    } else if (windowReached !== null) {
       // The distance budget counts the path actually walked through reached
       // checkpoints, not the smaller straight-line displacement. A rolling
       // action may also have crossed appended windows.
@@ -3004,6 +3518,34 @@ export function createMinecraftNavigation(
         ? { segments: 1 }
         : { segments: 1, distance: chargedDistance }
     );
+    // Any measured upward movement (step, ladder, swim) or a non-edit walk of
+    // at least 2.5m carries the body out of the shaft, so old descent footholds
+    // and the last edit sign stop applying. Edit-assist centering runs with
+    // `editAssistActive`, so it never clears.
+    const measuredFeetY = measured?.measure.feet?.y ?? null;
+    if (!state.editAssistActive && moved !== null && moved >= 1.75) {
+      state.consecutiveSolidRockDigSteps = 0;
+    }
+    if (
+      shouldClearDescentTrail({
+        editAssistActive: state.editAssistActive,
+        movedHorizontal: moved,
+        fromY: actual.y,
+        toY: measuredFeetY,
+      })
+    ) {
+      state.descentTrail = [];
+      state.previousStepDy = 0;
+    } else if (
+      !state.editAssistActive &&
+      measured?.measure.onGround === true &&
+      measuredFeetY !== null &&
+      measuredFeetY < actual.y - 0.5
+    ) {
+      // Record walked grounded drops into the descent trail so an existing
+      // staircase tread just stepped down from is not undercut by a later edit.
+      state.descentTrail = recordDescentStep(state.descentTrail, actual, -1);
+    }
     const receipt: MinecraftNavigationSegmentReceipt = Object.freeze({
       index: state.segments.length,
       kind: plan.kind,
@@ -3018,6 +3560,28 @@ export function createMinecraftNavigation(
       ingest: ingestSummary,
     });
     state.segments.push(receipt);
+    if (measured?.measure.feet != null) {
+      if (windowReached !== null && windowReached > 0) {
+        let prevY = actual.y;
+        for (let i = 0; i < windowReached; i += 1) {
+          const nextY = suppliedWaypoints[i]!.y;
+          const dropHeight = prevY - nextY;
+          if (dropHeight >= 1.75) {
+            state.oneWayDrops += 1;
+            state.maxOneWayDrop = Math.max(state.maxOneWayDrop, Math.round(dropHeight));
+          }
+          prevY = nextY;
+        }
+      } else if (
+        windowReached === null &&
+        measured.measure.onGround === true &&
+        actual.y - measured.measure.feet.y >= 1.75
+      ) {
+        const dropHeight = actual.y - measured.measure.feet.y;
+        state.oneWayDrops += 1;
+        state.maxOneWayDrop = Math.max(state.maxOneWayDrop, Math.round(dropHeight));
+      }
+    }
     state.staleWalkRetry = null;
     if (staleRollingWindow) invalidateWalkWindow(state, "rolling walk window no longer fits its endpoint");
     let failedTransitionKey: string | null = null;
@@ -3060,7 +3624,13 @@ export function createMinecraftNavigation(
     measure: MinecraftNavigationMeasure
   ): boolean {
     const feet = measure.feet;
-    if (feet === null || measure.onGround !== true) return false;
+    if (
+      feet === null ||
+      (measure.onGround !== true &&
+        !(intent.allowedModes.includes("ladder") && isMeasuredOnClimbable(feet)))
+    ) {
+      return false;
+    }
     const target = intent.target.position;
     switch (intent.arrival.kind) {
       case "exact":
@@ -3227,35 +3797,41 @@ export function createMinecraftNavigation(
     const startHeadKey = startHead === null ? null : formatCell(startHead);
     const sampleCells = [...targetCells.values()];
     if (startHead !== null && !targetCells.has(formatCell(startHead))) sampleCells.push(startHead);
-    let snapshot: MinecraftObservationSnapshot;
-    try {
-      snapshot = body.captureSnapshot(standingTargetSnapshotOptions(sampleCells));
-    } catch {
-      return null;
+    const snapshots: MinecraftObservationSnapshot[] = [];
+    for (let offset = 0; offset < sampleCells.length; offset += STANDING_TARGET_CAPTURE_CHUNK) {
+      try {
+        snapshots.push(body.captureSnapshot(
+          standingTargetSnapshotOptions(sampleCells.slice(offset, offset + STANDING_TARGET_CAPTURE_CHUNK))
+        ));
+      } catch {
+        return null;
+      }
     }
     const blocks = new Map<string, { name: string; liquid: boolean; shape: CollisionShape }>();
     const unresolvedShapes = new Map<string, string>();
-    for (const observation of snapshot.observations) {
-      if (observation.status !== "observed" || observation.subject.kind !== "block" ||
-          (observation.origin !== "local_sensor" && observation.origin !== "current_view")) continue;
-      const cell = observation.subject.position;
-      const key = formatCell(cell);
-      if (!targetCells.has(key) && key !== startHeadKey) continue;
-      const sample = blockStateOfSample(observation, cell);
-      if (sample === null) continue;
-      const liquid = FLUID_BLOCKS.has(sample.state.name.replace(/^minecraft:/, "")) ||
-        sample.state.properties.waterlogged === "true";
-      if (!sample.stateComplete && !liquid) {
-        unresolvedShapes.set(key, sample.state.name);
-        continue;
-      }
-      const resolution = minecraftCollisionShapeProvider.resolve(sample.state, cell, {
-        cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }),
-      });
-      if (resolution.kind === "shape") {
-        blocks.set(key, { name: sample.state.name, liquid, shape: resolution.shape });
-      } else {
-        unresolvedShapes.set(key, sample.state.name);
+    for (const snapshot of snapshots) {
+      for (const observation of snapshot.observations) {
+        if (observation.status !== "observed" || observation.subject.kind !== "block" ||
+            (observation.origin !== "local_sensor" && observation.origin !== "current_view")) continue;
+        const cell = observation.subject.position;
+        const key = formatCell(cell);
+        if (!targetCells.has(key) && key !== startHeadKey) continue;
+        const sample = blockStateOfSample(observation, cell);
+        if (sample === null) continue;
+        const liquid = FLUID_BLOCKS.has(sample.state.name.replace(/^minecraft:/, "")) ||
+          sample.state.properties.waterlogged === "true";
+        if (!sample.stateComplete && !liquid) {
+          unresolvedShapes.set(key, sample.state.name);
+          continue;
+        }
+        const resolution = minecraftCollisionShapeProvider.resolve(sample.state, cell, {
+          cell: (x, y, z) => ({ pos: { x, y, z }, kind: "unobserved" }),
+        });
+        if (resolution.kind === "shape") {
+          blocks.set(key, { name: sample.state.name, liquid, shape: resolution.shape });
+        } else {
+          unresolvedShapes.set(key, sample.state.name);
+        }
       }
     }
 
@@ -3491,15 +4067,26 @@ export function createMinecraftNavigation(
     precheck: boolean
   ): { anchor: MinecraftNavigationVec3; unique: boolean } | { resolved: MinecraftNavigationVec3 } | { blocker: string } | null {
     const { target, arrival } = intent;
-    if (arrival.kind !== "near" || target.kind === "reach-block" || (precheck && arrival.radius > 2.5)) return null;
+    if (arrival.kind !== "near" || target.kind === "reach-block") return null;
+    const metric = arrival.metric ?? "3d";
+    // A horizontal metric ignores Y, so only the 2.5 radius volume is bounded
+    // enough to prove complete. A 3D radius up to 4 can be proven fully.
+    const precheckRadiusLimit = metric === "horizontal" ? 2.5 : MAX_PROVEN_NEAR_RADIUS;
+    if (precheck && arrival.radius > precheckRadiusLimit) return null;
+    const wideFastFailOnly = precheck && arrival.radius > 2.5;
+    if (wideFastFailOnly) {
+      // Before reading the wider volume, require the target column itself to
+      // be proven invalid. A valid center never needs this fast-fail.
+      const targetDiagnosis = diagnoseStandingTargetCell(target.position, feet, false, target.kind);
+      if (targetDiagnosis === null || !INVALID_STANDING_TARGET.test(targetDiagnosis)) return null;
+    }
     const reference = target.kind === "cell"
       ? vec(target.position.x + 0.5, target.position.y, target.position.z + 0.5)
       : target.position;
     const nominal = vec(Math.floor(reference.x) + 0.5, Math.floor(reference.y), Math.floor(reference.z) + 0.5);
-    const metric = arrival.metric ?? "3d";
     const candidates: MinecraftNavigationVec3[] = [];
     if (precheck) {
-      const extent = Math.min(2, Math.floor(arrival.radius));
+      const extent = Math.min(MAX_PROVEN_NEAR_RADIUS, Math.floor(arrival.radius));
       const vertical = metric === "horizontal" ? 2 : extent;
       for (let dx = -extent; dx <= extent; dx++) {
         for (let dz = -extent; dz <= extent; dz++) {
@@ -3520,11 +4107,11 @@ export function createMinecraftNavigation(
       }
     }
     if (candidates.length === 0) return null;
-    const completeVolume = arrival.radius <= 2.5 && metric !== "horizontal";
+    const completeVolume = arrival.radius <= MAX_PROVEN_NEAR_RADIUS && metric !== "horizontal";
     const evidence = observeStandingTarget(target.position, target.kind, feet, candidates);
     if (evidence === null || !evidence.hasTargetObservations) return null;
     const resolved = evidence.resolveSurface(arrival);
-    if (resolved !== undefined) return { resolved };
+    if (resolved !== undefined) return wideFastFailOnly ? null : { resolved };
     if (precheck) {
       if (target.kind === "feet" &&
           (arrival.radius < FEET_CELL_ALIGNMENT_RADIUS ||
@@ -3544,6 +4131,10 @@ export function createMinecraftNavigation(
     if ((nominalIndex >= 0 && standings[nominalIndex] === true) || (precheck && standings.includes(null))) return null;
     const best = standings.indexOf(true);
     if (best >= 0) {
+      // The wider volume is a fast-fail probe only: leave an attainable
+      // stance to the ordinary search/anchoring path so pre-search target
+      // resolution is unchanged.
+      if (wideFastFailOnly) return null;
       const unique = precheck && completeVolume &&
         standings.indexOf(true, best + 1) === -1 &&
         !(target.kind === "feet" && nominalIndex < 0);
@@ -3685,18 +4276,19 @@ export function createMinecraftNavigation(
   }
 
   async function nearbyDoorway(
-    state: RunState, intent: FrozenTravelIntent, status: MinecraftTravelStatus,
+    state: RunState, intent: FrozenTravelIntent | FrozenExploreIntent, status: MinecraftTravelStatus | MinecraftExploreStatus,
     snapshot: MinecraftObservationSnapshot | undefined,
   ) {
     const feet = state.lastMeasure?.feet;
-    const target = intent.target.position;
+    const target = intent.kind === "travel" ? intent.target.position : feet;
     const detail = state.lastStopDetail ?? "";
     if ((status !== "NO_PATH" && status !== "BUDGET_EXHAUSTED" && status !== "BLOCKED") ||
-        feet == null || state.scope === null || state.displacementUnknown ||
-        distance3d(feet, travelSearchTarget(state, intent, feet).target) > 20 ||
+        feet == null || target == null || state.scope === null || state.displacementUnknown ||
+        (intent.kind === "travel" && distance3d(feet, travelSearchTarget(state, intent, feet).target) > 20) ||
         MISSING_SUPPORT_DETAIL.test(detail) || NON_EDITABLE_BLOCKER_DETAIL.test(detail)) return;
-    const searchHitWall = state.lastSearch?.status === "BUDGET_EXHAUSTED" &&
-      state.lastSearch.boundaries.some(boundary => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason));
+    const searchHitWall = state.lastSearch?.boundaries.some(
+      boundary => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason)
+    ) ?? false;
     if (!SOLID_OBSTRUCTION.test(detail) && !searchHitWall) return;
     const readMapped = footprintMemory === undefined ? undefined :
       (await import("../spatial/memory.ts")).readSpatialVisionCell.bind(undefined, footprintMemory, state.scope.dimension);
@@ -3827,6 +4419,150 @@ export function createMinecraftNavigation(
     return clues.length > 0 ? clues.join(", ") : undefined;
   }
 
+  function classifyBlockerKind(options: {
+    readonly status: MinecraftTravelStatus | MinecraftExploreStatus;
+    readonly stopReason: string;
+    readonly detail: string;
+    readonly state: RunState;
+    readonly remaining: number | null;
+    readonly cliff?: string;
+    readonly doorway?: string;
+  }): MinecraftNavigationBlockerKind | undefined {
+    const { status, stopReason, detail, state, remaining, cliff, doorway } = options;
+    if (
+      status === "ARRIVED" ||
+      status === "EXPLORED" ||
+      status === "CANCELLED" ||
+      status === "UNAVAILABLE" ||
+      status === "BUSY"
+    ) {
+      return undefined;
+    }
+    if (stopReason === "observed_hostile") return "hostile";
+    if (
+      stopReason === "invalid_request" ||
+      (!/^;\s*detail=BLOCKED:\s*collision\b/i.test(detail) &&
+        (INVALID_STANDING_TARGET.test(detail) ||
+          /\bTARGET_(?:FEET_WALL_OVERLAP|REACH_RADIUS|REACH_UNREACHABLE)\b/.test(detail)))
+    ) {
+      return "invalid_target";
+    }
+    const protectedBlock = protectedBlockerName(detail);
+    const searchHitWall = state.lastSearch?.boundaries.some(
+      (boundary) => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason)
+    ) ?? false;
+    if (
+      /\bclosed (?:door|gate)\b|\bclosed [a-z0-9_]*_(?:door|fence_gate)\b/i.test(detail) ||
+      (protectedBlock !== null && DOOR_OR_GATE.test(protectedBlock)) ||
+      (doorway !== undefined && doorway.includes("[closed]") && (SOLID_OBSTRUCTION.test(detail) || searchHitWall))
+    ) {
+      return "closed_door";
+    }
+    if (stopReason === "solid_terrain_ahead") {
+      return "solid_wall";
+    }
+    if (protectedBlock !== null || /protected structure\/utility block/i.test(detail)) {
+      return "protected_block";
+    }
+    if (
+      stopReason === "open_water_ahead" ||
+      /\b(?:route enters water|body is in water|refused to mine fluid|water_barrier|open_water_ahead|is water\b|water gap)\b/i.test(detail) ||
+      /\bwater_or_gap_exceeds_edit_budget\b/i.test(detail) && /\bwater|fluid|lava\b/i.test(detail)
+    ) {
+      return "water_barrier";
+    }
+    if (
+      cliff !== undefined ||
+      MISSING_SUPPORT_DETAIL.test(detail) ||
+      /\b(?:cliffDrop|void_edge|stop=edge|water_or_gap_exceeds_edit_budget)\b/i.test(detail)
+    ) {
+      return "cliff_or_void";
+    }
+    if (SOLID_OBSTRUCTION.test(detail) || searchHitWall) {
+      return "solid_wall";
+    }
+    if (
+      status === "BUDGET_EXHAUSTED" &&
+      (stopReason === "maxDistance" || remaining === null || remaining > 16)
+    ) {
+      return "budget_long_range";
+    }
+    return undefined;
+  }
+
+  function resolveNearbyEntryFacts(
+    state: RunState,
+    status: MinecraftTravelStatus | MinecraftExploreStatus,
+    feet: MinecraftNavigationVec3 | null
+  ): {
+    readonly nearestCorridorEntry?: MinecraftNavigationNearbyEntry;
+    readonly nearestShaftEntry?: MinecraftNavigationVec3;
+  } {
+    if (
+      status === "ARRIVED" ||
+      status === "EXPLORED" ||
+      status === "CANCELLED" ||
+      status === "UNAVAILABLE" ||
+      status === "BUSY" ||
+      feet === null ||
+      state.scope === null ||
+      state.displacementUnknown
+    ) {
+      return {};
+    }
+    let nearestCorridorEntry: MinecraftNavigationNearbyEntry | undefined;
+    if (typeof spatial.queryCorridorEntries === "function") {
+      try {
+        const entries = spatial.queryCorridorEntries({
+          dim: state.scope.dimension,
+          reference: {
+            x: Math.floor(feet.x),
+            y: Math.floor(feet.y),
+            z: Math.floor(feet.z),
+          },
+          minVerticalSpan: 10,
+          limit: 4,
+        });
+        // A giant merged corridor component reports the bot's own feet as its
+        // entry (distance 0). Echoing that back as navigation guidance would
+        // hide an actionable nearby opening, so only a distinct shaft counts.
+        const first = entries.find((entry) => entry.distance > 2);
+        if (first !== undefined) {
+          nearestCorridorEntry = Object.freeze({
+            position: copyVec(first.entry),
+            distance: round2(first.distance),
+            minY: first.minY,
+            maxY: first.maxY,
+            hits: first.hits,
+          });
+        }
+      } catch {
+        // Optional read-only entrance lookup never fails a navigation result.
+      }
+    }
+    let nearestShaftEntry: MinecraftNavigationVec3 | undefined;
+    if (state.shaftWaypoints !== null && state.shaftWaypoints.length > 0) {
+      const index = Math.max(0, Math.min(state.shaftWaypointIndex, state.shaftWaypoints.length - 1));
+      const closest =
+        state.shaftWaypoints
+          .filter((point) => Math.abs(point.y - feet.y) <= 8)
+          .sort((a, b) => distance3d(a, feet) - distance3d(b, feet))[0] ??
+        state.shaftWaypoints[index]!;
+      if (state.relaySource === "corridor") {
+        nearestCorridorEntry ??= Object.freeze({
+          position: copyVec(closest),
+          distance: round2(distance3d(closest, feet)),
+        });
+      } else {
+        nearestShaftEntry = copyVec(closest);
+      }
+    }
+    return {
+      ...(nearestCorridorEntry === undefined ? {} : { nearestCorridorEntry }),
+      ...(nearestShaftEntry === undefined ? {} : { nearestShaftEntry }),
+    };
+  }
+
   function buildTravel(
     intent: FrozenTravelIntent,
     state: RunState,
@@ -3891,6 +4627,54 @@ export function createMinecraftNavigation(
       status === "FAILED" || status === "UNAVAILABLE" || status === "BUSY",
       completed
     );
+    const { nearestCorridorEntry, nearestShaftEntry } = resolveNearbyEntryFacts(state, status, feet);
+    let detail = arrivedAt === "frontier" && state.lastStopDetail
+      ? `; detail=${state.lastStopDetail}` : formatStopDetail(status, stopReason, state, used, intent);
+    if (
+      arrivedAt === "frontier" &&
+      state.lastEditDiagnostic !== null &&
+      !detail.includes(state.lastEditDiagnostic)
+    ) {
+      detail = detail.length > 0
+        ? `${detail}; edit_assist: ${state.lastEditDiagnostic}`
+        : `; detail=edit_assist: ${state.lastEditDiagnostic}`;
+    }
+    const isLocalEditCandidate =
+      feet === null ||
+      ((remaining === null || remaining <= 16) && Math.abs(intent.target.position.y - feet.y) <= 6);
+    const nearbyEntryAvailable =
+      (state.shaftWaypoints !== null && state.shaftWaypoints.length > 0) ||
+      (nearestCorridorEntry !== undefined && (nearestCorridorEntry.distance ?? Infinity) <= 24);
+    if (INVALID_STANDING_TARGET.test(detail)) {
+      detail = withoutEditAuthorizationHint(detail);
+      if (cliff !== undefined) detail += `; ${cliff}`;
+    } else if (
+      (status === "NO_PATH" ||
+        status === "BUDGET_EXHAUSTED" ||
+        status === "BLOCKED" ||
+        status === "INSUFFICIENT_EVIDENCE") &&
+      (detail.includes("BLOCKED:") || MISSING_SUPPORT_DETAIL.test(detail))
+    ) {
+      // A known shaft/corridor entry is already an objective opening fact;
+      // do not mechanically suggest authorizing a dig through the wall.
+      const entryFact = nearbyEntryAvailable ? "corridor_entry" : undefined;
+      detail = withProtectedOrMissingEditHint(
+        detail,
+        intent.editAuthorization !== null || !isLocalEditCandidate,
+        cliff,
+        doorway,
+        entryFact
+      );
+    }
+    const blockerKind = classifyBlockerKind({
+      status,
+      stopReason,
+      detail,
+      state,
+      remaining,
+      ...(cliff === undefined ? {} : { cliff }),
+      ...(doorway === undefined ? {} : { doorway }),
+    });
     return Object.freeze({
       status,
       stopReason,
@@ -3898,6 +4682,10 @@ export function createMinecraftNavigation(
       taskKind: "travel",
       ...(arrivedAt === undefined ? {} : { arrivedAt }),
       nearestFrontier,
+      ...(blockerKind === undefined ? {} : { blockerKind }),
+      ...(doorway === undefined ? {} : { nearbyDoorway: doorway }),
+      ...(nearestCorridorEntry === undefined ? {} : { nearestCorridorEntry }),
+      ...(nearestShaftEntry === undefined ? {} : { nearestShaftEntry }),
       originalTarget: intent.target,
       arrival: intent.arrival,
       targetSource: intent.targetSource ?? null,
@@ -3925,23 +4713,6 @@ export function createMinecraftNavigation(
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
       summary: (() => {
-        let detail = arrivedAt === "frontier" && state.lastStopDetail
-          ? `; detail=${state.lastStopDetail}` : formatStopDetail(status, stopReason, state, used, intent);
-        const isLocalEditCandidate =
-          feet === null ||
-          ((remaining === null || remaining <= 16) && Math.abs(intent.target.position.y - feet.y) <= 6);
-        if (INVALID_STANDING_TARGET.test(detail)) {
-          detail = withoutEditAuthorizationHint(detail);
-          if (cliff !== undefined) detail += `; ${cliff}`;
-        } else if (
-          (status === "NO_PATH" ||
-            status === "BUDGET_EXHAUSTED" ||
-            status === "BLOCKED" ||
-            status === "INSUFFICIENT_EVIDENCE") &&
-          (detail.includes("BLOCKED:") || MISSING_SUPPORT_DETAIL.test(detail))
-        ) {
-          detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !isLocalEditCandidate, cliff, doorway);
-        }
         const scopeNote = "; note: travel_to routes only within observed spatial memory and does not probe unobserved terrain (explore_toward probes unobserved terrain along a bearing)";
         const unknownTerrain =
           (status === "INSUFFICIENT_EVIDENCE" && ["unknown_boundary", "insufficient_evidence", "target_not_observed"].includes(stopReason)) ||
@@ -3954,17 +4725,23 @@ export function createMinecraftNavigation(
           status !== "ARRIVED" &&
           status !== "CANCELLED" &&
           feet !== null &&
-          Math.abs(intent.target.position.y - feet.y) >= 12 &&
           state.shaftWaypoints !== null &&
-          state.shaftWaypoints.length > 0
+          state.shaftWaypoints.length > 0 &&
+          (state.relaySource === "corridor" ||
+            Math.abs(intent.target.position.y - feet.y) >= 12)
             ? (() => {
                 const index = Math.max(0, Math.min(state.shaftWaypointIndex, state.shaftWaypoints.length - 1));
                 const relay = state.shaftWaypoints
                   .filter(point => Math.abs(point.y - feet.y) <= 8)
                   .sort((a, b) => distance3d(a, feet) - distance3d(b, feet))[0] ?? state.shaftWaypoints[index]!;
-                return `; nearbyShaftRelay=${formatCell(relay)}`;
+                const label = state.relaySource === "corridor"
+                  ? "nearbyCorridorRelay"
+                  : "nearbyShaftRelay";
+                return `; ${label}=${formatCell(relay)}`;
               })()
-            : "";
+            : nearestCorridorEntry !== undefined && (nearestCorridorEntry.distance ?? Infinity) <= 24
+              ? `; nearbyCorridorEntry=${formatCell(nearestCorridorEntry.position)}${nearestCorridorEntry.minY !== undefined && nearestCorridorEntry.maxY !== undefined ? ` (y=${nearestCorridorEntry.minY}..${nearestCorridorEntry.maxY})` : ""}`
+              : "";
         const deepestNote =
           status !== "ARRIVED" &&
           status !== "CANCELLED" &&
@@ -3977,7 +4754,11 @@ export function createMinecraftNavigation(
         const frontierNote = nearestFrontier === null || status === "CANCELLED" ? "" :
           `;${arrivedAt === "frontier" ? " arrivedAt=frontier;" : ""} nearestFrontier=(${nearestFrontier.position.x},${nearestFrontier.position.y},${nearestFrontier.position.z}) rem=${nearestFrontier.remainingDistance}m`;
         const doorwayNote = doorway === undefined ? "" : `; nearbyDoorway=${doorway}`;
-        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${doorwayNote}${frontierNote}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${terrainNote}${detail}${shaftRelayNote}${deepestNote}`;
+        const oneWayDropNote =
+          state.oneWayDrops > 0
+            ? `; oneWayDrops=${state.oneWayDrops} (max ${state.maxOneWayDrop} blocks; pure walk/jump cannot retrace upward)`
+            : "";
+        const base = `travel_to ${status} (${stopReason}); position=${feet === null ? "unknown" : `${round2(feet.x)},${round2(feet.y)},${round2(feet.z)}`}; remaining=${remaining ?? "unknown"}; segments=${state.segments.length}${doorwayNote}${frontierNote}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${oneWayDropNote}${terrainNote}${detail}${shaftRelayNote}${deepestNote}`;
         if (status === "BUDGET_EXHAUSTED" && stopReason === "maxDistance") {
           return `${base}; initialTargetDistance=${targetDistance ?? "unknown"}; remainingTargetDistance=${remaining ?? "unknown"}`;
         }
@@ -4024,6 +4805,7 @@ export function createMinecraftNavigation(
     relay?: MinecraftNavigationVec3,
     cliff?: string,
     openings?: string,
+    doorway?: string,
   ): MinecraftExploreResult {
     const measured = state.lastMeasure;
     const feet = measured?.feet ?? state.startPose;
@@ -4040,9 +4822,28 @@ export function createMinecraftNavigation(
     let detail = formatStopDetail(status, stopReason, state, used, intent);
     const geometryStop = status === "BLOCKED" && (stopReason === "no_path_geometry" || stopReason === "blocked");
     if (geometryStop || cliff !== undefined) {
-      detail = withProtectedOrMissingEditHint(detail, intent.editAuthorization !== null || !geometryStop, cliff);
+      detail = withProtectedOrMissingEditHint(
+        detail,
+        intent.editAuthorization !== null || !geometryStop,
+        cliff,
+        doorway
+      );
     }
+    const { nearestCorridorEntry, nearestShaftEntry } = resolveNearbyEntryFacts(state, status, feet);
+    const blockerKind = classifyBlockerKind({
+      status,
+      stopReason,
+      detail,
+      state,
+      remaining: Math.max(0, intent.distance - projection.along),
+      ...(cliff === undefined ? {} : { cliff }),
+      ...(doorway === undefined ? {} : { doorway }),
+    });
     return Object.freeze({
+      ...(blockerKind === undefined ? {} : { blockerKind }),
+      ...(doorway === undefined ? {} : { nearbyDoorway: doorway }),
+      ...(nearestCorridorEntry === undefined ? {} : { nearestCorridorEntry }),
+      ...(nearestShaftEntry === undefined ? {} : { nearestShaftEntry }),
       status,
       stopReason,
       delegationId: intent.delegationId,
@@ -4089,7 +4890,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${detail}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${doorway === undefined ? "" : `; nearbyDoorway=${doorway}`}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${detail}`,
     });
   }
 
@@ -4270,9 +5071,16 @@ export function createMinecraftNavigation(
       limits,
       used,
       route: null,
+      routeIsComplete: false,
       prefixTransitions: null,
       shaftWaypoints: null,
       shaftWaypointIndex: 0,
+      relayBucketKeys: null,
+      relaySource: null,
+      relayAttempted: false,
+      corridorOscillationReplanned: false,
+      corridorBlockedReplans: 0,
+      editAssistActive: false,
       runStartedAt: now(),
       trace: [],
       segments: [],
@@ -4311,9 +5119,17 @@ export function createMinecraftNavigation(
       nearEndEmitted: false,
       editsUsed,
       triedEditKeys: new Set<string>(),
+      // A fresh RunState is created for every travel/explore run. Continuations
+      // also start empty, so the trail does not survive across continuation
+      // calls; persisting it would require a public continuation field.
+      descentTrail: [],
+      previousStepDy: 0,
+      consecutiveSolidRockDigSteps: 0,
       anchoredNearTargetTried: false,
       nearAnchorChecked: false,
       deepestReachable: null,
+      oneWayDrops: 0,
+      maxOneWayDrop: 0,
     };
   }
 
@@ -4412,6 +5228,66 @@ export function createMinecraftNavigation(
     }
   }
 
+  /**
+   * A short-range `INSUFFICIENT_EVIDENCE` may really be a local wall: the
+   * search only lacked evidence beyond a farther unobserved frontier. When a
+   * solid blocker is nearer than every unobserved boundary, report geometric
+   * blockage so the caller is not told to keep gathering evidence.
+   */
+  function shortRangeGeometricBlockage(
+    state: RunState,
+    search: MinecraftRouteSearchResult,
+    feet: MinecraftNavigationVec3,
+    target: MinecraftNavigationVec3
+  ): string | null {
+    if (distance3d(feet, target) > 16) return null;
+    const blocked = search.boundaries.filter(
+      (boundary) => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason)
+    );
+    if (blocked.length === 0) return null;
+    const blockedDistances = blocked.map((boundary) => distance3d(feet, boundary.to));
+    const blockedDistance = Math.min(...blockedDistances);
+    const unobserved = search.boundaries.filter(
+      (boundary) =>
+        boundary.status === "UNKNOWN" ||
+        boundary.status === "STALE" ||
+        boundary.status === "INCOMPLETE"
+    );
+    if (unobserved.length === 0) return null;
+    const unobservedDistance = Math.min(
+      ...unobserved.map((boundary) => distance3d(feet, boundary.to))
+    );
+    if (unobservedDistance <= blockedDistance + LOCAL_WALL_EVIDENCE_MARGIN) return null;
+    // Only a genuinely sealed local area is geometric blockage. An observed
+    // open neighbor is a local exit the search may still use.
+    const fx = Math.floor(feet.x);
+    const fy = Math.floor(feet.y);
+    const fz = Math.floor(feet.z);
+    const neighbors = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
+    const localCells = neighbors.flatMap(([dx, dz]) => [
+      { x: fx + dx, y: fy, z: fz + dz },
+      { x: fx + dx, y: fy + 1, z: fz + dz },
+    ]);
+    if (state.limits.maxSurfaceReads - state.used.surfaceReads < localCells.length) {
+      return null;
+    }
+    charge(state, { surfaceReads: localCells.length });
+    const localNames = readObservedBlockNames(body, localCells);
+    for (const [dx, dz] of neighbors) {
+      const feetName = localNames.get(formatCell({ x: fx + dx, y: fy, z: fz + dz }));
+      const headName = localNames.get(formatCell({ x: fx + dx, y: fy + 1, z: fz + dz }));
+      // Unknown geometry cannot prove every exit is closed.
+      if (feetName === undefined || headName === undefined) return null;
+      // Any non-support cell (air, fluid, torch, ...) is a possible exit.
+      if (NON_SUPPORT_BLOCKS.has(feetName.replace(/^minecraft:/, "")) &&
+          NON_SUPPORT_BLOCKS.has(headName.replace(/^minecraft:/, ""))) return null;
+    }
+    const nearest = blocked[blockedDistances.indexOf(blockedDistance)]!;
+    return truncateDetail(
+      `${nearest.reason} ${formatStep(nearest)} (local geometric blockage; nearest unobserved boundary ${round2(unobservedDistance)}m away is farther than the ${round2(blockedDistance)}m wall)`
+    );
+  }
+
   function travelSearchBudgetDetail(
     stopReason: string,
     search: MinecraftRouteSearchResult | null,
@@ -4476,6 +5352,319 @@ export function createMinecraftNavigation(
     return details.length > 0 ? truncateDetail(details.join("; ")) : null;
   }
 
+  /**
+   * Resolves a measured corridor relay sequence. The plan is a routing hint
+   * over traversed buckets; real voxel A* still verifies every segment.
+   *
+   * `CorridorLattice.resolveCorridorRelays` may return a truncated prefix
+   * ending before a blocked bucket when no complete corridor exists. A
+   * truncated prefix (final bucket outside the ±2 target snap window) is
+   * rejected if it fails to bring the body closer to `to`, or if it leaves
+   * > `MAX_NO_PATH_PREFIX_REMAINING_DISTANCE` remaining without `allowFrontier`.
+   */
+  function resolveCorridorRelayPlan(
+    state: RunState,
+    from: MinecraftNavigationVec3,
+    to: MinecraftNavigationVec3,
+    allowFrontier = false
+  ): MinecraftCorridorRelayPlan | null {
+    if (typeof spatial.resolveCorridorRelays !== "function") return null;
+    const dim = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
+    // Land travel modes (`walk`/`step`/`drop`/`jump`) never swim; keep fluid
+    // buckets excluded from corridor relay suggestions.
+    const plan = spatial.resolveCorridorRelays({ dim, from, to, allowFluid: false });
+    // A single-bucket plan (`start === goal`) proves no measured route; it must
+    // not suppress a real obstruction hint or replace the delegated target.
+    if (plan === null || plan.totalHops < 1 || plan.waypoints.length < 2) {
+      return null;
+    }
+    const lastWaypoint = plan.waypoints[plan.waypoints.length - 1]!;
+    const lastBucketKey = plan.bucketKeys[plan.bucketKeys.length - 1];
+    const parsedBucket = (() => {
+      if (lastBucketKey === undefined) return null;
+      const bodyPart = lastBucketKey.includes("|")
+        ? lastBucketKey.slice(lastBucketKey.indexOf("|") + 1)
+        : lastBucketKey;
+      const parts = bodyPart.split(",");
+      if (parts.length !== 3) return null;
+      const bx = Number(parts[0]);
+      const by = Number(parts[1]);
+      const bz = Number(parts[2]);
+      return Number.isInteger(bx) && Number.isInteger(by) && Number.isInteger(bz)
+        ? { bx, by, bz }
+        : null;
+    })();
+    const lastBucket =
+      parsedBucket ??
+      corridorBucketCoords({
+        x: Math.floor(lastWaypoint.x),
+        y: Math.floor(lastWaypoint.y),
+        z: Math.floor(lastWaypoint.z),
+      });
+    const toBucket = corridorBucketCoords({
+      x: Math.floor(to.x),
+      y: Math.floor(to.y),
+      z: Math.floor(to.z),
+    });
+    const isTruncatedPrefix =
+      Math.max(
+        Math.abs(lastBucket.bx - toBucket.bx),
+        Math.abs(lastBucket.by - toBucket.by),
+        Math.abs(lastBucket.bz - toBucket.bz)
+      ) > 2;
+    if (isTruncatedPrefix) {
+      const startRemaining = distance3d(from, to);
+      const endRemaining = distance3d(lastWaypoint, to);
+      if (endRemaining >= startRemaining - 1) {
+        state.diagnostics.push(
+          `skipped regressive truncated corridor prefix ending at ${formatCell(lastWaypoint)} (endRemaining=${round2(endRemaining)}m >= startRemaining=${round2(startRemaining)}m)`
+        );
+        return null;
+      }
+      if (!allowFrontier && endRemaining > MAX_NO_PATH_PREFIX_REMAINING_DISTANCE) {
+        state.diagnostics.push(
+          `skipped dead-end truncated corridor prefix ending at ${formatCell(lastWaypoint)} leaving ${round2(endRemaining)}m remaining`
+        );
+        return null;
+      }
+    }
+    return plan;
+  }
+
+  /**
+   * Resolves corridor relays after pre-warming up to `MAX_CORRIDOR_PREWARM_SECTIONS`
+   * sections covering the candidate waypoints so `resolveStandableWaypoint`
+   * validates relays against committed voxels instead of unloaded sections.
+   */
+  async function prepareAndResolveCorridorRelayPlan(
+    state: RunState,
+    from: MinecraftNavigationVec3,
+    to: MinecraftNavigationVec3,
+    allowFrontier: boolean,
+    signal: AbortSignal
+  ): Promise<MinecraftCorridorRelayPlan | null> {
+    const initial = resolveCorridorRelayPlan(state, from, to, allowFrontier);
+    if (initial === null || typeof spatial.prepareRouteSections !== "function") {
+      return initial;
+    }
+    const remainingCap = Math.min(
+      MAX_CORRIDOR_PREWARM_SECTIONS,
+      Math.max(0, state.limits.maxSections - state.used.sectionsPrepared)
+    );
+    if (remainingCap <= 0) return initial;
+    const dim = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
+    const sections = new Map<string, MinecraftRouteSectionKey>();
+    for (const wp of initial.waypoints) {
+      const cx = Math.floor(wp.x / 16);
+      const cz = Math.floor(wp.z / 16);
+      for (const y of [wp.y - 1, wp.y, wp.y + 1]) {
+        const sy = Math.floor(y / 16);
+        const key = `${cx},${sy},${cz}`;
+        if (!sections.has(key)) {
+          sections.set(key, { dim, cx, cz, sy });
+          if (sections.size >= remainingCap) break;
+        }
+      }
+      if (sections.size >= remainingCap) break;
+    }
+    if (sections.size === 0) return initial;
+    const prep = await spatial.prepareRouteSections([...sections.values()], signal);
+    assertDispatchAllowed(state, signal);
+    const newlyPrepared = Math.max(0, prep.prepared - prep.alreadyResident);
+    if (newlyPrepared > 0) {
+      charge(state, { sectionsPrepared: newlyPrepared });
+      return resolveCorridorRelayPlan(state, from, to, allowFrontier);
+    }
+    return initial;
+  }
+
+  function findAdjacentCorridorBridge(
+    state: RunState,
+    feet: MinecraftNavigationVec3,
+    target: MinecraftNavigationVec3,
+    allowFrontier: boolean
+  ): {
+    readonly entry: MinecraftNavigationVec3;
+    readonly plan: MinecraftCorridorRelayPlan;
+    readonly key: string;
+  } | null {
+    if (
+      typeof spatial.queryNearestCorridor !== "function" ||
+      typeof spatial.resolveCorridorRelays !== "function"
+    ) {
+      return null;
+    }
+    const dim = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
+    const fx = Math.floor(feet.x);
+    const fy = Math.floor(feet.y);
+    const fz = Math.floor(feet.z);
+    const seen = new Set<string>();
+    const candidates: Array<{ readonly point: MinecraftBlockPosition; readonly dist: number }> = [];
+    for (const [dx, dz] of [[2, 0], [-2, 0], [0, 2], [0, -2]] as const) {
+      const hit = spatial.queryNearestCorridor({
+        dim,
+        target: { x: fx + dx, y: fy, z: fz + dz },
+        maxRadius: 1.99,
+      });
+      if (hit === null) continue;
+      const p = hit.nearestPoint;
+      if (p.x === fx && p.y === fy && p.z === fz) continue;
+      if (Math.abs(p.y - fy) > 1) continue;
+      const dist = Math.hypot(p.x - fx, p.y - fy, p.z - fz);
+      if (dist > 3) continue;
+      const ptKey = `${p.x},${p.y},${p.z}`;
+      if (seen.has(ptKey)) continue;
+      seen.add(ptKey);
+      candidates.push({ point: p, dist });
+    }
+    const currentRemaining = distance3d(feet, target);
+    const feetBucket = corridorBucketCoords({ x: fx, y: fy, z: fz });
+    const feetBucketKey = `${corridorRelayDimension(state)}|${feetBucket.bx},${feetBucket.by},${feetBucket.bz}`;
+    candidates.sort((a, b) => a.dist - b.dist);
+    for (const candidate of candidates) {
+      const { x, y, z } = candidate.point;
+      const key = `bridge:${fx},${fy},${fz}->${x},${y},${z}`;
+      if (state.triedEditKeys.has(key)) continue;
+      const entry = vec(x + 0.5, y, z + 0.5);
+      const plan = resolveCorridorRelayPlan(state, entry, target, allowFrontier);
+      if (plan === null) continue;
+      if (plan.bucketKeys.includes(feetBucketKey)) continue;
+      const planEnd = plan.waypoints[plan.waypoints.length - 1]!;
+      if (distance3d(planEnd, target) >= currentRemaining - 1) continue;
+      return { entry, plan, key };
+    }
+    return null;
+  }
+
+  function applyCorridorRelayPlan(
+    state: RunState,
+    plan: MinecraftCorridorRelayPlan
+  ): void {
+    state.shaftWaypoints = plan.waypoints;
+    state.relayBucketKeys = plan.bucketKeys;
+    state.relaySource = "corridor";
+    state.shaftWaypointIndex = 0;
+  }
+
+  function applyShaftRelayWaypoints(
+    state: RunState,
+    waypoints: readonly MinecraftNavigationVec3[]
+  ): void {
+    state.shaftWaypoints = waypoints;
+    state.relayBucketKeys = null;
+    state.relaySource = "shaft";
+    state.shaftWaypointIndex = 0;
+  }
+
+  /** The corridor lattice keys per bare dimension name. */
+  function corridorRelayDimension(state: RunState): string {
+    const raw = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
+    return raw.trim().toLowerCase().replace(/^minecraft:/, "");
+  }
+
+  /** True when the relay waypoint body cells are an observed door/gate. */
+  function relayWaypointIsDoorway(waypoint: MinecraftNavigationVec3): boolean {
+    if (typeof body.readBlocks !== "function") return false;
+    const cell = vec(
+      Math.floor(waypoint.x),
+      feetCellY(waypoint.y),
+      Math.floor(waypoint.z)
+    );
+    try {
+      const { facts } = body.readBlocks([
+        cell,
+        vec(cell.x, cell.y + 1, cell.z),
+      ]);
+      return facts.some(
+        (fact) =>
+          fact.status === "observed" &&
+          fact.block !== null &&
+          DOORWAY_BLOCK.test(fact.block)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Reports the failed directed bucket pair around one unreachable corridor
+   * relay so the lattice can cool or clear it. A closed door/gate preserves the
+   * doorway bit; only geometry failures clear it after a second report. `search`
+   * is null when the report comes from a stalled plan (route oscillation) rather
+   * than a failed search.
+   */
+  function reportCorridorBlockedSegment(
+    state: RunState,
+    waypoint: MinecraftNavigationVec3,
+    search: MinecraftRouteSearchResult | null
+  ): void {
+    const reportBlocked = spatial.reportCorridorSegmentBlocked;
+    if (typeof reportBlocked !== "function") return;
+    const keys = state.relayBucketKeys;
+    if (keys === null || keys.length < 2) return;
+    const dim = corridorRelayDimension(state);
+    const bucket = corridorBucketCoords({
+      x: Math.floor(waypoint.x),
+      y: Math.floor(waypoint.y),
+      z: Math.floor(waypoint.z),
+    });
+    let index = keys.indexOf(corridorBucketKey(dim, bucket.bx, bucket.by, bucket.bz));
+    if (index < 0) {
+      // A recovered stair waypoint can sit one block lower than the measured
+      // bucket anchor, so the same bucket is keyed at by + 1.
+      index = keys.indexOf(corridorBucketKey(dim, bucket.bx, bucket.by + 1, bucket.bz));
+    }
+    if (index < 0) return;
+    const fromBucketKey = index > 0 ? keys[index - 1]! : keys[index]!;
+    const toBucketKey = index > 0 ? keys[index]! : keys[index + 1]!;
+    const closedDoorInSearch = search !== null && search.boundaries.some(
+      (boundary) =>
+        boundary.status === "BLOCKED" &&
+        (/_(?:door|fence_gate|trapdoor)\b/i.test(boundary.reason) ||
+          /\bclosed (?:door|gate)\b/i.test(boundary.reason))
+    );
+    const doorway = closedDoorInSearch || relayWaypointIsDoorway(waypoint);
+    const reason = doorway
+      ? "door_closed"
+      : search !== null && search.status === "BUDGET_EXHAUSTED"
+        ? "budget_exhausted"
+        : "blocked_geometry";
+    const reportEdge = (fromKey: string, toKey: string, clearImmediately: boolean): void => {
+      reportBlocked({
+        dim,
+        fromBucketKey: fromKey,
+        toBucketKey: toKey,
+        reason,
+      });
+      if (clearImmediately) {
+        reportBlocked({
+          dim,
+          fromBucketKey: fromKey,
+          toBucketKey: toKey,
+          reason,
+        });
+      }
+    };
+    // A FOUND detour rejected by the single-hop maze guard proves the coarse
+    // corridor edge crosses a solid wall; clear it immediately (2nd strike) so
+    // it cannot resurrect after cooldown or restart.
+    const confirmedPhantomDetour = !doorway && search !== null && search.status === "FOUND";
+    reportEdge(fromBucketKey, toBucketKey, confirmedPhantomDetour);
+    if (confirmedPhantomDetour && state.lastMeasure?.feet != null) {
+      const feetBucket = corridorBucketCoords({
+        x: Math.floor(state.lastMeasure.feet.x),
+        y: Math.floor(state.lastMeasure.feet.y),
+        z: Math.floor(state.lastMeasure.feet.z),
+      });
+      const startIndex = keys.indexOf(corridorBucketKey(dim, feetBucket.bx, feetBucket.by, feetBucket.bz));
+      if (startIndex >= 0 && startIndex < index - 1 && index - startIndex <= 4) {
+        for (let i = startIndex; i < index - 1; i += 1) {
+          reportEdge(keys[i]!, keys[i + 1]!, true);
+        }
+      }
+    }
+  }
+
   async function runLoop(
     state: RunState,
     delegatedIntent: FrozenTravelIntent | FrozenExploreIntent,
@@ -4496,6 +5685,15 @@ export function createMinecraftNavigation(
       }
       if (unresolved !== null) {
         throw new NavigationStop("blocked", "unknown_recovery_required");
+      }
+      if (state.staleWalkRetry === "pending") {
+        const settleMs = Math.min(STALE_WALK_SETTLE_MS, scheduleRemaining(state));
+        if (settleMs > 0) {
+          await sleep(settleMs, signal);
+          if (signal.aborted) {
+            throw new NavigationStop("cancelled", active?.reason ?? "cancelled");
+          }
+        }
       }
       let measured = measureNow();
       if (measured === null) {
@@ -4786,19 +5984,49 @@ export function createMinecraftNavigation(
           }
           const planned = travelSearchTarget(state, intent, feet);
           const verticalDelta = planned.target.y - feet.y;
-          if (state.shaftWaypoints === null && Math.abs(verticalDelta) >= 12 &&
-            typeof spatial.resolveShaftWaypoints === "function") {
-            state.shaftWaypoints = spatial.resolveShaftWaypoints({
-              dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
-              from: feet,
-              to: planned.target,
-              maxVerticalStep: 14,
-              ...(verticalDelta < 0 ? { collarDescentStep: 6 } : {}),
-            });
+          const horizontalDelta = horizontalDistance(feet, planned.target);
+          // Proactive relays: long horizontal routes and cross-level shafts.
+          // Measured corridors run first so an existing mineshaft/door is used
+          // even under `editAuthorization.dig` (editsUsed stays 0).
+          if (
+            state.shaftWaypoints === null &&
+            !state.relayAttempted &&
+            (horizontalDelta >= CORRIDOR_RELAY_HORIZONTAL_TRIGGER ||
+              Math.abs(verticalDelta) >= SHAFT_RELAY_VERTICAL_TRIGGER)
+          ) {
+            state.relayAttempted = true;
+            const corridorPlan = await prepareAndResolveCorridorRelayPlan(
+              state,
+              feet,
+              planned.target,
+              intent.arrival.allowFrontier === true,
+              signal
+            );
+            if (corridorPlan !== null) {
+              applyCorridorRelayPlan(state, corridorPlan);
+              state.diagnostics.push(
+                `corridor relay plan: ${corridorPlan.waypoints.length} waypoint(s) over ${corridorPlan.totalHops} hop(s)`
+              );
+            } else if (
+              Math.abs(verticalDelta) >= SHAFT_RELAY_VERTICAL_TRIGGER &&
+              typeof spatial.resolveShaftWaypoints === "function"
+            ) {
+              applyShaftRelayWaypoints(
+                state,
+                spatial.resolveShaftWaypoints({
+                  dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
+                  from: feet,
+                  to: planned.target,
+                  maxVerticalStep: 14,
+                  ...(verticalDelta < 0 ? { collarDescentStep: 6 } : {}),
+                })
+              );
+            }
           }
           shaftWaypoint = state.shaftWaypoints?.[state.shaftWaypointIndex];
           while (shaftWaypoint !== undefined && (
-            distance3d(feet, shaftWaypoint) <= 2.25 ||
+            (distance3d(feet, shaftWaypoint) <= 2.25 &&
+              Math.abs(feet.y - shaftWaypoint.y) <= 1.05) ||
             (horizontalDistance(feet, shaftWaypoint) <= 4.5 && (
               (verticalDelta < -2 && feet.y <= shaftWaypoint.y + 1.05) ||
               (verticalDelta > 2 && feet.y >= shaftWaypoint.y - 1.05)
@@ -4869,26 +6097,49 @@ export function createMinecraftNavigation(
 
         assertDispatchAllowed(state, signal);
         let targetBlocker: string | null | undefined;
-        if (intent.kind === "travel" && (shaftWaypoint === undefined || exactFeet) &&
-            (intent.editAuthorization === null || exactFeet) &&
-            distance3d(feet, intent.target.position) <= 32) {
-          if (intent.target.kind === "reach-block") {
-            const reachBlocker = diagnoseReachBlockTarget(intent, feet, true);
-            if (reachBlocker !== null) {
-              targetBlocker = reachBlocker;
-              if (intent.arrival.allowFrontier !== true) {
-                state.lastStopDetail = reachBlocker;
-                throw new NavigationStop("NO_PATH", "no_path_geometry");
+        if (intent.kind === "travel" && (shaftWaypoint === undefined || exactFeet)) {
+          const canRejectOccupiedTarget = intent.editAuthorization === null || exactFeet;
+          const withinLiveTargetRange = distance3d(feet, intent.target.position) <= 32;
+          const targetChunkObserved =
+            withinLiveTargetRange ||
+            (typeof spatial.hasObservedChunk === "function" &&
+              spatial.hasObservedChunk(
+                state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
+                Math.floor(intent.target.position.x / 16),
+                Math.floor(intent.target.position.z / 16)
+              ));
+          const isOccupiedBlocker = (diag: string): boolean =>
+            diag.startsWith("TARGET_OCCUPIED:") || diag.startsWith("TARGET_HEADROOM_BLOCKED:");
+          if (!targetChunkObserved) {
+            // Never probe distant chunks that have no recorded observations in spatial memory.
+          } else if (intent.target.kind === "reach-block") {
+            if (canRejectOccupiedTarget && withinLiveTargetRange) {
+              const reachBlocker = diagnoseReachBlockTarget(intent, feet, true);
+              if (reachBlocker !== null) {
+                targetBlocker = reachBlocker;
+                if (intent.arrival.allowFrontier !== true) {
+                  state.lastStopDetail = reachBlocker;
+                  throw new NavigationStop("NO_PATH", "no_path_geometry");
+                }
               }
             }
           } else if (intent.arrival.kind === "exact") {
-            targetBlocker = checkExactTarget(state, intent, feet);
+            if (canRejectOccupiedTarget) {
+              const exactBlocker = checkExactTarget(state, intent, feet);
+              if (exactBlocker != null && (withinLiveTargetRange || isOccupiedBlocker(exactBlocker))) {
+                targetBlocker = exactBlocker;
+              }
+            }
           } else if (intent.arrival.kind === "near" && state.standingTarget === null) {
             const observed = resolveStandableNearTarget(intent, feet, true);
             if (observed !== null && "blocker" in observed) {
-              targetBlocker = observed.blocker;
+              if (canRejectOccupiedTarget && (withinLiveTargetRange || isOccupiedBlocker(observed.blocker))) {
+                targetBlocker = observed.blocker;
+              }
             } else if (observed !== null && "resolved" in observed) {
-              state.standingTarget = observed.resolved;
+              if (withinLiveTargetRange) {
+                state.standingTarget = observed.resolved;
+              }
             } else if (observed !== null) {
               if (!observed.unique) {
                 delegatedFallback = { target: searchTarget, arrival: searchArrival, goalMetric };
@@ -4933,6 +6184,16 @@ export function createMinecraftNavigation(
           Math.abs(searchTarget.y - feet.y) <= 3
             ? Math.ceil(Math.max(feet.y, searchTarget.y)) + 4
             : undefined;
+        const corridorRelayNodesCap =
+          shaftWaypoint !== undefined && state.relaySource === "corridor"
+            ? Math.min(
+                CORRIDOR_RELAY_MAX_NODES_CAP,
+                Math.max(
+                  CORRIDOR_RELAY_MIN_NODES_CAP,
+                  Math.ceil(distance3d(feet, searchTarget)) * CORRIDOR_RELAY_NODES_PER_METER
+                )
+              )
+            : undefined;
         let search = await searchRoute(
           state,
           intent,
@@ -4941,7 +6202,11 @@ export function createMinecraftNavigation(
           goalMetric,
           exploreCorridor,
           signal,
-          { maxYCap, useLocalBox: true }
+          {
+            maxYCap,
+            useLocalBox: true,
+            ...(corridorRelayNodesCap === undefined ? {} : { maxNodesCap: corridorRelayNodesCap }),
+          }
         );
         state.lastSearch = search;
         assertDispatchAllowed(state, signal);
@@ -5029,7 +6294,16 @@ export function createMinecraftNavigation(
         }
         executableTransitions = intent.kind === "travel"
           ? travelSearchTransitions(
-              search, feet, shaftWaypoint ?? intent.target.position, state.diagnostics
+              search,
+              feet,
+              shaftWaypoint ?? intent.target.position,
+              state.diagnostics,
+              intent.arrival.allowFrontier === true,
+              intent.editAuthorization !== null,
+              {
+                readBlocks: body.readBlocks,
+                ...(shaftWaypoint === undefined ? {} : { finalTarget: intent.target.position }),
+              }
             )
           : search.status === "FOUND"
             ? search.transitions
@@ -5037,6 +6311,84 @@ export function createMinecraftNavigation(
         ({ search, transitions: executableTransitions } = supportedLandPrefix(search, executableTransitions));
         state.lastSearch = search;
         searchReturnedPrefix = search.status !== "FOUND";
+        // Before blindly marching down an unverified partial prefix that still
+        // leaves >MAX_NO_PATH_PREFIX_REMAINING_DISTANCE to the final target
+        // (e.g., walking 80 steps into a dead-end branch while detour/escape
+        // sections off the straight line were still cold), check whether a
+        // measured corridor exists and pre-warm its sections. If pre-warming
+        // unlocks a complete FOUND voxel route, take that directly; otherwise
+        // prefer the measured corridor over an unverified partial prefix.
+        if (
+          intent.kind === "travel" &&
+          shaftWaypoint === undefined &&
+          intent.arrival.allowFrontier !== true &&
+          !state.relayAttempted &&
+          state.shaftWaypoints === null &&
+          executableTransitions.length > 0 &&
+          (search.status === "INSUFFICIENT_EVIDENCE" ||
+            search.status === "NO_PATH_IN_MEMORY" ||
+            search.status === "BUDGET_EXHAUSTED") &&
+          search.prefix !== null &&
+          prefixRemainingDistance(search.prefix, searchTarget) > MAX_NO_PATH_PREFIX_REMAINING_DISTANCE &&
+          exhaustedSearchField(state.limits, state.used) === null &&
+          scheduleRemaining(state) > 0
+        ) {
+          state.relayAttempted = true;
+          const corridorPlan = await prepareAndResolveCorridorRelayPlan(
+            state,
+            feet,
+            intent.target.position,
+            false,
+            signal
+          );
+          if (corridorPlan !== null) {
+            let unlockedFound: MinecraftRouteSearchResult | null = null;
+            if (
+              (search.status === "INSUFFICIENT_EVIDENCE" || search.unavailableSections.length > 0) &&
+              exhaustedSearchField(state.limits, state.used) === null &&
+              scheduleRemaining(state) > 0
+            ) {
+              const recheck = await searchRoute(
+                state,
+                intent,
+                searchTarget,
+                searchArrival,
+                goalMetric,
+                exploreCorridor,
+                signal,
+                {
+                  ...(maxYCap === undefined ? {} : { maxYCap }),
+                  useLocalBox: false,
+                }
+              );
+              assertDispatchAllowed(state, signal);
+              if (recheck.status === "CANCELLED") {
+                throw new NavigationStop("cancelled", "cancelled");
+              }
+              if (recheck.status === "FOUND" && recheck.transitions.length > 0) {
+                unlockedFound = recheck;
+              }
+            }
+            if (unlockedFound !== null) {
+              search = unlockedFound;
+              state.lastSearch = unlockedFound;
+              executableTransitions = unlockedFound.transitions;
+              searchReturnedPrefix = false;
+              state.lastStopDetail = null;
+              state.diagnostics.push(
+                `pre-warming measured corridor unlocked direct FOUND route (${unlockedFound.transitions.length} steps) instead of unverified partial prefix`
+              );
+            } else {
+              applyCorridorRelayPlan(state, corridorPlan);
+              state.lastSearch = null;
+              state.lastStopDetail = null;
+              state.diagnostics.push(
+                `preferred measured corridor over unverified ${search.status} partial prefix (corridor relay plan: ${corridorPlan.waypoints.length} waypoint(s) over ${corridorPlan.totalHops} hop(s))`
+              );
+              continue;
+            }
+          }
+        }
         if (executableTransitions.length === 0) {
           state.lastStopDetail = searchStopDetail(search, feet);
           if (intent.kind === "explore") {
@@ -5055,6 +6407,12 @@ export function createMinecraftNavigation(
               ) {
                 state.lastStopDetail = null;
                 continue;
+              }
+              if (state.lastEditDiagnostic?.startsWith("solid_terrain_ahead:")) {
+                throw new NavigationStop("blocked", "solid_terrain_ahead");
+              }
+              if (state.lastEditDiagnostic?.startsWith("open_water_ahead:")) {
+                throw new NavigationStop("blocked", "open_water_ahead");
               }
               throw new NavigationStop(
                 "budget",
@@ -5162,6 +6520,20 @@ export function createMinecraftNavigation(
                   );
                 }
               }
+              if (
+                (search.status === "NO_PATH_IN_MEMORY" ||
+                  search.status === "INSUFFICIENT_EVIDENCE") &&
+                state.lastEditDiagnostic?.startsWith("solid_terrain_ahead:")
+              ) {
+                throw new NavigationStop("blocked", "solid_terrain_ahead");
+              }
+              if (
+                (search.status === "NO_PATH_IN_MEMORY" ||
+                  search.status === "INSUFFICIENT_EVIDENCE") &&
+                state.lastEditDiagnostic?.startsWith("open_water_ahead:")
+              ) {
+                throw new NavigationStop("blocked", "open_water_ahead");
+              }
               throw new NavigationStop(failure.status, failure.reason);
             }
             state.lastStopDetail = null;
@@ -5196,10 +6568,86 @@ export function createMinecraftNavigation(
           }
           if (shaftWaypoint !== undefined) {
             const { x, y, z } = shaftWaypoint;
+            // A measured corridor relay can be unreachable only because one
+            // locally diggable block sits on the waypoint approach. When the
+            // caller authorized edits, aim the bounded local edit at the relay
+            // itself instead of the far final destination; a cleared relay
+            // keeps the corridor plan alive rather than discarding it.
+            if (
+              (state.relaySource === "corridor" || state.relaySource === "shaft") &&
+              intent.editAuthorization !== null &&
+              (search.status === "NO_PATH_IN_MEMORY" ||
+                search.status === "INSUFFICIENT_EVIDENCE" ||
+                (search.status === "BUDGET_EXHAUSTED" &&
+                  distance3d(feet, shaftWaypoint) <= MAX_BUDGET_EXHAUSTED_EDIT_DISTANCE) ||
+                search.status === "UNSUPPORTED")
+            ) {
+              if (await tryAuthorizedLocalEdit(
+                state,
+                intent,
+                search,
+                feet,
+                measured.snapshot,
+                signal,
+                shaftWaypoint
+              )) {
+                unreachableShaftWaypoints = 0;
+                state.lastStopDetail = null;
+                continue;
+              }
+              // A refused or inapplicable edit must not leak its diagnostic
+              // into the later stop reason for a different destination.
+              state.lastEditDiagnostic = null;
+            }
+            if (state.relaySource === "corridor") {
+              reportCorridorBlockedSegment(state, shaftWaypoint, search);
+            }
+            const relayLabel = state.relaySource === "corridor"
+              ? "corridor relay"
+              : "shaft waypoint";
             state.diagnostics.push(
-              `skipped unreachable shaft waypoint (${round2(x)},${round2(y)},${round2(z)}): ${search.status}`
+              `skipped unreachable ${relayLabel} (${round2(x)},${round2(y)},${round2(z)}): ${search.status}`
             );
             unreachableShaftWaypoints += 1;
+            if (
+              unreachableShaftWaypoints >= 2 &&
+              state.relaySource === "corridor" &&
+              state.corridorBlockedReplans < MAX_CORRIDOR_BLOCKED_REPLANS &&
+              exhaustedSearchField(state.limits, state.used) === null &&
+              scheduleRemaining(state) > 0
+            ) {
+              state.corridorBlockedReplans += 1;
+              const previousBucketKeys = state.relayBucketKeys;
+              const alternatePlan = await prepareAndResolveCorridorRelayPlan(
+                state,
+                feet,
+                intent.target.position,
+                intent.arrival.allowFrontier === true,
+                signal
+              );
+              const repeatsTail =
+                alternatePlan !== null &&
+                previousBucketKeys !== null &&
+                alternatePlan.bucketKeys.length > 0 &&
+                alternatePlan.bucketKeys.length <= previousBucketKeys.length &&
+                alternatePlan.bucketKeys.every(
+                  (bucketKey, index) =>
+                    bucketKey ===
+                    previousBucketKeys[
+                      previousBucketKeys.length - alternatePlan.bucketKeys.length + index
+                    ]
+                );
+              if (alternatePlan !== null && !repeatsTail) {
+                applyCorridorRelayPlan(state, alternatePlan);
+                unreachableShaftWaypoints = 0;
+                state.lastSearch = null;
+                state.lastStopDetail = null;
+                state.diagnostics.push(
+                  "corridor relay replanned after unreachable relays"
+                );
+                continue;
+              }
+            }
             state.shaftWaypointIndex = unreachableShaftWaypoints >= 2
               ? state.shaftWaypoints!.length
               : state.shaftWaypointIndex + 1;
@@ -5229,7 +6677,16 @@ export function createMinecraftNavigation(
               throw new NavigationStop("cancelled", "cancelled");
             }
             const { search: supportedFullVolume, transitions: fullTransitions } = supportedLandPrefix(
-              fullVolume, travelSearchTransitions(fullVolume, feet, intent.target.position, state.diagnostics)
+              fullVolume,
+              travelSearchTransitions(
+                fullVolume,
+                feet,
+                intent.target.position,
+                state.diagnostics,
+                intent.arrival.allowFrontier === true,
+                intent.editAuthorization !== null,
+                { readBlocks: body.readBlocks }
+              )
             );
             if (fullTransitions.length > 0) {
               search = fullVolume;
@@ -5278,7 +6735,16 @@ export function createMinecraftNavigation(
               );
               assertDispatchAllowed(state, signal);
               const { transitions: anchoredTransitions } = supportedLandPrefix(
-                anchoredSearch, travelSearchTransitions(anchoredSearch, feet, intent.target.position, state.diagnostics)
+                anchoredSearch,
+                travelSearchTransitions(
+                  anchoredSearch,
+                  feet,
+                  intent.target.position,
+                  state.diagnostics,
+                  intent.arrival.allowFrontier === true,
+                  intent.editAuthorization !== null,
+                  { readBlocks: body.readBlocks }
+                )
               );
               if (anchoredTransitions.length > 0) {
                 search = anchoredSearch;
@@ -5292,13 +6758,84 @@ export function createMinecraftNavigation(
               }
             }
           }
+          // Reactive corridor fallback: a short/medium voxel search that fails
+          // on a wall or an exhausted budget retries once through measured
+          // corridor relays before any authorized digging is considered.
+          if (
+            executableTransitions.length === 0 &&
+            intent.kind === "travel" &&
+            !state.relayAttempted &&
+            state.shaftWaypoints === null &&
+            (search.status === "BUDGET_EXHAUSTED" ||
+              search.status === "NO_PATH_IN_MEMORY" ||
+              search.status === "INSUFFICIENT_EVIDENCE") &&
+            exhaustedSearchField(state.limits, state.used) === null &&
+            scheduleRemaining(state) > 0
+          ) {
+            state.relayAttempted = true;
+            const corridorPlan = await prepareAndResolveCorridorRelayPlan(
+              state,
+              feet,
+              intent.target.position,
+              intent.arrival.allowFrontier === true,
+              signal
+            );
+            if (corridorPlan !== null) {
+              applyCorridorRelayPlan(state, corridorPlan);
+              state.lastSearch = null;
+              state.lastStopDetail = null;
+              state.diagnostics.push(
+                `corridor relay fallback after ${search.status} (corridor relay plan: ${corridorPlan.waypoints.length} waypoint(s) over ${corridorPlan.totalHops} hop(s))`
+              );
+              continue;
+            }
+          }
+          const editStatusEligible =
+            search.status === "NO_PATH_IN_MEMORY" ||
+            search.status === "INSUFFICIENT_EVIDENCE" ||
+            (search.status === "BUDGET_EXHAUSTED" &&
+              distance3d(feet, searchTarget) <= MAX_BUDGET_EXHAUSTED_EDIT_DISTANCE) ||
+            search.status === "UNSUPPORTED";
+          if (
+            executableTransitions.length === 0 &&
+            intent.kind === "travel" &&
+            intent.editAuthorization !== null &&
+            editStatusEligible
+          ) {
+            const adjacentBridge = findAdjacentCorridorBridge(
+              state,
+              feet,
+              intent.target.position,
+              intent.arrival.allowFrontier === true
+            );
+            if (adjacentBridge !== null) {
+              state.triedEditKeys.add(adjacentBridge.key);
+              if (
+                await tryAuthorizedLocalEdit(
+                  state,
+                  intent,
+                  search,
+                  feet,
+                  measured.snapshot,
+                  signal,
+                  adjacentBridge.entry
+                )
+              ) {
+                applyCorridorRelayPlan(state, adjacentBridge.plan);
+                state.lastSearch = null;
+                state.lastStopDetail = null;
+                state.diagnostics.push(
+                  `adjacent corridor bridge toward ${formatCell(adjacentBridge.entry)} (${adjacentBridge.plan.totalHops} hop(s) to target)`
+                );
+                continue;
+              }
+              state.lastEditDiagnostic = null;
+            }
+          }
           if (
             executableTransitions.length === 0 &&
             intent.editAuthorization !== null &&
-            (search.status === "NO_PATH_IN_MEMORY" ||
-              search.status === "INSUFFICIENT_EVIDENCE" ||
-              search.status === "BUDGET_EXHAUSTED" ||
-              search.status === "UNSUPPORTED") &&
+            editStatusEligible &&
             (await tryAuthorizedLocalEdit(
               state,
               intent,
@@ -5326,7 +6863,16 @@ export function createMinecraftNavigation(
               throw new NavigationStop("cancelled", "cancelled");
             }
             const { search: supportedFallback, transitions: fallbackTransitions } = supportedLandPrefix(
-              fallback, travelSearchTransitions(fallback, feet, intent.target.position, state.diagnostics)
+              fallback,
+              travelSearchTransitions(
+                fallback,
+                feet,
+                intent.target.position,
+                state.diagnostics,
+                intent.kind === "travel" && intent.arrival.allowFrontier === true,
+                intent.editAuthorization !== null,
+                { readBlocks: body.readBlocks }
+              )
             );
             if (fallbackTransitions.length > 0) {
               search = fallback;
@@ -5341,6 +6887,18 @@ export function createMinecraftNavigation(
             }
           }
           if (executableTransitions.length === 0) {
+            if (
+              intent.kind === "travel" &&
+              state.lastEditDiagnostic?.startsWith("solid_terrain_ahead:")
+            ) {
+              throw new NavigationStop("NO_PATH", "solid_terrain_ahead");
+            }
+            if (
+              intent.kind === "travel" &&
+              state.lastEditDiagnostic?.startsWith("open_water_ahead:")
+            ) {
+              throw new NavigationStop("NO_PATH", "open_water_ahead");
+            }
             const failure = stopFromSearch(search, state);
             if (
               (failure.status === "NO_PATH" ||
@@ -5368,6 +6926,18 @@ export function createMinecraftNavigation(
                 state.lastStopDetail = truncateDetail(diagParts.join("; "));
               }
             } else if (failure.status === "INSUFFICIENT_EVIDENCE" && intent.kind === "travel") {
+              if (
+                intent.arrival.allowFrontier !== true &&
+                state.used.surfaceReads < state.limits.maxSurfaceReads
+              ) {
+                const geometric = shortRangeGeometricBlockage(state, search, feet, intent.target.position);
+                if (geometric !== null) {
+                  state.lastStopDetail = state.lastStopDetail !== null && state.lastStopDetail.length > 0
+                    ? truncateDetail(`${geometric}; ${state.lastStopDetail}`)
+                    : geometric;
+                  throw new NavigationStop("NO_PATH", "no_path_geometry");
+                }
+              }
               const portalNote = portalTargetOpeningNote(intent);
               if (portalNote !== null && !state.lastStopDetail?.includes(portalNote)) {
                 state.lastStopDetail = truncateDetail(
@@ -5397,6 +6967,7 @@ export function createMinecraftNavigation(
         if (shaftWaypoint !== undefined) unreachableShaftWaypoints = 0;
         state.lastEditDiagnostic = null;
         state.route = { transitions: executableTransitions, nextIndex: 0 };
+        state.routeIsComplete = !searchReturnedPrefix;
         state.prefixTransitions = executableTransitions;
       }
 
@@ -5424,10 +6995,14 @@ export function createMinecraftNavigation(
         }
       }
       const firstTransition = executableTransitions[0]!;
-      const firstLength = horizontalDistance(
-        firstTransition.from,
-        firstTransition.to
-      );
+      if (!intent.allowedModes.includes(firstTransition.kind)) {
+        state.lastStopDetail = `route candidate requires ${firstTransition.kind}, which is not in allowedModes (${intent.allowedModes.join("/")})`;
+        throw new NavigationStop("blocked", `disallowed_mode:${firstTransition.kind}`);
+      }
+      const firstLength =
+        firstTransition.kind === "ladder"
+          ? distance3d(firstTransition.from, firstTransition.to)
+          : horizontalDistance(firstTransition.from, firstTransition.to);
       if (remainingDistance + 1e-9 < firstLength) {
         throw new NavigationStop("budget", "maxDistance");
       }
@@ -5473,9 +7048,9 @@ export function createMinecraftNavigation(
       if (plan === null) {
         const unsupported = segmentUnsupportedReason(firstTransition);
         if (unsupported !== null) {
-          if (unsupported === "ladder_not_supported") {
+          if (unsupported === "ladder_geometry") {
             state.lastStopDetail =
-              "route requires climbing a ladder, which travel_to segment execution does not currently support";
+              "route contains a climb transition outside supported ladder/vine/scaffolding geometry";
           }
           throw new NavigationStop("blocked", `unsupported_segment:${unsupported}`);
         }
@@ -5502,7 +7077,32 @@ export function createMinecraftNavigation(
       if (!verification.ok) {
         state.lastStopDetail = truncateDetail(verification.detail);
         state.diagnostics.push(`route invalidated: ${verification.detail}`);
+        let repeatedInvalidTransition = false;
+        if (
+          (verification.failedStatus === "BLOCKED" ||
+            verification.failedStatus === "UNSUPPORTED") &&
+          verification.failedCheck !== undefined
+        ) {
+          const fromCell =
+            verification.failedCheck.plannedFrom ?? verification.failedCheck.from;
+          const toCell = verification.failedCheck.to;
+          const kind = verification.failedCheck.kind;
+          const failedKey = `${stanceCellKey(fromCell)}->${stanceCellKey(toCell)}|${kind}`;
+          repeatedInvalidTransition = state.failedTransitions.has(failedKey);
+          state.failedTransitions.set(failedKey, { fromCell, toCell, kind });
+          if (state.failedTransitions.size > MAX_FAILED_TRANSITIONS) {
+            state.failedTransitions.delete(state.failedTransitions.keys().next().value!);
+          }
+        }
         discardRoute(state);
+        if (repeatedInvalidTransition) {
+          throw new NavigationStop(
+            "blocked",
+            verification.failedStatus === "UNSUPPORTED"
+              ? "unsupported_route"
+              : "no_path_geometry"
+          );
+        }
         if (!chargedStaleRetry) charge(state, { replans: 1 });
         if (state.used.replans >= state.limits.maxReplans) {
           throw new NavigationStop("budget", "maxReplans");
@@ -5531,11 +7131,111 @@ export function createMinecraftNavigation(
       const currentRemaining = measuredFeet === null ? null : remainingToGoal(measuredFeet);
       const madeGoalProgress =
         currentRemaining !== null && currentRemaining <= state.bestGoalProgress - 1;
+      const cleanSegmentProgress =
+        execution.stopReason === null &&
+        ((execution.progress?.reached ?? 0) > 0 || (execution.receipt.movedHorizontal ?? 0) >= 0.5);
       if (madeGoalProgress) {
         state.bestGoalProgress = currentRemaining;
         state.segmentsSinceProgress = 0;
         state.executionReplans = 0;
       }
+      const checkStallAndOscillation = (
+        pose: MinecraftNavigationVec3,
+        remaining: number
+      ): boolean => {
+        const advancingCompleteRoute =
+          cleanSegmentProgress &&
+          state.route !== null &&
+          state.routeIsComplete &&
+          state.route.nextIndex < state.route.transitions.length;
+        if (!madeGoalProgress && !advancingCompleteRoute) state.segmentsSinceProgress += 1;
+        if (state.segmentsSinceProgress < 4 || state.trace.length < 5) {
+          return false;
+        }
+        const regionKey = (p: MinecraftNavigationVec3) =>
+          `${Math.floor(p.x / 2)},${Math.floor(p.y / 2)},${Math.floor(p.z / 2)}`;
+        const currentRegion = regionKey(pose);
+        const currentCell = stanceCellKey(pose);
+        const recent = state.trace.slice(-OSCILLATION_TRACE_WINDOW);
+        const regionEntries = recent.filter(
+          (p, index) =>
+            regionKey(p) === currentRegion &&
+            (index === 0 || regionKey(recent[index - 1]!) !== currentRegion)
+        ).length;
+        const cellRevisits = recent.filter((p) => stanceCellKey(p) === currentCell).length;
+        if (regionEntries < 2 && cellRevisits < 3) {
+          return false;
+        }
+        const revisits = regionEntries >= 2 ? regionEntries : cellRevisits;
+        state.lastStopDetail = truncateDetail(
+          `route oscillated without net progress (revisited ${formatCell(pose)} ${revisits} times over ${state.segmentsSinceProgress} stalled segments; remaining=${round2(remaining)})`
+        );
+        if (
+          intent.kind === "travel" &&
+          state.relaySource === "corridor" &&
+          state.shaftWaypoints !== null &&
+          state.shaftWaypointIndex < state.shaftWaypoints.length
+        ) {
+          // Cool the stalled relay segment before dropping the plan so a
+          // later resolution cannot pick the same trap again. Then replan
+          // once; a second oscillation stops instead of looping.
+          reportCorridorBlockedSegment(
+            state,
+            state.shaftWaypoints[state.shaftWaypointIndex]!,
+            state.lastSearch
+          );
+          state.shaftWaypoints = null;
+          state.relayBucketKeys = null;
+          state.relaySource = null;
+          state.shaftWaypointIndex = 0;
+          if (
+            !state.corridorOscillationReplanned &&
+            exhaustedSearchField(state.limits, state.used) === null &&
+            scheduleRemaining(state) > 0
+          ) {
+            state.corridorOscillationReplanned = true;
+            const alternatePlan = resolveCorridorRelayPlan(
+              state,
+              pose,
+              intent.target.position,
+              intent.arrival.allowFrontier === true
+            );
+            if (alternatePlan !== null) {
+              applyCorridorRelayPlan(state, alternatePlan);
+              state.segmentsSinceProgress = 0;
+              state.lastStopDetail = null;
+              state.diagnostics.push(
+                "corridor relay replanned after route_oscillation"
+              );
+              return true;
+            }
+          }
+        }
+        if (
+          intent.kind === "travel" &&
+          !state.relayAttempted &&
+          state.shaftWaypoints === null &&
+          exhaustedSearchField(state.limits, state.used) === null &&
+          scheduleRemaining(state) > 0
+        ) {
+          state.relayAttempted = true;
+          const corridorPlan = resolveCorridorRelayPlan(
+            state,
+            pose,
+            intent.target.position,
+            intent.arrival.allowFrontier === true
+          );
+          if (corridorPlan !== null) {
+            applyCorridorRelayPlan(state, corridorPlan);
+            state.lastStopDetail = null;
+            state.diagnostics.push(
+              "corridor relay fallback after route_oscillation"
+            );
+            return true;
+          }
+        }
+        throw new NavigationStop("stopped", "route_oscillation");
+      };
       const canContinueWalk =
         unresolved === null &&
         execution.stopReason === "timeout" &&
@@ -5620,6 +7320,9 @@ export function createMinecraftNavigation(
           if (canReplanCentering) {
             state.centeredCells.add(stanceCellKey(firstTransition.to));
             state.centeredCells.add(stanceCellKey(feet));
+            if (measuredFeet !== null && currentRemaining !== null) {
+              checkStallAndOscillation(measuredFeet, currentRemaining);
+            }
             continue;
           }
           if (
@@ -5694,6 +7397,10 @@ export function createMinecraftNavigation(
               break;
             }
           }
+          const replanFeet = state.lastMeasure?.feet ?? measuredFeet;
+          if (replanFeet !== null) {
+            checkStallAndOscillation(replanFeet, remainingToGoal(replanFeet));
+          }
           continue;
         }
         if (
@@ -5729,26 +7436,8 @@ export function createMinecraftNavigation(
             advanceRetainedRoute(state, feet, plan, measuredFeet);
           }
           maybeEmitNearEnd(state, intent, measuredFeet, onProgress);
-          if (!madeGoalProgress) state.segmentsSinceProgress += 1;
-          if (state.segmentsSinceProgress >= 4 && state.trace.length >= 5) {
-            const regionKey = (p: MinecraftNavigationVec3) =>
-              `${Math.floor(p.x / 2)},${Math.floor(p.y / 2)},${Math.floor(p.z / 2)}`;
-            const currentRegion = regionKey(measuredFeet);
-            const currentCell = stanceCellKey(measuredFeet);
-            const recent = state.trace.slice(-12);
-            const regionEntries = recent.filter(
-              (p, index) =>
-                regionKey(p) === currentRegion &&
-                (index === 0 || regionKey(recent[index - 1]!) !== currentRegion)
-            ).length;
-            const cellRevisits = recent.filter((p) => stanceCellKey(p) === currentCell).length;
-            if (regionEntries >= 2 || cellRevisits >= 3) {
-              const revisits = regionEntries >= 2 ? regionEntries : cellRevisits;
-              state.lastStopDetail = truncateDetail(
-                `route oscillated without net progress (revisited ${formatCell(measuredFeet)} ${revisits} times over ${state.segmentsSinceProgress} stalled segments; remaining=${round2(currentRemaining)})`
-              );
-              throw new NavigationStop("stopped", "route_oscillation");
-            }
+          if (checkStallAndOscillation(measuredFeet, currentRemaining)) {
+            continue;
           }
         }
       }
@@ -6207,6 +7896,8 @@ export function createMinecraftNavigation(
   /**
    * Tries caller-authorized edits at adjacent landings when A* has no usable
    * transition. Refreshes edited cells so A* can replan to the same destination.
+   * Authorized edits are execution assistance, not measured walking: their
+   * temporary dig/bridge hops never enter the corridor lattice.
    */
   async function tryAuthorizedLocalEdit(
     state: RunState,
@@ -6214,9 +7905,37 @@ export function createMinecraftNavigation(
     search: MinecraftRouteSearchResult,
     feet: MinecraftNavigationVec3,
     snapshot: MinecraftObservationSnapshot,
-    signal: AbortSignal
+    signal: AbortSignal,
+    targetOverride?: MinecraftNavigationVec3
+  ): Promise<boolean> {
+    const previous = state.editAssistActive;
+    state.editAssistActive = true;
+    try {
+      return await tryAuthorizedLocalEditInner(
+        state,
+        intent,
+        search,
+        feet,
+        snapshot,
+        signal,
+        targetOverride
+      );
+    } finally {
+      state.editAssistActive = previous;
+    }
+  }
+
+  async function tryAuthorizedLocalEditInner(
+    state: RunState,
+    intent: FrozenTravelIntent | FrozenExploreIntent,
+    search: MinecraftRouteSearchResult,
+    feet: MinecraftNavigationVec3,
+    snapshot: MinecraftObservationSnapshot,
+    signal: AbortSignal,
+    targetOverride?: MinecraftNavigationVec3
   ): Promise<boolean> {
     const auth = intent.editAuthorization;
+    const priorEditDiagnostic = state.lastEditDiagnostic;
     state.lastEditDiagnostic = null;
     if (auth === null) return false;
     if (state.lastMeasure?.onGround !== true) return false;
@@ -6228,12 +7947,11 @@ export function createMinecraftNavigation(
     let activeFeet = feet;
     let activeSnapshot = snapshot;
     const fromCenter = vec(fx + 0.5, fy, fz + 0.5);
-    const candidates: { boundary: MinecraftRouteBoundary; mode: MinecraftNavigationMode; longJump: boolean; key: string; score: number }[] = [];
+    const candidates: LocalEditCandidateDescriptor[] = [];
     const seen = new Set<string>();
     const pushCandidate = (
       boundary: MinecraftRouteBoundary,
-      source: "search" | "adjacent" | "target" = "search",
-      targetScore = 0
+      source: "search" | "adjacent" | "target" = "search"
     ): void => {
       const tx = Math.floor(boundary.to.x);
       const ty = Math.floor(boundary.to.y);
@@ -6244,6 +7962,8 @@ export function createMinecraftNavigation(
       const span = stepDx + stepDz;
       const axial = stepDx === 0 || stepDz === 0;
       const longJump = axial && span === 2;
+      // Only a reported boundary may describe a multi-block drop. Synthetic
+      // adjacent and target candidates never claim a safe drop.
       const safeReportedDrop =
         source === "search" &&
         stepDy < -1 &&
@@ -6262,36 +7982,70 @@ export function createMinecraftNavigation(
       if (!intent.allowedModes.includes(mode)) return;
       const key = `${fx},${fy},${fz}->${tx},${ty},${tz}:${mode}`;
       if (seen.has(key) || state.triedEditKeys.has(key)) return;
-      const toCenter = vec(tx + 0.5, ty, tz + 0.5);
-      // Prefer a reported boundary and an orthogonal landing at comparable distances.
-      let score = (source === "search" ? 0 : 0.1) + (stepDx + stepDz === 1 ? 0 : 0.75);
-      if (intent.kind === "travel") {
-        if (intent.target.position.y > fy + 0.25 && ty < fy) return;
-        const currentDist = distance3d(fromCenter, intent.target.position);
-        const nextDist = distance3d(toCenter, intent.target.position);
-        const currentHoriz = horizontalDistance(fromCenter, intent.target.position);
-        const nextHoriz = horizontalDistance(toCenter, intent.target.position);
-        const improves3d = nextDist <= currentDist - 0.1;
-        const improvesHorizWithoutDrop =
-          ty >= fy && nextHoriz <= currentHoriz - 0.25 && nextDist < currentDist;
-        const climbingStep = stepDy === 1 && intent.target.position.y > fy + 0.75;
-        const switchback = climbingStep && nextHoriz <= Math.max(3, currentHoriz + 1.5);
-        // The direct fallback advances toward the target cell by construction.
-        if (source !== "target" && !improves3d && !improvesHorizWithoutDrop && !switchback) return;
-        score += nextDist;
-        if (climbingStep && nextHoriz > currentHoriz) score += 0.25;
-        if (intent.target.position.y >= fy - 0.25 && ty < fy) score += 4;
-      } else {
-        const currentProj = project(intent.origin, intent.bearing, fromCenter);
-        const nextProj = project(intent.origin, intent.bearing, toCenter);
-        if (nextProj.along <= currentProj.along + 0.1) return;
-        if (nextProj.lateral > intent.maxLateral + 0.5) return;
-        if (intent.maxDescent !== null && intent.origin.y - ty > intent.maxDescent) return;
-        if (intent.maxAscent !== null && ty - intent.origin.y > intent.maxAscent) return;
-        score += -nextProj.along + nextProj.lateral * 0.5 + Math.abs(stepDy) * 0.25;
-      }
       seen.add(key);
-      candidates.push({ boundary, mode, longJump, key, score: source === "target" ? targetScore : score });
+      candidates.push({ boundary, mode, longJump, key, source });
+    };
+
+    const travelTargetPoint =
+      intent.kind === "travel"
+        ? targetOverride ??
+          (intent.target.kind === "cell"
+            ? vec(
+                Math.floor(intent.target.position.x) + 0.5,
+                intent.target.position.y,
+                Math.floor(intent.target.position.z) + 0.5
+              )
+            : intent.target.position)
+        : null;
+    const gate: LocalEditGate = intent.kind === "travel"
+      ? {
+          kind: "travel",
+          feet: activeFeet,
+          fromCenter,
+          target: travelTargetPoint!,
+        }
+      : {
+          kind: "explore",
+          feet: activeFeet,
+          fromCenter,
+          origin: intent.origin,
+          bearing: intent.bearing,
+          maxLateral: intent.maxLateral,
+          maxDescent: intent.maxDescent,
+          maxAscent: intent.maxAscent,
+        };
+    // Landing cells decide each candidate's edit cost. Unreadable cells become
+    // unobserved and score higher, so a clear observed route wins. Reads are
+    // chunked because the body contract caps one call at MAX_BLOCK_READS cells.
+    const observed = new Map<string, string | null>();
+    const readProbeObservations = (list: readonly LocalEditCandidateDescriptor[]): void => {
+      if (typeof body.readBlocks !== "function" || list.length === 0) return;
+      const probeCells = new Map<string, MinecraftBlockPosition>();
+      for (const candidate of list) {
+        for (const cell of localEditProbeCells(activeFeet, candidate.boundary.to, candidate.mode)) {
+          const cellKey = localEditCellKey(cell.position);
+          if (!observed.has(cellKey)) probeCells.set(cellKey, cell.position);
+        }
+      }
+      const cells = [...probeCells.values()];
+      for (let offset = 0; offset < cells.length; offset += MAX_BLOCK_READS) {
+        const facts = body.readBlocks(cells.slice(offset, offset + MAX_BLOCK_READS)).facts;
+        for (const fact of facts) {
+          observed.set(
+            localEditCellKey(fact.position),
+            fact.status === "observed" ? fact.block : null
+          );
+        }
+      }
+    };
+    const rankCandidates = (list: readonly LocalEditCandidateDescriptor[]): readonly LocalEditCandidateDescriptor[] => {
+      readProbeObservations(list);
+      return rankLocalEditCandidates({
+        gate,
+        candidates: list,
+        observed,
+        ...(state.previousStepDy === 0 ? {} : { previousStepDy: state.previousStepDy }),
+      });
     };
 
     for (const boundary of search.boundaries) {
@@ -6306,8 +8060,13 @@ export function createMinecraftNavigation(
       pushCandidate(boundary);
     }
 
-    if (candidates.length === 0 && intent.kind === "travel") {
-      const target = intent.target.position;
+    // Only synthesize a step toward the target when no reported boundary
+    // survives gating. The pre-refactor coordinator pushed a boundary only
+    // after its inline gate accepted it, so `candidates.length === 0` meant
+    // exactly "no gated survivor"; ranking the search candidates reproduces
+    // that condition without changing when the fallback fires.
+    if (intent.kind === "travel" && rankCandidates(candidates).length === 0) {
+      const target = targetOverride ?? intent.target.position;
       const stepDx = Math.sign(Math.floor(target.x) - fx);
       const stepDy = Math.max(-1, Math.min(1, Math.floor(target.y) - fy));
       const stepDz = Math.sign(Math.floor(target.z) - fz);
@@ -6322,18 +8081,18 @@ export function createMinecraftNavigation(
           const xStep = vec(fx + stepDx + 0.5, fy + stepDy, fz + 0.5);
           const zStep = vec(fx + 0.5, fy + stepDy, fz + stepDz + 0.5);
           const xFirst = Math.abs(target.x - activeFeet.x) >= Math.abs(target.z - activeFeet.z);
-          (xFirst ? [xStep, zStep] : [zStep, xStep]).forEach((to, index) => {
+          (xFirst ? [xStep, zStep] : [zStep, xStep]).forEach((to) => {
             pushCandidate({
               from: fromCenter, to, status: "BLOCKED", reason: "local_target_blocked",
-            }, "target", 0.01 * (index + 1));
+            }, "target");
           });
         }
       }
     }
 
-    const dx = intent.kind === "travel" ? intent.target.position.x - activeFeet.x : intent.bearing.x;
-    const dz = intent.kind === "travel" ? intent.target.position.z - activeFeet.z : intent.bearing.z;
-    const dy = intent.kind === "travel" ? intent.target.position.y - activeFeet.y : 0;
+    const dx = intent.kind === "travel" ? travelTargetPoint!.x - activeFeet.x : intent.bearing.x;
+    const dz = intent.kind === "travel" ? travelTargetPoint!.z - activeFeet.z : intent.bearing.z;
+    const dy = intent.kind === "travel" ? travelTargetPoint!.y - activeFeet.y : 0;
     const threshold = intent.kind === "travel" ? 0.25 : 0.2;
     const heights = dy > 0.75 ? [1, 0] : dy < -0.75 ? [-1, 0] : [0];
     for (const [sx, sz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
@@ -6348,15 +8107,17 @@ export function createMinecraftNavigation(
         }, "adjacent");
       }
     }
-    candidates.sort((left, right) => Number(left.longJump) - Number(right.longJump) || left.score - right.score);
+    const ranked = rankCandidates(candidates);
 
     let actionAttempts = 0;
     let hasActionFailure = false;
     let budgetStop: "maxActions" | "edit_budget_exhausted" | undefined;
+    const passableDropColumns = new Set<string>();
+    const allowStepDown = intent.allowedModes.includes("drop");
     // A rejected precheck only inspects a landing. A failed action still spends an attempt.
     // Keep the existing six adjacent prechecks. A reported long jump can
     // still cross a trench when all of those adjacent landings lack support.
-    for (const { boundary, mode, key } of candidates.filter((candidate, i) => i < 6 || candidate.longJump)) {
+    for (const { boundary, mode, key } of ranked.filter((candidate, i) => i < 6 || candidate.longJump)) {
       if (actionAttempts >= 2) break;
       const tx = Math.floor(boundary.to.x);
       const ty = Math.floor(boundary.to.y);
@@ -6372,14 +8133,20 @@ export function createMinecraftNavigation(
       const remainingEditCap = auth.maxEdits - state.editsUsed;
       const ascendingTarget =
         intent.kind === "travel" && intent.target.position.y > Math.floor(feet.y) + 1;
+      const descendingTarget =
+        intent.kind === "travel" && travelTargetPoint!.y < Math.floor(activeFeet.y) - 0.75;
+      const columnKey = `${tx},${tz}`;
       let editAuth = auth;
       if (auth.placeItem !== undefined && remainingEditCap > 0) {
         const verdict = await verifyLiveTransition(state, {
           kind: mode,
-          from: activeFeet,
+          from: mode === "walk" ? activeFeet : fromCenter,
           to: boundary.to,
         }, signal);
         assertDispatchAllowed(state, signal);
+        if (mode === "drop" && ty === fy - 1 && verdict.status === "OPEN") {
+          passableDropColumns.add(columnKey);
+        }
         // At integer feet Y the backend checks both the floor and the feet
         // cell for a supporting face. Every gap must belong to this landing.
         let floorGap =
@@ -6393,9 +8160,10 @@ export function createMinecraftNavigation(
               cell.x === tx && cell.z === tz && (cell.y === ty - 1 || cell.y === ty)
             )
           );
+        const hasCollision = verdict.reasons.some(reason => reason.kind === "collision");
         if (
           !floorGap && mode === "walk" && ty === fy &&
-          !verdict.reasons.some(reason => reason.kind === "collision") &&
+          !hasCollision &&
           typeof body.readBlocks === "function"
         ) {
           const [floor, feetCell, head] = body.readBlocks([
@@ -6404,8 +8172,36 @@ export function createMinecraftNavigation(
           floorGap = floor?.status === "observed" && floor.block !== null && FLUID_BLOCKS.has(floor.block) &&
             [feetCell, head].every(fact => fact?.status === "observed" && fact.block !== null && AIR_BLOCKS.has(fact.block));
         }
-        if (!floorGap && !ascendingTarget && !auth.dig) continue;
-        editAuth = { ...auth, place: floorGap, dig: !floorGap && auth.dig };
+        // When both dig and place are authorized, a collision in the landing
+        // column (e.g. leaves or rock) short-circuits verifyLiveTransition before
+        // support is checked. Preserve place authorization when the landing floor
+        // itself also needs bridging (unless it is a passable descending step).
+        let combinedDigAndBridge = false;
+        if (
+          !floorGap &&
+          auth.dig &&
+          hasCollision &&
+          Number.isInteger(boundary.to.y) &&
+          mode === "walk" &&
+          ty === fy &&
+          typeof body.readBlocks === "function"
+        ) {
+          const floor = body.readBlocks([{ x: tx, y: ty - 1, z: tz }]).facts[0];
+          combinedDigAndBridge =
+            floor?.status === "observed" &&
+            floor.block !== null &&
+            (REPLACEABLE_BLOCKS.has(floor.block) || FLUID_BLOCKS.has(floor.block)) &&
+            !(descendingTarget && passableDropColumns.has(columnKey));
+        }
+        if (floorGap && mode === "walk" && ty === fy && descendingTarget && passableDropColumns.has(columnKey)) {
+          floorGap = false;
+        }
+        if (!floorGap && !combinedDigAndBridge && !ascendingTarget && !auth.dig) continue;
+        editAuth = {
+          ...auth,
+          place: floorGap || combinedDigAndBridge || (ascendingTarget && auth.place),
+          dig: (!floorGap || combinedDigAndBridge) && auth.dig,
+        };
       }
       if (
         editAuth.place && remainingEditCap > 0 && mode === "walk" && ty === fy &&
@@ -6423,8 +8219,24 @@ export function createMinecraftNavigation(
           state.used.verifications < state.limits.maxVerifications
         ) {
           const floor = body.readBlocks([{ x: tx, y: ty - 1, z: tz }]).facts[0];
-          if (floor?.status === "observed" && floor.block !== null &&
-              (REPLACEABLE_BLOCKS.has(floor.block) || FLUID_BLOCKS.has(floor.block))) {
+          const isStepDownBridge =
+            floor?.status === "observed" &&
+            floor.block !== null &&
+            isWalkableStepDownBridgeCell({
+              readBlocks: body.readBlocks.bind(body),
+              feet: activeFeet,
+              to: boundary.to,
+              toFloorBlock: floor.block,
+              ascendingTarget,
+              descendingTarget,
+              allowStepDown,
+            });
+          if (
+            floor?.status === "observed" &&
+            floor.block !== null &&
+            (REPLACEABLE_BLOCKS.has(floor.block) || FLUID_BLOCKS.has(floor.block)) &&
+            !isStepDownBridge
+          ) {
             const centerPlan: SegmentPlan = Object.freeze({
               kind: "walk",
               direction: null,
@@ -6488,6 +8300,95 @@ export function createMinecraftNavigation(
           restoresEntryTool = true;
         }
       }
+      const remainingDelegatedDistance =
+        intent.kind === "explore"
+          ? Math.max(0, intent.distance - project(intent.origin, intent.bearing, activeFeet).along)
+          : horizontalDistance(activeFeet, travelTargetPoint!);
+      const candidateProbeCells = localEditProbeCells(activeFeet, boundary.to, mode);
+      let digCount = 0;
+      let hasProtectedClearance = false;
+      for (const cell of candidateProbeCells) {
+        if (cell.role !== "clearance") continue;
+        const block = observed.get(localEditCellKey(cell.position));
+        if (block === undefined || block === null || AIR_BLOCKS.has(block) || FLUID_BLOCKS.has(block)) {
+          continue;
+        }
+        digCount += 1;
+        if (isProtectedEditBlock(block)) hasProtectedClearance = true;
+      }
+      const landingFeetBlock = observed.get(localEditCellKey({ x: tx, y: ty, z: tz }));
+      const landingFeetSolid =
+        landingFeetBlock !== undefined &&
+        landingFeetBlock !== null &&
+        !AIR_BLOCKS.has(landingFeetBlock) &&
+        !FLUID_BLOCKS.has(landingFeetBlock) &&
+        !REPLACEABLE_BLOCKS.has(landingFeetBlock);
+      if (
+        editAuth.dig &&
+        !hasProtectedClearance &&
+        digCount > 0 &&
+        (landingFeetSolid || digCount > 1)
+      ) {
+        // Probe toward the delegated route end: the travel target, or the
+        // explore end point derived from origin/bearing/distance. Both let a
+        // <=4-block obstacle clear while a continuous rock face stops.
+        const probeTarget =
+          intent.kind === "travel"
+            ? travelTargetPoint!
+            : vec(
+                intent.origin.x + intent.bearing.x * intent.distance,
+                ty < fy
+                  ? activeFeet.y - Math.max(1, Math.min(intent.maxDescent ?? 8, 8))
+                  : ty > fy
+                    ? activeFeet.y + Math.max(1, Math.min(intent.maxAscent ?? 8, 8))
+                    : activeFeet.y,
+                intent.origin.z + intent.bearing.z * intent.distance
+              );
+        const remainingDist3d = distance3d(activeFeet, probeTarget);
+        const solidStepCapHit =
+          landingFeetSolid &&
+          remainingDist3d > THIN_BARRIER_MAX_DEPTH + 0.5 &&
+          state.consecutiveSolidRockDigSteps >= THIN_BARRIER_MAX_DEPTH;
+        const probeResult = solidStepCapHit
+          ? {
+              kind: "solid_terrain_ahead" as const,
+              observedSolidDepth: state.consecutiveSolidRockDigSteps,
+              direction: {
+                x: Math.sign(tx - fx),
+                y: Math.sign(ty - fy),
+                z: Math.sign(tz - fz),
+              },
+            }
+          : probeThinBarrierAhead({
+              readBlocks: typeof body.readBlocks === "function" ? body.readBlocks.bind(body) : undefined,
+              feet: activeFeet,
+              to: boundary.to,
+              target: probeTarget,
+              digCount,
+              landingFeetSolid,
+              maxDepth: THIN_BARRIER_MAX_DEPTH,
+            });
+        if (probeResult.kind === "solid_terrain_ahead") {
+          const remainingHoriz = round2(horizontalDistance(activeFeet, probeTarget));
+          const remainingDy = round2(probeTarget.y - activeFeet.y);
+          const { x: ux, y: uy, z: uz } = probeResult.direction;
+          const editAction = intent.kind === "travel" ? "move.travel_to" : "move.explore_toward";
+          const diag =
+            `solid_terrain_ahead: observed >=${probeResult.observedSolidDepth} blocks of continuous solid rock ` +
+            `along (${ux},${uy},${uz}) with no open cavity behind it ` +
+            `(remaining horiz=${remainingHoriz}m, dy=${remainingDy}); ` +
+            `${editAction} editAuthorization clears thin obstacles (<=${THIN_BARRIER_MAX_DEPTH} blocks) ` +
+            `or bridges gaps; continuous rock excavation is outside ${editAction} scope (block.excavate)`;
+          state.diagnostics.push(diag);
+          if (
+            state.lastEditDiagnostic === null ||
+            (!hasActionFailure && !isHighSignalEditDiagnostic(state.lastEditDiagnostic))
+          ) {
+            state.lastEditDiagnostic = diag;
+          }
+          continue;
+        }
+      }
       const outcome = await attemptAuthorizedLocalEdit({
         body,
         snapshot: activeSnapshot,
@@ -6495,10 +8396,14 @@ export function createMinecraftNavigation(
         boundary,
         mode,
         ascendingTarget,
+        descendingTarget,
+        allowStepDown,
         allowPillarStep: ascendingTarget && auth.place,
         auth: editAuth,
         restoresEntryTool: restoresEntryTool || mainInventoryTool,
         remainingEdits: effectiveEdits,
+        remainingDelegatedDistance,
+        protectedFootholds: state.descentTrail.map((entry) => entry.support),
         signal,
       });
 
@@ -6517,6 +8422,25 @@ export function createMinecraftNavigation(
       }
       if (outcome.applied) {
         state.lastEditDiagnostic = null;
+        if (
+          landingFeetSolid &&
+          outcome.actions.some(
+            (action) => action.actionType === "mine_cell" && action.status === "completed"
+          )
+        ) {
+          state.consecutiveSolidRockDigSteps += 1;
+        }
+        // Track the vertical history of successful local edits. `activeFeet`
+        // is the stance the edit was dispatched from, after any centering. A
+        // zero-dy edit leaves the last non-zero sign intact so a `+1 -> 0 ->
+        // -1` sequence is still treated as a reversal.
+        const editStepDy = ty - Math.floor(activeFeet.y);
+        state.descentTrail = recordDescentStep(
+          state.descentTrail,
+          activeFeet,
+          editStepDy
+        );
+        state.previousStepDy = nextPreviousStepDy(state.previousStepDy, editStepDy);
       } else if (outcome.diagnostic !== null) {
         state.diagnostics.push(outcome.diagnostic);
         const isActionFailure = outcome.actions.length > 0;
@@ -6562,7 +8486,148 @@ export function createMinecraftNavigation(
         if (effectiveEdits === 0) break;
       }
     }
+    if (
+      budgetStop === undefined &&
+      intent.kind === "travel" &&
+      travelTargetPoint!.y > Math.floor(activeFeet.y) + 1 &&
+      typeof body.readBlocks === "function"
+    ) {
+      const reconnect = findLocalPillarReconnect({
+        readBlocks: body.readBlocks.bind(body),
+        feet: activeFeet,
+        target: travelTargetPoint!,
+      });
+      if (reconnect !== null) {
+        const { pillarColumn, ledge, rise, pillarsNeeded, walkPath } = reconnect;
+        const reconnectKey = `pillar-reconnect:${pillarColumn.x},${pillarColumn.y},${pillarColumn.z}->${ledge.x},${ledge.y},${ledge.z}`;
+        const remainingEditCap = auth.maxEdits - state.editsUsed;
+        const remainingActions = state.limits.maxActions - state.used.actions;
+        const pillarCenter = vec(pillarColumn.x + 0.5, activeFeet.y, pillarColumn.z + 0.5);
+        const needsWalk = walkPath.length > 0 || horizontalDistance(activeFeet, pillarCenter) > 0.25;
+        const walkAllowed = !needsWalk || intent.allowedModes.includes("walk");
+        const inv = inventoryCounts(activeSnapshot);
+        const pillarItem = auth.place
+          ? auth.bridgeItems.find((name) => (inv?.get(name) ?? 0) >= pillarsNeeded)
+          : undefined;
+        const canExecuteReconnect =
+          !state.triedEditKeys.has(reconnectKey) &&
+          auth.place &&
+          pillarItem !== undefined &&
+          typeof body.actions.pillarStep === "function" &&
+          walkAllowed &&
+          remainingEditCap >= pillarsNeeded &&
+          remainingActions >= pillarsNeeded + (needsWalk ? 1 : 0) &&
+          (!needsWalk || state.used.segments < state.limits.maxSegments);
+
+        if (canExecuteReconnect) {
+          state.triedEditKeys.add(reconnectKey);
+          let readyToPillar = true;
+          if (needsWalk) {
+            const waypoints = walkPath.length > 0
+              ? walkPath.map((cell) => vec(cell.x + 0.5, activeFeet.y, cell.z + 0.5))
+              : [pillarCenter];
+            const walkPlan: SegmentPlan = Object.freeze({
+              kind: "walk",
+              direction: null,
+              cells: waypoints.length,
+              delta: vec(pillarCenter.x - activeFeet.x, 0, pillarCenter.z - activeFeet.z),
+              expectedTo: pillarCenter,
+              transitions: Object.freeze([]),
+              waypoints: Object.freeze(waypoints),
+            });
+            const walkExec = await executePlan(state, walkPlan, activeFeet, signal, intent);
+            if (walkExec === null) {
+              state.triedEditKeys.delete(reconnectKey);
+              return true;
+            }
+            throwIfFatalCenteringStop(walkExec.stopReason);
+            const measure = walkExec.measure;
+            if (
+              measure?.feet == null ||
+              measure.onGround !== true ||
+              Math.floor(measure.feet.x) !== pillarColumn.x ||
+              Math.floor(measure.feet.y) !== pillarColumn.y ||
+              Math.floor(measure.feet.z) !== pillarColumn.z
+            ) {
+              readyToPillar = false;
+            } else {
+              state.lastMeasure = measure;
+              activeFeet = measure.feet;
+            }
+          }
+          if (readyToPillar) {
+            const placedCells: MinecraftBlockPosition[] = [];
+            let pillarFailed = false;
+            for (let step = 0; step < pillarsNeeded; step += 1) {
+              assertDispatchAllowed(state, signal);
+              if (state.limits.maxActions - state.used.actions <= 0) {
+                throw new NavigationStop("budget", "maxActions");
+              }
+              const beforeY = Math.floor(activeFeet.y);
+              const receipt = await body.actions.pillarStep!({
+                item: pillarItem,
+                ...(signal === undefined ? {} : { signal }),
+              });
+              state.actions.push(receipt);
+              charge(state, { actions: 1 });
+              lockUnresolved(receipt);
+              if (typeof spatial.ingestActionResult === "function") {
+                await spatial.ingestActionResult(receipt);
+              }
+              if (receipt.status !== "completed") {
+                const diag = `authorized pillarStep failed at (${pillarColumn.x},${beforeY},${pillarColumn.z}): ${receipt.summary || receipt.stopReason || receipt.status}`;
+                state.diagnostics.push(diag);
+                state.lastEditDiagnostic = diag;
+                pillarFailed = true;
+                break;
+              }
+              state.editsUsed += 1;
+              placedCells.push({ x: pillarColumn.x, y: beforeY, z: pillarColumn.z });
+              activeFeet = vec(pillarColumn.x + 0.5, beforeY + 1, pillarColumn.z + 0.5);
+            }
+            if (placedCells.length > 0) {
+              if (!pillarFailed) state.lastEditDiagnostic = null;
+              state.consecutiveSolidRockDigSteps = 0;
+              state.descentTrail = [];
+              state.previousStepDy = 1;
+              const refreshCells: MinecraftBlockPosition[] = [
+                ...placedCells,
+                { x: pillarColumn.x, y: pillarColumn.y + placedCells.length, z: pillarColumn.z },
+                { x: pillarColumn.x, y: pillarColumn.y + placedCells.length + 1, z: pillarColumn.z },
+                { x: ledge.x, y: ledge.y - 1, z: ledge.z },
+                ledge,
+                { x: ledge.x, y: ledge.y + 1, z: ledge.z },
+              ];
+              const sampleCells = [...new Map(refreshCells.map((cell) => [`${cell.x},${cell.y},${cell.z}`, cell])).values()].slice(0, 16);
+              try {
+                const fresh = body.captureSnapshot({ sampleCells });
+                await ingest(state, fresh);
+              } catch (error) {
+                state.diagnostics.push(`post-edit snapshot refresh failed: ${String(error)}`);
+              }
+              discardRoute(state);
+              assertScopeAndSignal(state, signal);
+              return true;
+            }
+          }
+        } else if (!state.triedEditKeys.has(reconnectKey)) {
+          const diag =
+            `open_passage_overhead: reachable vertical opening at (${pillarColumn.x},${pillarColumn.y},${pillarColumn.z}) ` +
+            `connects to open upper passage at (${ledge.x},${ledge.y},${ledge.z}) ` +
+            `(+${rise}Y; needs ${pillarsNeeded} pillar block(s))`;
+          state.diagnostics.push(diag);
+          state.lastEditDiagnostic = diag;
+        }
+      }
+    }
     if (budgetStop !== undefined) throw new NavigationStop("budget", budgetStop);
+    if (
+      ranked.length === 0 &&
+      state.lastEditDiagnostic === null &&
+      priorEditDiagnostic !== null
+    ) {
+      state.lastEditDiagnostic = priorEditDiagnostic;
+    }
     return false;
   }
 
@@ -6692,6 +8757,124 @@ export function createMinecraftNavigation(
     return changed > 0 || (refreshBoundary && accepted > 0);
   }
 
+  /**
+   * World-floor Y used to prove that a drop has no observed support before
+   * the dimension bottom. The End and Nether have no walkable floor below the
+   * island/terrain height, so reaching this Y with no support is void edge.
+   */
+  function dimensionFloorY(dimension: string): number {
+    const bare = dimension.replace(/^minecraft:/, "").trim().toLowerCase();
+    return bare === "overworld" ? -64 : 0;
+  }
+
+  /** Reads observed block names for a bounded cell set without side effects. */
+  function readObservedBlockNames(
+    bodyPort: MinecraftNavigationBody,
+    cells: readonly MinecraftNavigationVec3[]
+  ): Map<string, string> {
+    const names = new Map<string, string>();
+    for (let offset = 0; offset < cells.length; offset += 16) {
+      const slice = cells.slice(offset, offset + 16);
+      let snapshot: MinecraftObservationSnapshot;
+      try {
+        snapshot = bodyPort.captureSnapshot({ sampleCells: slice });
+      } catch {
+        return names;
+      }
+      for (const observation of snapshot.observations) {
+        if (observation.status !== "observed" || observation.subject.kind !== "block") continue;
+        const position = observation.subject.position;
+        if (!slice.some(cell =>
+          cell.x === position.x && cell.y === position.y && cell.z === position.z
+        )) continue;
+        const sample = blockStateOfSample(observation, position);
+        if (sample !== null) names.set(formatCell(position), sample.state.name);
+      }
+    }
+    return names;
+  }
+
+  /**
+   * Distinguishes a steep observed drop / void edge from an ordinary
+   * unobserved frontier. Reads only the columns straight ahead and beside the
+   * frozen bearing; it never moves, edits or changes the destination.
+   */
+  function exploreVoidEdgeDetail(
+    state: RunState,
+    intent: FrozenExploreIntent,
+    feet: MinecraftNavigationVec3
+  ): string | null {
+    const stepX = intent.bearing.x > 0.35 ? 1 : intent.bearing.x < -0.35 ? -1 : 0;
+    const stepZ = intent.bearing.z > 0.35 ? 1 : intent.bearing.z < -0.35 ? -1 : 0;
+    if (stepX === 0 && stepZ === 0) return null;
+    const bx = Math.floor(feet.x);
+    const by = Math.floor(feet.y);
+    const bz = Math.floor(feet.z);
+    const dimension = state.scope?.dimension ?? body.readEnvironmentIdentity().dimension;
+    const minY = dimensionFloorY(dimension);
+    const lateralX = stepZ;
+    const lateralZ = -stepX;
+    const center = { x: bx + stepX, z: bz + stepZ };
+    const columns = [
+      { x: center.x, z: center.z, deep: true },
+      { x: center.x + lateralX, z: center.z + lateralZ, deep: false },
+      { x: center.x - lateralX, z: center.z - lateralZ, deep: false },
+    ];
+    // First read: body-level openness plus the next four cells down in each
+    // column. Eighteen cells total, read in bounded capture chunks of 16.
+    const cells: MinecraftNavigationVec3[] = [];
+    for (const column of columns) {
+      cells.push({ x: column.x, y: by + 1, z: column.z });
+      cells.push({ x: column.x, y: by, z: column.z });
+      for (let depth = 1; depth <= CLIFF_DROP_DEPTH; depth += 1) {
+        cells.push({ x: column.x, y: by - depth, z: column.z });
+      }
+    }
+    const names = readObservedBlockNames(body, cells);
+    const isAirName = (name: string): boolean => AIR_BLOCKS.has(name.replace(/^minecraft:/, ""));
+    const depthName = (column: { x: number; z: number }, depth: number): string | undefined =>
+      names.get(formatCell({ x: column.x, y: by - depth, z: column.z }));
+    for (const column of columns) {
+      const feetName = names.get(formatCell({ x: column.x, y: by, z: column.z }));
+      const headName = names.get(formatCell({ x: column.x, y: by + 1, z: column.z }));
+      // The edge must be observed open at the body's own level.
+      if (feetName === undefined || headName === undefined ||
+          !isAirName(feetName) || !isAirName(headName)) continue;
+      let consecutiveAir = 0;
+      let sawSupport = false;
+      let sawUnobservedAboveFloor = false;
+      let reachedFloorWithObservedAir = false;
+      for (let depth = 1; depth <= CLIFF_DROP_DEPTH; depth += 1) {
+        const y = by - depth;
+        if (y < minY) {
+          reachedFloorWithObservedAir = true;
+          break;
+        }
+        const name = depthName(column, depth);
+        if (name === undefined) {
+          sawUnobservedAboveFloor = true;
+          break;
+        }
+        if (!isAirName(name)) {
+          sawSupport = true;
+          break;
+        }
+        consecutiveAir += 1;
+      }
+      if (!sawSupport && consecutiveAir >= CLIFF_DROP_DEPTH) {
+        return `void_edge: cliffDrop>=${CLIFF_DROP_DEPTH} below (${column.x},${by - 1},${column.z}) with no observed support`;
+      }
+      // Outside the overworld, reaching the dimension floor with every cell
+      // down to minY observed air (no unobserved gap) proves a void edge.
+      if (!column.deep || sawSupport || sawUnobservedAboveFloor ||
+          dimension.replace(/^minecraft:/, "") === "overworld") continue;
+      if (reachedFloorWithObservedAir) {
+        return `void_edge: no observed support from (${column.x},${by - 1},${column.z}) down to dimension floor y=${minY}`;
+      }
+    }
+    return null;
+  }
+
   async function handleExploreNoPath(
     state: RunState,
     intent: FrozenExploreIntent,
@@ -6701,6 +8884,8 @@ export function createMinecraftNavigation(
     const stop = searchStatus === "NO_PATH_IN_MEMORY"
       ? { status: "blocked", reason: "no_path_geometry" }
       : { status: "insufficient_evidence", reason: "unknown_boundary" };
+    // A stop policy means "do not resolve the unknown frontier", so it also
+    // suppresses the extra void-edge reads.
     if (intent.frontierPolicy === "stop") {
       return stop;
     }
@@ -6710,6 +8895,20 @@ export function createMinecraftNavigation(
     const feet = state.lastMeasure?.feet;
     if (feet === null || feet === undefined) {
       return { status: "unavailable", reason: "measure_unavailable" };
+    }
+    if (searchStatus === "INSUFFICIENT_EVIDENCE") {
+      const remainingReads = state.limits.maxSurfaceReads - state.used.surfaceReads;
+      // The probe is 18 cells; skip it when it cannot fit the budget.
+      if (remainingReads >= 18) {
+        charge(state, { surfaceReads: 18 });
+        const voidDetail = exploreVoidEdgeDetail(state, intent, feet);
+        if (voidDetail !== null) {
+          state.lastStopDetail = state.lastStopDetail !== null && state.lastStopDetail.length > 0
+            ? truncateDetail(`${voidDetail}; ${state.lastStopDetail}`)
+            : voidDetail;
+          return { status: "blocked", reason: "no_path_geometry" };
+        }
+      }
     }
     const result: MinecraftRouteFrontierResult = await spatial.probeRouteFrontier({
       dim: state.scope?.dimension ?? body.readEnvironmentIdentity().dimension,
@@ -7074,6 +9273,7 @@ export function createMinecraftNavigation(
     let status: MinecraftExploreStatus = "FAILED";
     let stopReason = "failed";
     let continuationScopeMismatch = false;
+    let finalSnapshot: MinecraftObservationSnapshot | undefined;
     try {
       try {
         const frozen = freezeScope();
@@ -7126,7 +9326,7 @@ export function createMinecraftNavigation(
         }
       }
       if (status !== "EXPLORED" && status !== "UNAVAILABLE" && status !== "BUSY") {
-        refreshLastMeasure(state);
+        finalSnapshot = refreshLastMeasure(state);
       }
     } finally {
       request.signal?.removeEventListener("abort", externalAbort);
@@ -7149,7 +9349,11 @@ export function createMinecraftNavigation(
       state.diagnostics.push(`wall openings evidence unavailable: ${String(error)}`);
       return undefined;
     });
-    return buildExplore(resolvedIntent, state, status, stopReason, relay, await cliffDropNote(state, resolvedIntent, status), openings);
+    const doorway = await nearbyDoorway(state, resolvedIntent, status, finalSnapshot).catch((error: unknown) => {
+      state.diagnostics.push(`doorway evidence unavailable: ${String(error)}`);
+      return undefined;
+    });
+    return buildExplore(resolvedIntent, state, status, stopReason, relay, await cliffDropNote(state, resolvedIntent, status), openings, doorway);
   }
 
   return Object.freeze({

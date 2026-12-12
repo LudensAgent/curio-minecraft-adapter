@@ -185,7 +185,7 @@ const ARMOR_VALUES_AND_MITIGATION = `## armor-values-and-mitigation | 护甲数�
 const ORE_ADDITIONS = `
 ## additional-ore-distributions | 其他矿物分布与深层参数
 
-以下同样是 Java 1.20.1 的生成参数，不是当前世界实测：钻石（\`diamond_ore\` / \`deepslate_diamond_ore\`）生成范围为 Y=-64~16，呈三角形分布且越深越密，峰值在 Y=-59~-53 附近的深板岩层（Y=0 以下主要为深板岩），远高于 Y=5~16 的浅层石头带，Y=-54 及以下常出现岩浆湖，Y=-60 以下基岩占比快速上升；红石在 Y=-64~15，Y=-32 以下有一批随深度增加；青金石在 Y=-64~64，最多接近 Y=0；铜在 Y=-16~112，分布偏向 Y=48，溶洞中的矿团较大；绿宝石只在山地生物群系生成，Y=-16 以上。高度分布描述生成概率，不保证某个区块或坐标存在矿石。
+以下同样是 Java 1.20.1 的生成参数，不是当前世界实测：Java 1.20.1 主世界高度范围为 Y=-64~319（区别于 1.17 及更早版本的 Y=0~255），Y=0 以下主要为深板岩（\`deepslate\`），Y=-64 为基岩底界，Y=-60 以下基岩占比快速上升。钻石（\`diamond_ore\` / \`deepslate_diamond_ore\`）生成范围为 Y=-64~16，呈三角形分布且越深越密，峰值在 Y=-59~-53 附近的深板岩层，远高于 Y=5~16 的浅层石头带；深层洞穴熔岩含水层的液面位于 Y=-54（熔岩源填满 Y=-55 至洞底/基岩，详见[熔岩生成分布、含水层与流体机制](knowledge:lava-generation-and-mechanics)）。红石在 Y=-64~15，Y=-32 以下有一批随深度增加；青金石在 Y=-64~64，最多接近 Y=0；铜在 Y=-16~112，分布偏向 Y=48，溶洞中的矿团较大；绿宝石只在山地生物群系生成，Y=-16 以上。高度分布描述生成概率，不保证某个区块或坐标存在矿石。
 
 来源：[Java 1.18 矿层说明](https://feedback.minecraft.net/hc/en-us/articles/4415128577293-Minecraft-Java-Edition-1-18)；旧模块 \`src/knowledge/ore-layers.ts\`（MinecraftLLM@${SOURCE_REVISION}）。
 
@@ -243,7 +243,10 @@ function renderAsset({ file, metadata, body }) {
 
   let mechanism = body.trim();
   if (metadata.id === "elytra-flight") mechanism = normalizeElytra(mechanism);
-  if (metadata.id === "ore-distribution-and-search") mechanism = `${mechanism}\n${ORE_ADDITIONS.trim()}`;
+  if (metadata.id === "ore-distribution-and-search") {
+    aliases.push("岩浆", "熔岩", "岩浆湖", "熔岩湖", "熔岩含水层", "lava", "深板岩", "deepslate", "1.20.1");
+    mechanism = `${mechanism}\n${ORE_ADDITIONS.trim()}`;
+  }
 
   const sourceLines = sources.map((source) => {
     if (typeof source.url !== "string" || typeof source.title !== "string") {
@@ -290,9 +293,24 @@ function renderAsset({ file, metadata, body }) {
       "- Minecraft Wiki: Item durability — https://minecraft.wiki/w/Item_durability"
     );
   }
+  if (metadata.id === "obsidian-and-portal-building") {
+    aliases.push("岩浆湖", "熔岩湖", "熔岩含水层", "lava pool", "lava lake");
+    mechanism = overlaySection(
+      mechanism,
+      "## harvesting-or-casting | 黑曜石下界门、钻石镐采收与水熔岩反应",
+      (section) =>
+        `${section}\n\n原版 Java 1.20.1 主世界自然熔岩的生成分布（包括深层熔岩含水层液面 \`Y=-54\` 与池体 \`Y=-55..-64\`、地表/地下独立熔岩湖及熔岩泉）见[熔岩生成分布、含水层与流体机制](knowledge:lava-generation-and-mechanics)。`
+    );
+  }
   if (metadata.id === "water-and-fluids") {
-    aliases.push("无限水", "孤立水源", "水渠", "水槽", "池塘", "河流", "infinite water");
+    aliases.push("无限水", "孤立水源", "水渠", "水槽", "池塘", "河流", "infinite water", "岩浆湖", "熔岩湖");
     mechanism = overlaySection(mechanism, "## source-and-flow | 水源与流水", () => WATER_SOURCE_AND_FLOW);
+    mechanism = overlaySection(
+      mechanism,
+      "## fluid-reactions | 水与熔岩的反应",
+      (section) =>
+        `${section}\n\n原版 Java 1.20.1 的熔岩生成高度（深层熔岩含水层液面 \`Y=-54\`、池体 \`Y=-55..-64\`）、流动性与 \`lavaSourceConversion\` 规则见[熔岩生成分布、含水层与流体机制](knowledge:lava-generation-and-mechanics)。`
+    );
   }
   if (metadata.id === "ender-pearls-and-eyes") {
     aliases.push(...PIGLIN_BARTER_ALIASES, "猪灵交换");
@@ -384,14 +402,64 @@ function renderAsset({ file, metadata, body }) {
 
 const HAND_AUTHORED_ASSETS = [
   {
+    assetId: "block-physics-and-building",
+    file: "block-physics-and-building.md",
+    title: "方块物理、重力与建造边界（Java 1.20.1）",
+  },
+  {
+    assetId: "day-night-and-weather",
+    file: "day-night-and-weather.md",
+    title: "昼夜时间刻度与天气机制（Java 1.20.1）",
+  },
+  {
+    assetId: "enchantments-catalog",
+    file: "enchantments-catalog.md",
+    title: "附魔效果、最高等级与互斥关系（Java 1.20.1）",
+  },
+  {
     assetId: "food-and-hunger-values",
     file: "food-and-hunger-values.md",
     title: "食物恢复值与饥饿机制",
   },
   {
+    assetId: "lava-generation-and-mechanics",
+    file: "lava-generation-and-mechanics.md",
+    title: "熔岩生成分布、含水层与流体机制（Java 1.20.1）",
+  },
+  {
+    assetId: "lighting-and-mob-proofing",
+    file: "lighting-and-mob-proofing.md",
+    title: "光照、防刷怪规则与细雪冻伤（Java 1.20.1）",
+  },
+  {
+    assetId: "netherite-and-smithing",
+    file: "netherite-and-smithing.md",
+    title: "下界合金与 1.20.1 锻造台升级机制",
+  },
+  {
+    assetId: "overworld-biomes-mobs-and-food",
+    file: "overworld-biomes-mobs-and-food.md",
+    title: "主世界群系生物分布、食物来源与线/钓鱼条件",
+  },
+  {
+    assetId: "overworld-hostile-mobs",
+    file: "overworld-hostile-mobs.md",
+    title: "主世界常见敌对生物机制（Java 1.20.1）",
+  },
+  {
+    assetId: "overworld-structures",
+    file: "overworld-structures.md",
+    title: "主世界常见结构与战利品特征（Java 1.20.1）",
+  },
+  {
     assetId: "smelting-and-fuel-values",
     file: "smelting-and-fuel-values.md",
     title: "冶炼产物与燃料燃烧值",
+  },
+  {
+    assetId: "utility-blocks-and-containers",
+    file: "utility-blocks-and-containers.md",
+    title: "常用功能方块、容器与工具设施（Java 1.20.1）",
   },
 ];
 

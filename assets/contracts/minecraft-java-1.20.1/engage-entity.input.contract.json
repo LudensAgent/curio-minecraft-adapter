@@ -8,11 +8,11 @@
     "fields": {
       "entityId": {
         "type": "string",
-        "description": "non-negative integer or minecraft:entity:<id> explicitly chosen by the Agent"
+        "description": "non-negative integer or minecraft:entity:<id> explicitly chosen by the Agent; single-target form, mutually exclusive with targets"
       },
       "expectedName": {
         "type": "string",
-        "description": "optional entity name check (e.g. skeleton, zombie)"
+        "description": "optional entity name check (e.g. skeleton, zombie); single-target only"
       },
       "tool": {
         "type": "object",
@@ -33,38 +33,78 @@
           "inventorySlot"
         ]
       },
+      "useOffHandShield": {
+        "type": "boolean",
+        "description": "Agent-authorized slot 45 off-hand shield guard after weapon equip: approach, reacquisition, >=350ms post-strike recovery (clears ~250ms warmup). Lowers on exit unless raised on entry. Default false."
+      },
       "maxSwings": {
         "type": "number",
         "integer": true,
         "minimum": 1,
-        "maximum": 12,
-        "description": "maximum melee swings before returning control (default 4)"
+        "maximum": 32,
+        "description": "maximum total melee swings before returning control (default 4): 1-12 for entityId, 1-32 for targets"
       },
       "maxDurationMs": {
         "type": "number",
         "integer": true,
         "minimum": 1000,
-        "maximum": 15000,
-        "description": "maximum total engagement duration in ms (default 8000)"
+        "maximum": 30000,
+        "description": "maximum total engagement duration in ms (default 8000): 1000-15000 for entityId, 1000-30000 for targets"
+      },
+      "targets": {
+        "type": "array",
+        "maxItems": 8,
+        "description": "Ordered targets (1-8) explicitly chosen by the Agent; mutually exclusive with entityId. Each target specifies its own entityId, optional expectedName and optional maxSwings.",
+        "items": {
+          "type": "object",
+          "fields": {
+            "entityId": {
+              "type": "string",
+              "description": "non-negative integer or minecraft:entity:<id> explicitly chosen by the Agent"
+            },
+            "expectedName": {
+              "type": "string",
+              "description": "optional entity name check for this target (e.g. skeleton, zombie)"
+            },
+            "maxSwings": {
+              "type": "number",
+              "integer": true,
+              "minimum": 1,
+              "maximum": 12,
+              "description": "maximum melee swings for this target (default 4)"
+            }
+          },
+          "optional": [
+            "expectedName",
+            "maxSwings"
+          ]
+        }
+      },
+      "onTargetUnavailable": {
+        "type": "string",
+        "enum": [
+          "stop",
+          "skip"
+        ],
+        "description": "multi-target policy for an unavailable target (not currently observed or name mismatch): stop the sequence or skip it (default skip)"
       },
       "minHealth": {
         "type": "number",
         "minimum": 0,
         "maximum": 19,
         "description": "optional Agent-chosen early-stop health floor"
-      },
-      "useOffHandShield": {
-        "type": "boolean",
-        "description": "Agent-authorized slot 45 off-hand shield guard after weapon equip: approach, reacquisition, >=350ms post-strike recovery (clears ~250ms warmup). Lowers on exit unless raised on entry. Default false."
       }
     },
     "optional": [
+      "entityId",
       "expectedName",
       "tool",
+      "useOffHandShield",
       "maxSwings",
       "maxDurationMs",
-      "minHealth",
-      "useOffHandShield"
+      "targets",
+      "onTargetUnavailable",
+      "minHealth"
     ]
   },
   "output": {

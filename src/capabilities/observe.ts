@@ -314,6 +314,114 @@ export function usableInventoryCapacityFor(
   return Object.freeze({ emptyUsable, hasPartialStack });
 }
 
+export interface PlainDurableToolCandidate {
+  readonly slot: number;
+  readonly remainingDurability: number;
+  readonly maxDurability: number;
+}
+
+/**
+ * Resolves all player-inventory copies (`slots 9..44`) of `itemName` when EVERY
+ * matching copy is a plain, unenchanted, unnamed durable tool with observed
+ * durability, ordered from lowest positive remaining durability first (hotbar
+ * tie-break, then slot ascending).
+ *
+ * Returns `null` (fail closed) whenever the inventory is unreadable or any
+ * matching stack is enchanted, custom-named, potion-tagged, or lacks observed
+ * durability so callers fall back to strict `inventory_slot_required`.
+ */
+export function resolvePlainDurableToolSlots(
+  snapshot: MinecraftObservationSnapshot,
+  itemName: string
+): readonly PlainDurableToolCandidate[] | null {
+  const readable = observationOf(snapshot, "inventory.empty_slots");
+  if (readable === null || readable.status !== "observed") return null;
+  const candidates: PlainDurableToolCandidate[] = [];
+  for (const observation of snapshot.observations) {
+    const match = /^inventory\.slot\.(\d+)$/.exec(observation.key);
+    if (match === null) continue;
+    const slot = Number(match[1]);
+    if (slot < 9 || slot > 44) continue;
+    if (
+      observation.status !== "observed" ||
+      observation.value?.type !== "json" ||
+      observation.value.schemaId !== "minecraft.inventory_slot.v1"
+    ) {
+      continue;
+    }
+    const raw = observation.value.value;
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const record = raw as Record<string, unknown>;
+    if (record.name !== itemName) continue;
+    if (typeof record.count !== "number" || record.count <= 0) continue;
+    if (
+      (typeof record.enchanted === "number" && record.enchanted > 0) ||
+      (typeof record.customName === "string" && record.customName.length > 0) ||
+      (typeof record.potion === "string" && record.potion.length > 0)
+    ) {
+      return null;
+    }
+    const maxDurability =
+      typeof record.maxDurability === "number" &&
+      Number.isFinite(record.maxDurability) &&
+      record.maxDurability > 0
+        ? record.maxDurability
+        : null;
+    const durabilityUsed =
+      typeof record.durabilityUsed === "number" &&
+      Number.isFinite(record.durabilityUsed) &&
+      record.durabilityUsed >= 0
+        ? record.durabilityUsed
+        : null;
+    if (maxDurability === null || durabilityUsed === null) {
+      return null;
+    }
+    const remainingDurability = Math.max(0, maxDurability - durabilityUsed);
+    candidates.push(Object.freeze({ slot, remainingDurability, maxDurability }));
+  }
+  candidates.sort((a, b) => {
+    const aLive = a.remainingDurability > 0 ? 0 : 1;
+    const bLive = b.remainingDurability > 0 ? 0 : 1;
+    if (aLive !== bLive) return aLive - bLive;
+    if (a.remainingDurability !== b.remainingDurability) {
+      return a.remainingDurability - b.remainingDurability;
+    }
+    const aHotbar = a.slot >= 36 && a.slot <= 44 ? 0 : 1;
+    const bHotbar = b.slot >= 36 && b.slot <= 44 ? 0 : 1;
+    if (aHotbar !== bHotbar) return aHotbar - bHotbar;
+    return a.slot - b.slot;
+  });
+  return Object.freeze(candidates);
+}
+
+/**
+ * Purely factual note surfaced when the caller explicitly pinned a higher-durability
+ * plain tool slot while lower-durability plain copies of the exact same item remain
+ * in inventory. Never auto-switches away from the caller's pinned slot.
+ */
+export function formatLowerDurabilityPlainToolsFact(
+  snapshot: MinecraftObservationSnapshot,
+  itemName: string,
+  pinnedSlot: number
+): string | null {
+  const candidates = resolvePlainDurableToolSlots(snapshot, itemName);
+  if (candidates === null || candidates.length < 2) return null;
+  const pinned = candidates.find((candidate) => candidate.slot === pinnedSlot);
+  if (pinned === undefined) return null;
+  const lower = candidates.filter(
+    (candidate) =>
+      candidate.slot !== pinnedSlot &&
+      candidate.remainingDurability > 0 &&
+      candidate.remainingDurability < pinned.remainingDurability
+  );
+  if (lower.length === 0) return null;
+  const listed = lower
+    .slice(0, 3)
+    .map((c) => `s${c.slot} ${c.remainingDurability}/${c.maxDurability}`)
+    .join(", ");
+  return `lower-durability plain ${itemName} carried (${listed}); omitting inventorySlot in tool: { item: "${itemName}" } consumes lowest-durability plain copies first and rolls over on breakage`;
+}
+
 export interface MinecraftInventorySlotView {
   readonly known: boolean;
   readonly item: { readonly name: string; readonly count: number } | null;
@@ -358,6 +466,7 @@ export interface MinecraftEntityView {
   readonly distance: number | null;
   readonly observedAt: number;
   readonly item: { readonly name: string; readonly count: number } | null;
+  readonly uuid?: string;
   readonly barrier?: MinecraftEntityPathBarrier;
   readonly baby?: boolean;
   readonly offHandItem?: string;
@@ -373,6 +482,7 @@ export function entityViews(
       type: string | null;
       category?: string;
       name: string | null;
+      uuid?: string;
       position: MinecraftCapabilityVec3 | null;
       distance: number | null;
       observedAt: number;
@@ -400,6 +510,7 @@ export function entityViews(
     if (field === "type" && observation.value?.type === "string") entry.type = observation.value.value;
     if (field === "category" && observation.value?.type === "string") entry.category = observation.value.value;
     if (field === "name" && observation.value?.type === "string") entry.name = observation.value.value;
+    if (field === "uuid" && observation.value?.type === "string") entry.uuid = observation.value.value;
     if (field === "baby" && observation.value?.type === "boolean") entry.baby = observation.value.value;
     if (field === "off_hand" && observation.value?.type === "string") entry.offHandItem = observation.value.value;
     if (field === "main_hand" && observation.value?.type === "string") entry.mainHandItem = observation.value.value;

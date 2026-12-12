@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createRequire } from "node:module";
 import test from "node:test";
 
 import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
@@ -1411,7 +1412,7 @@ test("self.status_summary reports the horizontal body footprint across negative 
   await closing;
 });
 
-test("snapshot omits numeric block/sky light observations and light summary fields", async () => {
+test("snapshot emits Overworld light= in self.status_summary without separate numeric light observations or light_around", async () => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });
   await start(adapter, transport);
@@ -1441,7 +1442,7 @@ test("snapshot omits numeric block/sky light observations and light summary fiel
   assert.equal(map.get("self.block_light"), undefined);
   assert.equal(map.get("self.sky_light"), undefined);
   assert.equal(map.get("self.light_level"), undefined);
-  assert.equal(text.includes("light="), false, text);
+  assert.ok(text.includes("light=12/15 (block=12, sky=15, night)"), text);
   assert.equal(text.includes("light_around="), false, text);
 
   const closing = adapter.shutdown();
@@ -2473,7 +2474,7 @@ test("self.status_summary distinguishes stair_up and step_up risers from solid w
 
   const cases = [
     {
-      label: "confined stairs_down E shaft labels rear W riser as stair_up(stone) while keeping N/S walls plain",
+      label: "confined stairs_down E shaft labels rear W riser as ascending_stair(+1y/step,stone) while keeping N/S walls plain",
       blockAt: confinedShaft((x, y, z) => {
         if (z !== 0) return null;
         if (x === -1 && (y === 54 || y === 55)) return "air";
@@ -2481,9 +2482,9 @@ test("self.status_summary distinguishes stair_up and step_up risers from solid w
         return null;
       }),
       expectIncludes: [
-        "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):stair_up(stone)]",
+        "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):ascending_stair(+1y/step,stone)]",
       ],
-      expectExcludes: ["W(-1,53,0):step_up(", "W(-1,53,0):stone"],
+      expectExcludes: ["W(-1,53,0):step_up(", "W(-1,53,0):stair_up(", "W(-1,53,0):stone"],
     },
     {
       label: "confined shaft with single-step ledge (no upper stair tread) labels W as step_up(stone)",
@@ -2496,7 +2497,7 @@ test("self.status_summary distinguishes stair_up and step_up risers from solid w
       expectIncludes: [
         "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):step_up(stone)]",
       ],
-      expectExcludes: ["stair_up("],
+      expectExcludes: ["ascending_stair(", "stair_up("],
     },
     {
       label: "confined shaft with blocked headroom at y+2 keeps W as plain solid stone wall",
@@ -2507,10 +2508,10 @@ test("self.status_summary distinguishes stair_up and step_up risers from solid w
       expectIncludes: [
         "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):stone]",
       ],
-      expectExcludes: ["step_up(", "stair_up("],
+      expectExcludes: ["step_up(", "ascending_stair(", "stair_up("],
     },
     {
-      label: "confined shaft with tall barrier (oak_fence) does not label W as step_up or stair_up",
+      label: "confined shaft with tall barrier (oak_fence) does not label W as step_up or ascending_stair",
       blockAt: confinedShaft((x, y, z) => {
         if (z !== 0) return null;
         if (x === -1 && y === 53) return "oak_fence";
@@ -2521,17 +2522,135 @@ test("self.status_summary distinguishes stair_up and step_up risers from solid w
       expectIncludes: [
         "feet_around=[N(0,53,-1):stone, E(1,53,0):air, S(0,53,1):stone, W(-1,53,0):oak_fence]",
       ],
-      expectExcludes: ["step_up(", "stair_up("],
+      expectExcludes: ["step_up(", "ascending_stair(", "stair_up("],
     },
     {
-      label: "open terrain next to a 2-step ascending staircase labels N as stair_up(cobblestone)",
+      label: "open terrain next to a 2-step ascending staircase labels N as ascending_stair(+1y/step,cobblestone)",
       blockAt: (x: number, y: number, z: number) => {
         if (x === 0 && z === -1 && y === 53) return b("cobblestone", x, y, z);
         if (x === 0 && z === -2 && y === 54) return b("cobblestone", x, y, z);
         return y <= 52 ? b("grass_block", x, y, z) : b("air", x, y, z);
       },
-      expectIncludes: ["N(0,53,-1):stair_up(cobblestone)"],
-      expectExcludes: ["feet_around=", "N(0,53,-1):step_up("],
+      expectIncludes: ["N(0,53,-1):ascending_stair(+1y/step,cobblestone)"],
+      expectExcludes: ["feet_around=", "N(0,53,-1):step_up(", "stair_up("],
+    },
+  ] as const;
+
+  for (const item of cases) {
+    await t.test(item.label, async () => {
+      const transport = createTransport();
+      const adapter = createAdapter(transport, { now: () => NOW });
+      await start(adapter, transport);
+      Object.assign(transport.bots[0], {
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 53, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          onGround: true,
+          eyeHeight: 1.62,
+        },
+        blockAt: (pos: { x: number; y: number; z: number }) =>
+          item.blockAt(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)),
+      });
+      const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+      const text = summary?.type === "string" ? summary.value : "";
+      for (const expected of item.expectIncludes) {
+        assert.equal(text.includes(expected), true, `expected ${expected} in ${text}`);
+      }
+      for (const excluded of item.expectExcludes) {
+        assert.equal(text.includes(excluded), false, `unexpected ${excluded} in ${text}`);
+      }
+      const closing = adapter.shutdown();
+      transport.bots[0].emit("end", "client");
+      await closing;
+    });
+  }
+});
+
+test("self.status_summary labels confined open passages and descending stairs without x-ray peeking", async (t) => {
+  const b = (name: string, x: number, y: number, z: number) => ({
+    name,
+    type: name === "air" ? 0 : 1,
+    position: { x, y, z },
+  });
+  // Confined dead-end tunnel at (0,53,0): solid N/E/W walls, customizable S (+Z) column
+  const confinedDeadEnd = (southOverride: (x: number, y: number, z: number) => string | null | undefined) =>
+    (x: number, y: number, z: number) => {
+      const custom = southOverride(x, y, z);
+      if (custom === null) return null;
+      if (custom !== undefined) return b(custom, x, y, z);
+      if (x === 0 && z === 0 && (y === 53 || y === 54)) return b("air", x, y, z);
+      return b("stone", x, y, z);
+    };
+
+  const cases = [
+    {
+      label: "10-block horizontal tunnel behind player (with wall_torch inside) labels S as open_passage(>=6m)",
+      blockAt: confinedDeadEnd((x, y, z) => {
+        if (x === 0 && z >= 1 && z <= 10) {
+          if (z === 3 && y === 54) return "wall_torch";
+          if (y === 53 || y === 54) return "air";
+        }
+        return undefined;
+      }),
+      expectIncludes: [
+        "feet_around=[N(0,53,-1):stone, E(1,53,0):stone, S(0,53,1):open_passage(>=6m), W(-1,53,0):stone]",
+      ],
+      expectExcludes: ["S(0,53,1):air", "descending_stair("],
+    },
+    {
+      label: "short 3-block level tunnel labels S as open_passage(3m)",
+      blockAt: confinedDeadEnd((x, y, z) => {
+        if (x === 0 && z >= 1 && z <= 3 && (y === 53 || y === 54)) return "air";
+        return undefined;
+      }),
+      expectIncludes: ["S(0,53,1):open_passage(3m)"],
+      expectExcludes: ["open_passage(>=6m)", "S(0,53,1):air"],
+    },
+    {
+      label: "1-block alcove stops at solid wall without x-raying hidden air behind z=2",
+      blockAt: confinedDeadEnd((x, y, z) => {
+        if (x === 0 && (z === 1 || (z >= 3 && z <= 8)) && (y === 53 || y === 54)) return "air";
+        return undefined;
+      }),
+      expectIncludes: ["S(0,53,1):air"],
+      expectExcludes: ["open_passage(", "descending_stair("],
+    },
+    {
+      label: "2-step descending staircase labels S as descending_stair(-1y/step)",
+      blockAt: confinedDeadEnd((x, y, z) => {
+        if (x === 0 && z === 1 && (y === 52 || y === 53 || y === 54)) return "air";
+        if (x === 0 && z === 2 && (y === 51 || y === 52 || y === 53)) return "air";
+        return undefined;
+      }),
+      expectIncludes: [
+        "feet_around=[N(0,53,-1):stone, E(1,53,0):stone, S(0,53,1):descending_stair(-1y/step), W(-1,53,0):stone]",
+      ],
+      expectExcludes: ["open_passage(", "S(0,53,1):air"],
+    },
+    {
+      label: "open tunnel over lava floor does not falsely label S as open_passage",
+      blockAt: confinedDeadEnd((x, y, z) => {
+        if (x === 0 && z >= 1 && z <= 4) {
+          if (y === 53 || y === 54) return "air";
+          if (y === 52) return "lava";
+        }
+        return undefined;
+      }),
+      expectIncludes: ["S(0,53,1):air"],
+      expectExcludes: ["open_passage(", "descending_stair("],
+    },
+    {
+      label: "unloaded cell at step 2 fails closed to plain air without fabricating passage",
+      blockAt: confinedDeadEnd((x, y, z) => {
+        if (x === 0 && z === 1 && (y === 53 || y === 54)) return "air";
+        if (x === 0 && z >= 2) return null;
+        return undefined;
+      }),
+      expectIncludes: ["S(0,53,1):air"],
+      expectExcludes: ["open_passage(", "descending_stair("],
     },
   ] as const;
 
@@ -2734,4 +2853,875 @@ test("high end_crystal on a 5x5 obsidian pillar stays visible from bow-range upw
   // the obsidian rim genuinely blocks every ray to the crystal.
   const occluded = captureFrom(20.5);
   assert.equal(occluded.observations.some(({ key }) => key === "entity.71.position"), false);
+});
+
+test("snapshot exposes conditional-neutral hostility and the carved-pumpkin head slot", async (t) => {
+  const cases = [
+    { label: "screaming enderman", name: "enderman", metadata: { 17: true, 18: false }, head: null, expected: "provoked" },
+    { label: "staring enderman with carved pumpkin", name: "enderman", metadata: { 17: false, 18: true }, head: "carved_pumpkin", expected: "unprovoked" },
+    { label: "attacked aggressive staring enderman with carved pumpkin", name: "enderman", metadata: { 15: 0x04, 17: false, 18: true }, head: "carved_pumpkin", expected: "provoked" },
+    { label: "angry zombified piglin", name: "zombified_piglin", metadata: { 15: 0x04 }, head: null, expected: "provoked" },
+    { label: "calm zombified piglin", name: "zombified_piglin", metadata: { 15: 0 }, head: null, expected: "unprovoked" },
+  ] as const;
+  for (const tc of cases) {
+    await t.test(tc.label, () => {
+      const slots: Array<unknown> = Array.from({ length: 46 }, () => null);
+      if (tc.head !== null) slots[5] = slotItem(tc.head, 1);
+      const snapshot = captureMinecraftSnapshot({
+        bot: {
+          health: 20,
+          food: 20,
+          entity: {
+            id: 1,
+            position: { x: 0.5, y: 64, z: 0.5 },
+            onGround: true,
+            height: 1.8,
+            eyeHeight: 1.62,
+            metadata: [],
+          },
+          entities: {
+            42: {
+              id: 42,
+              name: tc.name,
+              type: "hostile",
+              position: { x: 5.5, y: 64, z: 0.5 },
+              metadata: Object.assign([], tc.metadata),
+            },
+          },
+          inventory: { slots },
+        },
+        capturedAt: NOW,
+        captureId: "conditional-neutral",
+        snapshotSeq: 1,
+        sourceId: "minecraft-mineflayer",
+        sourceEpoch: 1,
+        environmentRevision: REVISION,
+        worldIdentity: SERVER,
+        onlineState: "online",
+        dimension: "overworld",
+        observedGameVersion: "1.20.1",
+        configuredGameVersion: "1.20.1",
+        selfEntityId: 1,
+      });
+      const map = byKey(snapshot);
+      const hostility = map.get("entity.42.hostility");
+      assert.equal(
+        hostility?.value?.type === "enum" ? hostility.value.value : null,
+        tc.expected,
+        tc.label
+      );
+      const head = map.get("self.equipment.head");
+      assert.equal(
+        head?.value?.type === "string" ? head.value.value : null,
+        tc.head ?? "empty",
+        `${tc.label}: head slot`
+      );
+    });
+  }
+});
+
+test("self.status_summary surfaces dusk countdown, respawn distance, and carried mobile spawn items", async () => {
+  const mkSlots = (itemName?: string) => {
+    const slots: Array<unknown> = Array.from({ length: 46 }, () => null);
+    if (itemName !== undefined) slots[9] = slotItem(itemName, 1);
+    return slots;
+  };
+
+  for (const [label, opts, expected, forbidden] of [
+    [
+      "late day shows dusk countdown (<1min) and distant world_spawn without bed",
+      {
+        dimension: "overworld",
+        position: { x: 0, y: 64, z: -180 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 11_400,
+        slots: mkSlots(),
+      },
+      [
+        "time=day(~11400/24000)",
+        "dusk_in=<1min",
+        "world_spawn=(0,64,0) ~180m away (personal respawn unconfirmed)",
+        "bed_carried=no",
+      ],
+      ["respawn=("],
+    ],
+    [
+      "mid-afternoon (~2min to dusk) with confirmed personal respawn and carried bed",
+      {
+        dimension: "overworld",
+        position: { x: 0, y: 64, z: -60 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        personalRespawn: { position: { x: 0, y: 64, z: -10 }, dimension: "overworld" },
+        timeOfDay: 9_800,
+        slots: mkSlots("white_bed"),
+      },
+      [
+        "time=day(~9800/24000)",
+        "dusk_in=~2min",
+        "respawn=(0,64,-10) ~51m away",
+        "bed_carried=yes",
+      ],
+      ["world_spawn="],
+    ],
+    [
+      "morning near home stays quiet with no dusk or respawn noise",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 2_000,
+        slots: mkSlots(),
+      },
+      ["time=day(~2000/24000)"],
+      ["dusk_in=", "world_spawn=", "respawn=", "bed_carried="],
+    ],
+    [
+      "nether never claims overworld world_spawn and reports respawn_anchor when carried",
+      {
+        dimension: "the_nether",
+        position: { x: 200, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 11_500,
+        slots: mkSlots("respawn_anchor"),
+      },
+      ["respawn_anchor_carried=yes"],
+      ["world_spawn=", "dusk_in=", "bed_carried="],
+    ],
+  ] as const) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        entity: { position: opts.position },
+        spawnPoint: opts.spawnPoint,
+        time: { timeOfDay: opts.timeOfDay },
+        inventory: { slots: opts.slots },
+      },
+      capturedAt: NOW,
+      captureId: `expedition-${label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: opts.dimension,
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: 1,
+      personalRespawn: "personalRespawn" in opts ? opts.personalRespawn : null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.equal(status?.type, "string", label);
+    for (const token of expected) {
+      assert.ok(status.value.includes(token), `${label}: missing "${token}" in "${status.value}"`);
+    }
+    for (const token of forbidden) {
+      assert.ok(!status.value.includes(token), `${label}: unexpected "${token}" in "${status.value}"`);
+    }
+  }
+
+  // Adapter messagestr integration: "Respawn point set" records personal respawn and
+  // obstructed/missing message clears it.
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  Object.assign(bot, {
+    health: 20,
+    food: 20,
+    spawnPoint: { x: 0, y: 64, z: 0 },
+    entity: { position: { x: 100, y: 64, z: 0 } },
+    inventory: { slots: mkSlots() },
+  });
+  bot.emit("messagestr", "Respawn point set");
+  Object.assign(bot.entity as Record<string, unknown>, { position: { x: 160, y: 64, z: 0 } });
+  const afterSet = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterSet?.type, "string");
+  assert.ok(afterSet.value.includes("respawn=(100,64,0) ~60m away"), afterSet.value);
+
+  bot.emit("messagestr", "You have no home bed or charged respawn anchor, or it was obstructed");
+  const afterClear = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterClear?.type, "string");
+  assert.ok(afterClear.value.includes("world_spawn=(0,64,0) ~160m away (personal respawn unconfirmed)"), afterClear.value);
+
+  // Reconnect must clear prior connection's personalRespawn (never assume bed survived offline).
+  bot.emit("messagestr", "Respawn point set");
+  Object.assign(bot.entity as Record<string, unknown>, { position: { x: 220, y: 64, z: 0 } });
+  const beforeDisconnect = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(beforeDisconnect?.type, "string");
+  assert.ok(beforeDisconnect.value.includes("respawn=(160,64,0) ~60m away"), beforeDisconnect.value);
+
+  bot.emit("end", "socket_closed");
+  const whileOffline = adapter.captureSnapshot();
+  assert.equal(whileOffline.onlineState, "offline");
+  assert.equal(byKey(whileOffline).get("self.status_summary"), undefined);
+
+  const reconnectedAdapter = createAdapter(transport, { now: () => NOW });
+  const initReconnect = reconnectedAdapter.initialize();
+  const reconnectedBot = transport.bots[1]!;
+  reconnectedBot.emit("spawn");
+  await initReconnect;
+  Object.assign(reconnectedBot, {
+    health: 20,
+    food: 20,
+    spawnPoint: { x: 0, y: 64, z: 0 },
+    entity: { position: { x: 220, y: 64, z: 0 } },
+    inventory: { slots: mkSlots() },
+  });
+  const afterReconnect = byKey(reconnectedAdapter.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterReconnect?.type, "string");
+  assert.ok(afterReconnect.value.includes("world_spawn=(0,64,0) ~220m away (personal respawn unconfirmed)"), afterReconnect.value);
+  assert.ok(!afterReconnect.value.includes("respawn=(160,64,0)"), afterReconnect.value);
+});
+
+test("self.status_summary reports Mineflayer yaw as explicit compass facing and omits it when unreadable", () => {
+  const cases = [
+    { label: "yaw=0 is North (-Z)", yaw: 0, expected: "facing=N(-Z)" },
+    { label: "yaw=+0.099 is still North (-Z)", yaw: 0.099, expected: "facing=N(-Z)" },
+    { label: "yaw=-PI/4 is Northeast (+X,-Z)", yaw: -Math.PI / 4, expected: "facing=NE(+X,-Z)" },
+    { label: "yaw=-PI/2 is East (+X)", yaw: -Math.PI / 2, expected: "facing=E(+X)" },
+    { label: "yaw=-3PI/4 is Southeast (+X,+Z)", yaw: (-3 * Math.PI) / 4, expected: "facing=SE(+X,+Z)" },
+    { label: "yaw=+PI is South (+Z)", yaw: Math.PI, expected: "facing=S(+Z)" },
+    { label: "yaw=-PI is South (+Z)", yaw: -Math.PI, expected: "facing=S(+Z)" },
+    { label: "yaw=+3PI/4 is Southwest (-X,+Z)", yaw: (3 * Math.PI) / 4, expected: "facing=SW(-X,+Z)" },
+    { label: "yaw=+PI/2 is West (-X)", yaw: Math.PI / 2, expected: "facing=W(-X)" },
+    { label: "yaw=+PI/4 is Northwest (-X,-Z)", yaw: Math.PI / 4, expected: "facing=NW(-X,-Z)" },
+    { label: "unnormalized 3PI/2 wraps to East (+X)", yaw: (3 * Math.PI) / 2, expected: "facing=E(+X)" },
+    { label: "missing yaw omits facing", yaw: undefined, expected: null },
+  ] as const;
+
+  for (const tc of cases) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        entity: {
+          position: { x: 10.5, y: 64, z: 20.5 },
+          ...(tc.yaw === undefined ? {} : { yaw: tc.yaw }),
+        },
+      },
+      capturedAt: NOW,
+      captureId: `facing-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: "overworld",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", tc.label);
+    if (tc.expected === null) {
+      assert.equal(status.value.includes("facing="), false, `${tc.label}: ${status.value}`);
+    } else {
+      assert.ok(status.value.includes(tc.expected), `${tc.label}: ${status.value}`);
+    }
+  }
+});
+
+test("self.status_summary reports Overworld local light accurately across time, weather, and direct feet emitters", () => {
+  const cases = [
+    {
+      label: "clear daytime outdoors",
+      time: { timeOfDay: 6000 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=15/15 (block=0, sky=15)",
+    },
+    {
+      label: "clear nighttime outdoors",
+      time: { timeOfDay: 18000 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=4/15 (block=0, sky=15, night)",
+    },
+    {
+      label: "dusk midpoint ramp",
+      time: { timeOfDay: 12500 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=9/15 (block=0, sky=15)",
+    },
+    {
+      label: "dawn midpoint ramp",
+      time: { timeOfDay: 23250 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=9/15 (block=0, sky=15)",
+    },
+    {
+      label: "daytime rain reduces sky light by 1",
+      time: { timeOfDay: 6000 },
+      isRaining: true,
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=14/15 (block=0, sky=15)",
+    },
+    {
+      label: "daytime thunderstorm reduces sky light by 2",
+      time: { timeOfDay: 6000 },
+      isRaining: true,
+      thunderState: 1,
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=13/15 (block=0, sky=15)",
+    },
+    {
+      label: "dark cave or dense canopy in daytime",
+      time: { timeOfDay: 6000 },
+      feetBlock: { name: "air", light: 0, skyLight: 0 },
+      expected: "light=0/15 (block=0, sky=0)",
+    },
+    {
+      label: "dark cave with missing bot.time still knows effective=block when sky=0",
+      time: undefined,
+      feetBlock: { name: "air", light: 0, skyLight: 0 },
+      expected: "light=0/15 (block=0, sky=0)",
+    },
+    {
+      label: "night outdoors lit by nearby torch",
+      time: { timeOfDay: 18000 },
+      feetBlock: { name: "air", light: 11, skyLight: 15 },
+      expected: "light=11/15 (block=11, sky=15, night)",
+    },
+    {
+      label: "boolean isDay=false fallback",
+      time: { isDay: false },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=4/15 (block=0, sky=15, night)",
+    },
+    {
+      label: "boolean isDay=true fallback",
+      time: { isDay: true },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=15/15 (block=0, sky=15)",
+    },
+    {
+      label: "missing bot.time with sky exposure reports sky_exposure honestly",
+      time: undefined,
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=(block=0, sky_exposure=15)",
+    },
+    {
+      label: "partial light with missing blockLight reports ?",
+      time: { timeOfDay: 6000 },
+      feetBlock: { name: "air", skyLight: 15 },
+      expected: "light=(block=?, sky_exposure=15)",
+    },
+    {
+      label: "partial light with missing skyLight reports ?",
+      time: { timeOfDay: 6000 },
+      feetBlock: { name: "air", light: 8 },
+      expected: "light=(block=8, sky_exposure=?)",
+    },
+    {
+      label: "standing on torch overrides stale zero blockLight to 14",
+      time: { timeOfDay: 18000 },
+      feetBlock: { name: "torch", light: 0, skyLight: 0 },
+      expected: "light=14/15 (block=14, sky=0)",
+    },
+    {
+      label: "standing on soul_torch overrides stale zero blockLight to 10",
+      time: { timeOfDay: 18000 },
+      feetBlock: { name: "soul_torch", light: 0, skyLight: 0 },
+      expected: "light=10/15 (block=10, sky=0)",
+    },
+    {
+      label: "standing on lantern overrides stale zero blockLight to 15",
+      time: { timeOfDay: 18000 },
+      feetBlock: { name: "lantern", light: 0, skyLight: 0 },
+      expected: "light=15/15 (block=15, sky=0)",
+    },
+    {
+      label: "standing on redstone_torch overrides stale zero blockLight to 7",
+      time: { timeOfDay: 18000 },
+      feetBlock: { name: "redstone_torch", light: 0, skyLight: 0 },
+      expected: "light=7/15 (block=7, sky=0)",
+    },
+    {
+      label: "out-of-range light values fail closed and omit light=",
+      time: { timeOfDay: 6000 },
+      feetBlock: { name: "air", light: -1, skyLight: 16 },
+      expected: null,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        ...(tc.time === undefined ? {} : { time: tc.time }),
+        ...("isRaining" in tc ? { isRaining: tc.isRaining } : {}),
+        ...("thunderState" in tc ? { thunderState: tc.thunderState } : {}),
+        entity: { position: { x: 10.5, y: 64, z: 20.5 } },
+        blockAt: () => tc.feetBlock,
+      },
+      capturedAt: NOW,
+      captureId: `light-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: "overworld",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", tc.label);
+    if (tc.expected === null) {
+      assert.equal(status.value.includes("light="), false, `${tc.label}: ${status.value}`);
+    } else {
+      assert.ok(status.value.includes(tc.expected), `${tc.label}: ${status.value}`);
+    }
+  }
+});
+
+test("self.status_summary omits light= outside Overworld, on unloaded/unreadable blocks, and never triggers autonomous actions", () => {
+  const cases = [
+    {
+      label: "the_nether omits light= even when block=0, sky=0",
+      dimension: "the_nether",
+      feetBlock: { name: "air", light: 0, skyLight: 0 },
+    },
+    {
+      label: "the_end omits light= even when block=0, sky=0",
+      dimension: "the_end",
+      feetBlock: { name: "air", light: 0, skyLight: 0 },
+    },
+    {
+      label: "unknown dimension omits light=",
+      dimension: "unknown",
+      feetBlock: { name: "air", light: 0, skyLight: 0 },
+    },
+    {
+      label: "unloaded feet block in overworld omits light=",
+      dimension: "overworld",
+      feetBlock: null,
+    },
+    {
+      label: "synthetic feet block without light properties omits light= even for torch",
+      dimension: "overworld",
+      feetBlock: { name: "torch" },
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        time: { timeOfDay: 18000 },
+        entity: { position: { x: 10.5, y: 64, z: 20.5 } },
+        blockAt: () => tc.feetBlock,
+      },
+      capturedAt: NOW,
+      captureId: `light-omit-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: `minecraft-env:1:ready:${tc.dimension}:${SERVER}`,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: tc.dimension,
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", tc.label);
+    assert.equal(status.value.includes("light="), false, `${tc.label}: ${status.value}`);
+  }
+
+  // Negative autonomy check: pitch-black Overworld snapshot with torches in inventory
+  // must stay strictly read-only and never invoke any placement or equip action.
+  let sideEffects = 0;
+  const slots: Array<unknown> = Array.from({ length: 46 }, () => null);
+  slots[36] = slotItem("torch", 8);
+  const darkSnap = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 18000 },
+      entity: { position: { x: 10.5, y: 64, z: 20.5 } },
+      inventory: { slots },
+      blockAt: () => ({ name: "air", light: 0, skyLight: 0 }),
+      equip: () => { sideEffects += 1; },
+      placeBlock: () => { sideEffects += 1; },
+      activateBlock: () => { sideEffects += 1; },
+    } as Record<string, unknown>,
+    capturedAt: NOW,
+    captureId: "light-autonomy-readonly",
+    snapshotSeq: 1,
+    sourceId: "minecraft-mineflayer",
+    sourceEpoch: 1,
+    environmentRevision: REVISION,
+    worldIdentity: SERVER,
+    onlineState: "online",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: null,
+  });
+  const darkStatus = byKey(darkSnap).get("self.status_summary")?.value;
+  assert.ok(darkStatus?.type === "string");
+  assert.ok(darkStatus.value.includes("light=0/15 (block=0, sky=0)"), darkStatus.value);
+  assert.equal(sideEffects, 0);
+});
+
+test("self.status_summary unswaps real prismarine-chunk 1.20.1 loadParsedLight nibbles and fails closed on unloaded light or OOB Y", () => {
+  const require = createRequire(import.meta.url);
+  const ChunkColumn = require("prismarine-chunk")("1.20.1") as new (opts?: { minY?: number; worldHeight?: number }) => {
+    minY: number;
+    sections: unknown[];
+    blockLightSections: unknown[];
+    skyLightSections: unknown[];
+    loadParsedLight: (...args: unknown[]) => void;
+    getBlockLight: (pos: { x: number; y: number; z: number }) => number;
+    getSkyLight: (pos: { x: number; y: number; z: number }) => number;
+  };
+  const setNibble = (buf: Buffer, lx: number, ly: number, lz: number, value: number) => {
+    const idx = (ly << 8) | (lz << 4) | lx;
+    const byteIdx = idx >> 1;
+    if ((idx & 1) === 0) {
+      buf[byteIdx] = (buf[byteIdx]! & 0xf0) | (value & 0x0f);
+    } else {
+      buf[byteIdx] = (buf[byteIdx]! & 0x0f) | ((value & 0x0f) << 4);
+    }
+  };
+
+  // Real 1.20.1 column: minY=-64, worldHeight=384 -> y=64 is section 8 -> light section index 9 (bit 9 = 512).
+  const column = new ChunkColumn({ minY: -64, worldHeight: 384 });
+  const blockBuf = Buffer.alloc(2048);
+  const skyBuf = Buffer.alloc(2048);
+  // Write true light at local (lx=3, ly=0, lz=5), leaving swapped local (lx=13, ly=0, lz=5) at 0.
+  setNibble(blockBuf, 3, 0, 5, 12);
+  setNibble(skyBuf, 3, 0, 5, 9);
+  const maskBit9 = [[0, 1 << 9]];
+  const emptyMask = [[0, 0]];
+  column.loadParsedLight([skyBuf], [blockBuf], maskBit9, maskBit9, emptyMask, emptyMask);
+
+  // Confirm upstream prismarine-chunk bug is actually reproduced by raw getBlockLight/getSkyLight:
+  assert.equal(column.getBlockLight({ x: 3, y: 64, z: 5 }), 0);
+  assert.equal(column.getSkyLight({ x: 3, y: 64, z: 5 }), 0);
+
+  // Test both positive world X (x=3 -> lx=3) and negative world X (x=-13 -> (-13 & 15) = 3).
+  for (const worldX of [3.5, -12.5]) {
+    const expectedCx = Math.floor(worldX) >> 4;
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        time: { timeOfDay: 6000 },
+        entity: { position: { x: worldX, y: 64, z: 5.5 } },
+        blockAt: () => ({ name: "air", light: 0, skyLight: 0 }),
+        world: {
+          getColumn: (cx: number, cz: number) => (cx === expectedCx && cz === 0 ? column : null),
+        },
+      },
+      capturedAt: NOW,
+      captureId: `prismarine-unswap-${worldX}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: "overworld",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string");
+    assert.ok(status.value.includes("light=12/15 (block=12, sky=9)"), `x=${worldX}: ${status.value}`);
+  }
+
+  // Out-of-bounds Y on a real prismarine-chunk column must fail closed (omit light=).
+  const oobSnap = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 6000 },
+      entity: { position: { x: 3.5, y: 330, z: 5.5 } },
+      blockAt: () => ({ name: "air", light: 0, skyLight: 0 }),
+      world: { getColumn: () => column },
+    },
+    capturedAt: NOW,
+    captureId: "prismarine-oob-y",
+    snapshotSeq: 1,
+    sourceId: "minecraft-mineflayer",
+    sourceEpoch: 1,
+    environmentRevision: REVISION,
+    worldIdentity: SERVER,
+    onlineState: "online",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: null,
+  });
+  const oobStatus = byKey(oobSnap).get("self.status_summary")?.value;
+  assert.ok(oobStatus?.type === "string");
+  assert.equal(oobStatus.value.includes("light="), false, oobStatus.value);
+
+  // Real prismarine-chunk column before loadParsedLight has been called (all light sections null)
+  // must fail closed instead of emitting fake light=0/15.
+  const emptyLightColumn = new ChunkColumn({ minY: -64, worldHeight: 384 });
+  const unloadedLightSnap = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 6000 },
+      entity: { position: { x: 3.5, y: 64, z: 5.5 } },
+      blockAt: () => ({ name: "air", light: 0, skyLight: 0 }),
+      world: { getColumn: () => emptyLightColumn },
+    },
+    capturedAt: NOW,
+    captureId: "prismarine-unloaded-light",
+    snapshotSeq: 1,
+    sourceId: "minecraft-mineflayer",
+    sourceEpoch: 1,
+    environmentRevision: REVISION,
+    worldIdentity: SERVER,
+    onlineState: "online",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: null,
+  });
+  const unloadedLightStatus = byKey(unloadedLightSnap).get("self.status_summary")?.value;
+  assert.ok(unloadedLightStatus?.type === "string");
+  assert.equal(unloadedLightStatus.value.includes("light="), false, unloadedLightStatus.value);
+
+  // Non-swapped column (e.g. a future fixed prismarine-chunk loader without readBuffer)
+  // bypasses unswap and reads feetBlock.light/skyLight directly.
+  const fixedColumn = {
+    minY: -64,
+    sections: Array.from({ length: 24 }, () => ({})),
+    blockLightSections: [{}],
+    skyLightSections: [{}],
+    loadParsedLight() {
+      return "fixed";
+    },
+    getBlockLight: () => 0,
+    getSkyLight: () => 0,
+  };
+  const fixedSnap = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 6000 },
+      entity: { position: { x: 3.5, y: 64, z: 5.5 } },
+      blockAt: () => ({ name: "air", light: 7, skyLight: 15 }),
+      world: { getColumn: () => fixedColumn },
+    },
+    capturedAt: NOW,
+    captureId: "prismarine-fixed-loader",
+    snapshotSeq: 1,
+    sourceId: "minecraft-mineflayer",
+    sourceEpoch: 1,
+    environmentRevision: REVISION,
+    worldIdentity: SERVER,
+    onlineState: "online",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: null,
+  });
+  const fixedStatus = byKey(fixedSnap).get("self.status_summary")?.value;
+  assert.ok(fixedStatus?.type === "string");
+  assert.ok(fixedStatus.value.includes("light=15/15 (block=7, sky=15)"), fixedStatus.value);
+
+  // Throwing getColumn falls back to feetBlock light; throwing getBlockLight fails closed.
+  const throwingColumnSnap = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 6000 },
+      entity: { position: { x: 3.5, y: 64, z: 5.5 } },
+      blockAt: () => ({ name: "air", light: 5, skyLight: 15 }),
+      world: { getColumn: () => { throw new Error("boom"); } },
+    },
+    capturedAt: NOW,
+    captureId: "prismarine-getcolumn-throws",
+    snapshotSeq: 1,
+    sourceId: "minecraft-mineflayer",
+    sourceEpoch: 1,
+    environmentRevision: REVISION,
+    worldIdentity: SERVER,
+    onlineState: "online",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: null,
+  });
+  const throwingColumnStatus = byKey(throwingColumnSnap).get("self.status_summary")?.value;
+  assert.ok(throwingColumnStatus?.type === "string");
+  assert.ok(throwingColumnStatus.value.includes("light=15/15 (block=5, sky=15)"), throwingColumnStatus.value);
+
+  const brokenReadColumn = Object.assign(Object.create(column), {
+    minY: column.minY,
+    sections: column.sections,
+    blockLightSections: column.blockLightSections,
+    skyLightSections: column.skyLightSections,
+    loadParsedLight: column.loadParsedLight,
+    getBlockLight: () => { throw new Error("corrupt light"); },
+    getSkyLight: () => 15,
+  });
+  const brokenReadSnap = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 6000 },
+      entity: { position: { x: 3.5, y: 64, z: 5.5 } },
+      blockAt: () => ({ name: "air", light: 5, skyLight: 15 }),
+      world: { getColumn: () => brokenReadColumn },
+    },
+    capturedAt: NOW,
+    captureId: "prismarine-getlight-throws",
+    snapshotSeq: 1,
+    sourceId: "minecraft-mineflayer",
+    sourceEpoch: 1,
+    environmentRevision: REVISION,
+    worldIdentity: SERVER,
+    onlineState: "online",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: null,
+  });
+  const brokenReadStatus = byKey(brokenReadSnap).get("self.status_summary")?.value;
+  assert.ok(brokenReadStatus?.type === "string");
+  assert.equal(brokenReadStatus.value.includes("light="), false, brokenReadStatus.value);
+});
+
+test("self.status_summary annotates active regeneration and hunger cap headroom only when injured at food >= 18", () => {
+  const cases = [
+    { label: "injured at food=18 shows regen_active and +2 to cap", health: 16, food: 18, sat: 0, isAlive: true, expected: "food=18/20, sat=0.0 (regen_active; +2 to cap)" },
+    { label: "injured at food=19 shows regen_active and +1 to cap", health: 14, food: 19, sat: 1.5, isAlive: true, expected: "food=19/20, sat=1.5 (regen_active; +1 to cap)" },
+    { label: "injured at food=20 with zero sat shows regen_active and full", health: 15.5, food: 20, sat: 0, isAlive: true, expected: "food=20/20, sat=0.0 (regen_active; full)" },
+    { label: "injured at food=20 with positive sat shows regen_fast and full", health: 12, food: 20, sat: 6.0, isAlive: true, expected: "food=20/20, sat=6.0 (regen_fast; full)" },
+    { label: "injured at food=17 omits regen annotation", health: 16, food: 17, sat: 0, isAlive: true, expected: "food=17/20, sat=0.0", forbid: "regen_" },
+    { label: "full health at food=18 omits regen annotation", health: 20, food: 18, sat: 0, isAlive: true, expected: "food=18/20, sat=0.0", forbid: "regen_" },
+    { label: "dead at food=18 omits regen annotation", health: 0, food: 18, sat: 0, isAlive: false, expected: "food=18/20, sat=0.0", forbid: "regen_" },
+  ] as const;
+
+  for (const tc of cases) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: tc.health,
+        food: tc.food,
+        foodSaturation: tc.sat,
+        isAlive: tc.isAlive,
+        entity: { position: { x: 0.5, y: 64, z: 0.5 } },
+      },
+      capturedAt: NOW,
+      captureId: `food-cap-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: "overworld",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", tc.label);
+    assert.ok(status.value.includes(tc.expected), `${tc.label}: ${status.value}`);
+    assert.doesNotMatch(status.value, /natural_regen/, tc.label);
+    if ("forbid" in tc) {
+      assert.equal(status.value.includes(tc.forbid), false, `${tc.label}: ${status.value}`);
+    }
+  }
+});
+
+test("self.status_summary reports factual 2x2 craftable mushroom_stew pool separately from ready carried_food", () => {
+  const foodsWithStew = {
+    cooked_beef: { foodPoints: 8, saturation: 12.8 },
+    mushroom_stew: { foodPoints: 6, saturation: 7.2 },
+  };
+  const makeSlots = (entries: ReadonlyArray<readonly [number, string, number]>) => {
+    const slots: Array<{ name: string; count: number } | null> = Array.from({ length: 46 }, () => null);
+    for (const [slot, name, count] of entries) {
+      slots[slot] = { name, count };
+    }
+    return slots;
+  };
+  const cases = [
+    {
+      label: "raw ingredients with 4 bowls keep carried_food=0 and surface 2x2 craftable stew count",
+      foodsByName: foodsWithStew,
+      slots: makeSlots([[9, "red_mushroom", 3], [10, "brown_mushroom", 2], [11, "bowl", 4]]),
+      expected: "carried_food=0 foodPts/0 sat (craftable_2x2: mushroom_stew x2 [+12/+14.4, 4 bowls])",
+    },
+    {
+      label: "single reusable bowl with 16 red + 16 brown reports 16 craftable stews and 1 bowl",
+      foodsByName: foodsWithStew,
+      slots: makeSlots([[9, "red_mushroom", 16], [10, "brown_mushroom", 16], [11, "bowl", 1]]),
+      expected: "carried_food=0 foodPts/0 sat (craftable_2x2: mushroom_stew x16 [+96/+115.2, 1 bowl])",
+    },
+    {
+      label: "split stacks across multiple slots sum accurately alongside ready food",
+      foodsByName: foodsWithStew,
+      slots: makeSlots([[9, "cooked_beef", 1], [10, "red_mushroom", 1], [11, "red_mushroom", 2], [12, "brown_mushroom", 2], [13, "bowl", 2]]),
+      expected: "carried_food=8 foodPts/12.8 sat [cooked_beef x1 (+8/+12.8)] (craftable_2x2: mushroom_stew x2 [+12/+14.4, 2 bowls])",
+    },
+    {
+      label: "missing brown_mushroom omits craftable_2x2",
+      foodsByName: foodsWithStew,
+      slots: makeSlots([[9, "red_mushroom", 5], [10, "bowl", 4]]),
+      expected: "carried_food=0 foodPts/0 sat",
+      forbid: "craftable_2x2",
+    },
+    {
+      label: "missing bowl omits craftable_2x2",
+      foodsByName: foodsWithStew,
+      slots: makeSlots([[9, "red_mushroom", 5], [10, "brown_mushroom", 5]]),
+      expected: "carried_food=0 foodPts/0 sat",
+      forbid: "craftable_2x2",
+    },
+    {
+      label: "absent mushroom_stew nutrition in registry omits nutrition numbers without fabricating",
+      foodsByName: { cooked_beef: { foodPoints: 8, saturation: 12.8 } },
+      slots: makeSlots([[9, "red_mushroom", 2], [10, "brown_mushroom", 3], [11, "bowl", 1]]),
+      expected: "carried_food=0 foodPts/0 sat (craftable_2x2: mushroom_stew x2 [1 bowl])",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        foodSaturation: 5,
+        isAlive: true,
+        registry: { foodsByName: tc.foodsByName },
+        inventory: { slots: tc.slots },
+        entity: { position: { x: 0.5, y: 64, z: 0.5 } },
+      },
+      capturedAt: NOW,
+      captureId: `stew-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: "overworld",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", tc.label);
+    assert.ok(status.value.includes(tc.expected), `${tc.label}: ${status.value}`);
+    if ("forbid" in tc) {
+      assert.equal(status.value.includes(tc.forbid), false, `${tc.label}: ${status.value}`);
+    }
+  }
 });

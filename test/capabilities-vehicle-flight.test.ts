@@ -480,3 +480,428 @@ test("glide detects a crash-like health drop while airborne", async () => {
   assert.equal(result.crashed, true);
   assert.equal(result.landed, false);
 });
+
+test("placeVehicle places a boat or raft onto water and rejects non-boat items without dispatch", async () => {
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    slots: [{ slot: 36, name: "oak_boat", count: 1 }],
+  });
+  const baseUse = body.actions.useItem.bind(body.actions);
+  body.actions.useItem = async (req) => {
+    const receipt = await baseUse(req);
+    return Object.freeze({
+      ...receipt,
+      observedEffects: [
+        {
+          kind: "entity.spawned",
+          target: "42",
+          observed: { id: 42, name: "boat", position: { x: 2.5, y: 63.5, z: 0.5 } },
+          source: "readback",
+          observedAt: CAPABILITY_NOW,
+        },
+      ],
+    });
+  };
+  const ok = await capabilities(body).placeVehicle({
+    item: "oak_boat",
+    inventorySlot: 36,
+    target: { x: 2, y: 63, z: 0, expectedBlock: "water" },
+  });
+  assert.equal(ok.status, "completed", ok.summary);
+  assert.equal(ok.spawnedEntityId, 42);
+  assert.equal(ok.item, "oak_boat");
+  assert.match(ok.summary, /as entity 42 \(boat\)/);
+
+  // mountVehicle accepts wood boat/raft item aliases (e.g. birch_boat, bamboo_raft)
+  // for a spawned Java 1.20.1 `boat` entity and forwards `boat` to actions.interact,
+  // while still rejecting chest_boat vs plain boat mismatches.
+  const interactExpectedNames: Array<string | undefined> = [];
+  const mountBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [{ id: 42, name: "boat", type: "object", position: { x: 2.0, y: 64, z: 0.5 } }],
+    interact: () => {
+      mountBody.setVehicle({ id: 42, entityId: 42, name: "boat", type: "object", position: { x: 2.0, y: 64, z: 0.5 } } as never);
+      return "completed";
+    },
+  });
+  const baseInteract = mountBody.actions.interact.bind(mountBody.actions);
+  mountBody.actions.interact = async (req) => {
+    if (req.target.kind === "entity") interactExpectedNames.push(req.target.expectedName);
+    return baseInteract(req);
+  };
+  const chestMismatch = await capabilities(mountBody).mountVehicle({
+    entityId: 42,
+    expectedName: "birch_chest_boat",
+  });
+  assert.equal(chestMismatch.status, "blocked");
+  assert.equal(chestMismatch.stopReason, "vehicle_identity_mismatch");
+  const woodAliasMount = await capabilities(mountBody).mountVehicle({
+    entityId: 42,
+    expectedName: "birch_boat",
+  });
+  assert.equal(woodAliasMount.status, "completed", woodAliasMount.summary);
+  assert.deepEqual(interactExpectedNames, ["boat"]);
+
+  const callsBefore = body.calls.length;
+  const bad = await capabilities(body).placeVehicle({
+    item: "cobblestone",
+    target: { x: 2, y: 63, z: 0 },
+  });
+  assert.equal(bad.status, "rejected");
+  assert.equal(bad.stopReason, "invalid_input");
+  assert.equal(body.calls.length, callsBefore, "non-boat item must reject before dispatch");
+
+  // Receipt propagation table: cancelled, unknown, blocked, and pre-aborted signal.
+  for (const row of [
+    { label: "cancelled", receiptStatus: "cancelled" as const, stopReason: "aborted", expectedStatus: "cancelled" },
+    { label: "unknown", receiptStatus: "unknown" as const, stopReason: "timeout", expectedStatus: "unknown" },
+    { label: "blocked", receiptStatus: "blocked" as const, stopReason: "out_of_reach", expectedStatus: "blocked" },
+  ]) {
+    body.actions.useItem = async () =>
+      Object.freeze({
+        ...steerReceipt(row.receiptStatus, row.stopReason),
+        actionType: "use_item" as const,
+        summary: row.label,
+      });
+    const res = await capabilities(body).placeVehicle({
+      item: "oak_boat",
+      target: { x: 2, y: 63, z: 0 },
+    });
+    assert.equal(res.status, row.expectedStatus, `placeVehicle ${row.label}`);
+    assert.equal(res.spawnedEntityId, null, `placeVehicle ${row.label} spawnedEntityId`);
+  }
+
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const abortedRes = await capabilities(body).placeVehicle({
+    item: "oak_boat",
+    target: { x: 2, y: 63, z: 0 },
+    signal: preAborted.signal,
+  });
+  assert.equal(abortedRes.status, "cancelled");
+  assert.equal(abortedRes.stopReason, "aborted");
+});
+
+test("driveVehicle tolerates transient vehicle_corrected syncs and still reaches bearing endpoint", async () => {
+  const start = { x: 0.5, y: 64, z: 0.5 };
+  const body = mountedBoatBody(start, {
+    inWater: true,
+    blockAt: (_x, y) => (y <= 63 ? "water" : "air"),
+  });
+  let ticks = 0;
+  body.actions.steerVehicle = async (request) => {
+    ticks += 1;
+    const vehicle = body.state.vehicle!;
+    const current = vehicle.position!;
+    // Server sends 2 transient corrections early on, then clean progress.
+    if (ticks <= 2) {
+      vehicle.position = {
+        x: current.x - Math.sin(request.targetYaw) * 0.4,
+        y: current.y,
+        z: current.z - Math.cos(request.targetYaw) * 0.4,
+      };
+      return steerReceipt("partial", "vehicle_corrected");
+    }
+    vehicle.position = {
+      x: current.x - Math.sin(request.targetYaw) * 0.9,
+      y: current.y,
+      z: current.z - Math.cos(request.targetYaw) * 0.9,
+    };
+    return steerReceipt("completed", null);
+  };
+  const result = await capabilities(body).driveVehicle({
+    direction: "E",
+    distance: 4,
+    maxActions: 20,
+    maxDurationMs: 5000,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(result.waypointsReached, 1);
+  assert.ok(ticks >= 4);
+});
+
+test("dismountVehicle supports plain dismount, rapid boat recovery, non-boat refusal, and out-of-reach reporting", async (t) => {
+  await t.test("recover=false dismounts without attacking the boat", async () => {
+    const pos = { x: 0.5, y: 64, z: 0.5 };
+    const body = mountedBoatBody(pos, {
+      entities: [{ id: 5, name: "oak_boat", type: "object", position: pos }],
+    });
+    const res = await capabilities(body).dismountVehicle({ recover: false });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(res.dismounted, true);
+    assert.equal(res.recovered, false);
+    assert.equal(body.calls.some((c) => c.startsWith("hit:")), false);
+  });
+
+  await t.test("recover=true breaks the dismounted boat and confirms carried boat recovery", async () => {
+    const pos = { x: 0.5, y: 64, z: 0.5 };
+    const body = mountedBoatBody(pos, {
+      entities: [{ id: 5, name: "oak_boat", type: "object", position: { x: 1.5, y: 64, z: 0.5 } }],
+      slots: [{ slot: 36, name: "cobblestone", count: 4 }],
+    });
+    let hits = 0;
+    const baseHit = body.actions.hitEntity.bind(body.actions);
+    body.actions.hitEntity = async (req) => {
+      hits += 1;
+      const receipt = await baseHit(req);
+      if (hits >= 3) {
+        body.removeEntity(5);
+        body.addItem("oak_boat", 1, 37);
+      }
+      return receipt;
+    };
+    const res = await capabilities(body).dismountVehicle({ recover: true, recoverTimeoutMs: 4000 });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(res.dismounted, true);
+    assert.equal(res.recovered, true);
+    assert.equal(res.recoveredItem, "oak_boat");
+    assert.equal(hits, 3);
+  });
+
+  await t.test("recover=true continues striking through non-lethal effect_unconfirmed hits until the boat breaks", async () => {
+    const pos = { x: 0.5, y: 64, z: 0.5 };
+    const body = mountedBoatBody(pos, {
+      entities: [{ id: 5, name: "boat", type: "object", position: { x: 1.5, y: 64, z: 0.5 } }],
+      slots: [{ slot: 36, name: "cobblestone", count: 4 }],
+    });
+    let hits = 0;
+    body.actions.hitEntity = async () => {
+      hits += 1;
+      if (hits < 3) {
+        // Real Mineflayer behavior: attack packet returned, but non-lethal damage on a boat is unobservable.
+        return Object.freeze({
+          ...steerReceipt("unknown", "effect_unconfirmed"),
+          actionType: "hit_entity" as const,
+          sdkOutcome: "returned" as const,
+          summary: "hit_entity sent one attack to entity 5; entity still tracked",
+        });
+      }
+      body.removeEntity(5);
+      body.addItem("birch_boat", 1, 37);
+      return Object.freeze({
+        ...steerReceipt("completed", null),
+        actionType: "hit_entity" as const,
+        summary: "entity 5 removed",
+      });
+    };
+    const res = await capabilities(body).dismountVehicle({ recover: true, recoverTimeoutMs: 4000 });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(res.dismounted, true);
+    assert.equal(res.recovered, true);
+    assert.equal(res.recoveredItem, "birch_boat");
+    assert.equal(hits, 3);
+  });
+
+  await t.test("negative safety: recover=true refuses to hit a non-boat vehicle (horse)", async () => {
+    const pos = { x: 0.5, y: 64, z: 0.5 };
+    const body = createCapabilityBody({
+      position: pos,
+      vehicle: { entityId: 9, name: "horse", type: "mob", position: pos },
+      entities: [{ id: 9, name: "horse", type: "mob", position: pos }],
+    });
+    const res = await capabilities(body).dismountVehicle({ recover: true });
+    assert.equal(res.status, "partial", res.summary);
+    assert.equal(res.stopReason, "vehicle_not_recoverable");
+    assert.equal(res.dismounted, true);
+    assert.equal(res.recovered, false);
+    assert.equal(body.calls.some((c) => c.startsWith("hit:")), false);
+  });
+
+  await t.test("recover=true stops cleanly with vehicle_out_of_reach if the boat drifted away", async () => {
+    const pos = { x: 0.5, y: 64, z: 0.5 };
+    const body = mountedBoatBody(pos, {
+      entities: [{ id: 5, name: "oak_boat", type: "object", position: { x: 5.5, y: 64, z: 0.5 } }],
+    });
+    const res = await capabilities(body).dismountVehicle({ recover: true });
+    assert.equal(res.status, "partial", res.summary);
+    assert.equal(res.stopReason, "vehicle_out_of_reach");
+    assert.equal(res.dismounted, true);
+    assert.equal(res.recovered, false);
+    assert.equal(body.calls.some((c) => c.startsWith("hit:")), false);
+  });
+
+  await t.test("recover=true preserves unknown and cancelled outcomes during strike and scope change", async () => {
+    const pos = { x: 0.5, y: 64, z: 0.5 };
+    for (const row of [
+      { label: "strike unknown", hitStatus: "unknown" as const, stopReason: "timeout", expectedStatus: "unknown" },
+      { label: "strike cancelled", hitStatus: "cancelled" as const, stopReason: "aborted", expectedStatus: "cancelled" },
+    ]) {
+      const body = mountedBoatBody(pos, {
+        entities: [{ id: 5, name: "oak_boat", type: "object", position: { x: 1.2, y: 64, z: 0.5 } }],
+      });
+      body.actions.hitEntity = async () =>
+        Object.freeze({
+          ...steerReceipt(row.hitStatus, row.stopReason),
+          actionType: "hit_entity" as const,
+          summary: row.label,
+        });
+      const res = await capabilities(body).dismountVehicle({ recover: true });
+      assert.equal(res.status, row.expectedStatus, row.label);
+      assert.equal(res.dismounted, true, row.label);
+      assert.equal(res.recovered, false, row.label);
+    }
+
+    // Scope change during recovery returns unknown + scope_changed.
+    const scopeBody = mountedBoatBody(pos, {
+      entities: [{ id: 5, name: "oak_boat", type: "object", position: { x: 1.2, y: 64, z: 0.5 } }],
+    });
+    const baseDismount = scopeBody.actions.dismount.bind(scopeBody.actions);
+    scopeBody.actions.dismount = async (req) => {
+      const r = await baseDismount(req);
+      scopeBody.setDimension("nether", CAPABILITY_EPOCH + 1);
+      return r;
+    };
+    const scopeRes = await capabilities(scopeBody).dismountVehicle({ recover: true });
+    assert.equal(scopeRes.status, "unknown");
+    assert.equal(scopeRes.stopReason, "scope_changed");
+
+    // Pre-aborted signal cancels before dispatch.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const cancelBody = mountedBoatBody(pos, {
+      entities: [{ id: 5, name: "oak_boat", type: "object", position: { x: 1.2, y: 64, z: 0.5 } }],
+    });
+    const cancelRes = await capabilities(cancelBody).dismountVehicle({
+      recover: true,
+      signal: preAborted.signal,
+    });
+    assert.equal(cancelRes.status, "cancelled");
+    assert.equal(cancelBody.calls.length, 0);
+  });
+
+  await t.test("recover=true handles time_limit, recover_hits_exhausted, inventory_full, and recovery_incomplete", async () => {
+    const pos = { x: 0.5, y: 64, z: 0.5 };
+
+    // time_limit when clock passes recoverTimeoutMs during strikes.
+    let fakeNow = CAPABILITY_NOW;
+    const tlBody = mountedBoatBody(pos, {
+      entities: [{ id: 5, name: "oak_boat", type: "object", position: { x: 1.2, y: 64, z: 0.5 } }],
+    });
+    const tlHit = tlBody.actions.hitEntity.bind(tlBody.actions);
+    tlBody.actions.hitEntity = async (req) => {
+      const r = await tlHit(req);
+      fakeNow += 10_000;
+      return r;
+    };
+    const tlRes = await createMinecraftCapabilities({
+      body: tlBody,
+      navigation: stubNavigation(),
+      now: () => fakeNow,
+    }).dismountVehicle({ recover: true, recoverTimeoutMs: 2_000 });
+    assert.equal(tlRes.status, "partial");
+    assert.equal(tlRes.stopReason, "time_limit");
+
+    // recover_hits_exhausted when boat never breaks after 16 strikes.
+    const exhaustBody = mountedBoatBody(pos, {
+      entities: [{ id: 5, name: "oak_boat", type: "object", position: { x: 1.2, y: 64, z: 0.5 } }],
+    });
+    const exhaustRes = await capabilities(exhaustBody).dismountVehicle({
+      recover: true,
+      recoverTimeoutMs: 5_000,
+    });
+    assert.equal(exhaustRes.status, "partial");
+    assert.equal(exhaustRes.stopReason, "recover_hits_exhausted");
+
+    // inventory_full vs recovery_incomplete when boat breaks but no boat item delta appears.
+    for (const row of [
+      { label: "inventory_full", fullSlots: true, expectedReason: "inventory_full" },
+      { label: "recovery_incomplete", fullSlots: false, expectedReason: "recovery_incomplete" },
+    ]) {
+      let tickNow = CAPABILITY_NOW;
+      let broken = false;
+      const slots = row.fullSlots
+        ? Array.from({ length: 36 }, (_, i) => ({ slot: 9 + i, name: "cobblestone", count: 64 }))
+        : [{ slot: 36, name: "cobblestone", count: 4 }];
+      const body = mountedBoatBody(pos, {
+        entities: [{ id: 5, name: "oak_boat", type: "object", position: { x: 1.2, y: 64, z: 0.5 } }],
+        slots,
+      });
+      const baseHit = body.actions.hitEntity.bind(body.actions);
+      body.actions.hitEntity = async (req) => {
+        const r = await baseHit(req);
+        body.removeEntity(5);
+        broken = true;
+        return r;
+      };
+      const res = await createMinecraftCapabilities({
+        body,
+        navigation: stubNavigation(),
+        now: () => {
+          if (broken) tickNow += 600;
+          return tickNow;
+        },
+      }).dismountVehicle({ recover: true, recoverTimeoutMs: 1_000 });
+      assert.equal(res.status, "partial", row.label);
+      assert.equal(res.stopReason, row.expectedReason, row.label);
+    }
+  });
+
+  await t.test("recover=true collects a dropped boat item via pickup() when not auto-collected", async () => {
+    const pos = { x: 0.5, y: 64, z: 0.5 };
+    const body = mountedBoatBody(pos, {
+      entities: [
+        { id: 5, name: "oak_boat", type: "object", position: { x: 1.5, y: 64, z: 0.5 } },
+        {
+          id: 77,
+          name: "item",
+          type: "object",
+          position: { x: 100, y: 64, z: 0.5 },
+          item: { name: "oak_boat", count: 1 },
+        },
+      ],
+      slots: [{ slot: 36, name: "cobblestone", count: 4 }],
+    });
+    const baseHit = body.actions.hitEntity.bind(body.actions);
+    body.actions.hitEntity = async (req) => {
+      const r = await baseHit(req);
+      body.removeEntity(5);
+      body.setEntityPosition(77, { x: 1.6, y: 64, z: 0.5 });
+      return r;
+    };
+    const nav = stubNavigation();
+    let travelCalled = 0;
+    nav.travelTo = async () => {
+      travelCalled += 1;
+      body.removeEntity(77);
+      body.addItem("oak_boat", 1, 37);
+      return {
+        delegationId: "dismount-pickup",
+        status: "ARRIVED",
+        stopReason: null,
+        summary: "arrived at drop",
+        startedAt: CAPABILITY_NOW,
+        returnedAt: CAPABILITY_NOW + 100,
+        beforeCaptureId: "cap-before",
+        afterCaptureId: "cap-after",
+        actions: [],
+        diagnostics: [],
+        scope: null,
+        target: { x: 1, y: 64, z: 0 },
+        position: { x: 1.6, y: 64, z: 0.5 },
+        distanceToTarget: 0.1,
+        progress: {
+          stepsAttempted: 1,
+          stepsCompleted: 1,
+          distanceMoved: 1.1,
+          remainingDistance: 0.1,
+        },
+        editsUsed: 0,
+        failureFact: null,
+      } as never;
+    };
+    let pickupNow = CAPABILITY_NOW;
+    const res = await createMinecraftCapabilities({
+      body,
+      navigation: nav,
+      now: () => {
+        pickupNow += 50;
+        return pickupNow;
+      },
+    }).dismountVehicle({ recover: true, recoverTimeoutMs: 4_000 });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(res.dismounted, true);
+    assert.equal(res.recovered, true);
+    assert.equal(res.recoveredItem, "oak_boat");
+    assert.ok(travelCalled >= 1, "expected pickup() to drive toward dropped boat entity");
+  });
+});

@@ -441,15 +441,16 @@ test("a dimension change ingests the new dimension, not only restarts timing", a
   }
 });
 
-test("construction writes no host data, and visibility-off reconnect keeps its spatial owner", async () => {
+test("construction writes no host data, and visibility-off reconnect rotates its spatial owner", async () => {
   const directory = await mkdtemp(join(tmpdir(), "visibility-host-io-"));
   const run = transport();
+  let host: MinecraftAdapterHost | undefined;
   try {
     const module = createMinecraftAdapterModule({
       createBot: run.createBot,
       spatial: true,
     });
-    const host = (await module.createHost(
+    host = (await module.createHost(
       hostInput(directory)
     )) as MinecraftAdapterHost;
     assert.deepEqual(await readdir(directory), []);
@@ -462,17 +463,19 @@ test("construction writes no host data, and visibility-off reconnect keeps its s
     assert.ok(spatial);
     run.bots[0]!.emit("end", "test-disconnect");
     await waitFor(
-      () => host.readHealth().state === "disconnected",
+      () => host!.readHealth().state === "disconnected",
       "the disconnect"
     );
     const reconnecting = host.reconnect();
     await waitFor(() => run.bots.length === 2, "the replacement bot");
     run.bots[1]!.emit("spawn");
     await reconnecting;
-    assert.equal(host.spatialFacts, spatial);
+    assert.ok(host.spatialFacts);
+    assert.notEqual(host.spatialFacts, spatial);
     await lease.gameAdapterPort.shutdown?.();
     assert.equal(host.readVisibilityDiagnostics().lastCheckpoint, null);
   } finally {
+    await host?.shutdown().catch(() => undefined);
     await rm(directory, { recursive: true, force: true });
   }
 });

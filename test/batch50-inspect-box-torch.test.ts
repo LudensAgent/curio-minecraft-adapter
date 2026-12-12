@@ -1490,3 +1490,110 @@ test("block.pillar rejects non-placeable tools upfront without dispatching pilla
   }
   assert.equal(dispatched, 0);
 });
+
+test("block.excavate diagonal tunnel passes integer-only block coordinates to readBlocks (INC-003)", async (t) => {
+  for (const direction of ["NE", "SE", "SW", "NW"] as const) {
+    await t.test(direction, async () => {
+      const mined = new Set<string>();
+      let pos = { x: 0.5, y: 40, z: 0.5 };
+      const caps = createMinecraftCapabilities({
+        body: {
+          readEnvironmentIdentity: () => ({
+            worldIdentity: "w",
+            dimension: "overworld",
+            sourceEpoch: 1,
+            environmentRevision: "rev-1",
+          }),
+          captureSnapshot: () => ({
+            captureId: "cap-diag",
+            capturedAt: 1000,
+            onlineState: "online",
+            sourceEpoch: 1,
+            worldIdentity: "w",
+            dimension: "overworld",
+            environmentRevision: "rev-1",
+            observations: [
+              { key: "self.position", status: "observed", value: { type: "json", schemaId: "minecraft.vec3.v1", value: { ...pos } } },
+              { key: "self.on_ground", status: "observed", value: { type: "boolean", value: true } },
+              { key: "self.held_item", status: "observed", value: { type: "json", schemaId: "minecraft.inventory_slot.v1", value: { name: "iron_pickaxe", count: 1 } } },
+            ],
+          }),
+          readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => {
+            for (const p of positions) {
+              if (!Number.isInteger(p.x) || !Number.isInteger(p.y) || !Number.isInteger(p.z)) {
+                throw new TypeError("readBlocks positions must be integer block coordinates");
+              }
+            }
+            return {
+              onlineState: "online",
+              capturedAt: 1000,
+              sourceEpoch: 1,
+              environmentRevision: "rev-1",
+              worldIdentity: "w",
+              dimension: "overworld",
+              facts: positions.map((p) => {
+                const key = `${p.x},${p.y},${p.z}`;
+                const isSelf = p.x === 0 && p.z === 0 && (p.y === 40 || p.y === 41);
+                const blockName =
+                  p.y <= 39
+                    ? "stone"
+                    : isSelf || mined.has(key)
+                      ? "air"
+                      : "stone";
+                return { position: p, status: "observed", block: blockName, stateId: blockName === "air" ? 0 : 1, diggable: blockName !== "air", properties: null, origin: "local_sensor", method: "bot.blockAt", observedAt: 1000 };
+              }),
+            };
+          },
+          actions: {
+            mineCell: async (req: { position: { x: number; y: number; z: number } }) => {
+              mined.add(`${req.position.x},${req.position.y},${req.position.z}`);
+              return {
+                actionId: `mine-${mined.size}`,
+                actionType: "mine_cell",
+                status: "completed",
+                sdkOutcome: "returned",
+                observedOutcome: "confirmed",
+                stopReason: null,
+                expectedEffects: [],
+                observedEffects: [],
+                effectsKnown: true,
+                attribution: "exact_target_effect",
+                evidenceRefs: [],
+                resourceChanges: [],
+                summary: "mined",
+              } as never;
+            },
+            walkWaypoints: async (req: { waypoints: readonly { x: number; y: number; z: number }[] }) => {
+              const last = req.waypoints[req.waypoints.length - 1];
+              if (last) pos = { ...last };
+              return {
+                actionId: "walk-1",
+                actionType: "walk_waypoints",
+                status: "completed",
+                sdkOutcome: "returned",
+                observedOutcome: "confirmed",
+                stopReason: null,
+                expectedEffects: [],
+                observedEffects: [],
+                effectsKnown: true,
+                attribution: "exact_target_effect",
+                evidenceRefs: [],
+                resourceChanges: [],
+                summary: "moved",
+              } as never;
+            },
+          },
+        } as never,
+      });
+
+      const res = await caps.excavate({
+        direction,
+        mode: "tunnel",
+        length: 2,
+        authorization: { edit: true, maxActions: 12 },
+      });
+      assert.equal(res.status, "completed", `${direction}: ${res.summary}`);
+      assert.ok(mined.size >= 1, `${direction}: expected at least 1 block mined`);
+    });
+  }
+});

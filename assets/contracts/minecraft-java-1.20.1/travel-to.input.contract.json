@@ -143,11 +143,12 @@
             "walk",
             "step",
             "drop",
-            "jump"
+            "jump",
+            "ladder"
           ]
         },
-        "maxItems": 4,
-        "description": "walk/step/drop/jump subset, 1-4"
+        "maxItems": 5,
+        "description": "walk/step/drop/jump/ladder subset, 1-5"
       },
       "targetSource": {
         "type": "object",

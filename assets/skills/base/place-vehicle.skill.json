@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "vehicle.place",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "Place a boat or raft item onto the exact caller-supplied water or solid ground block and return its spawned entityId for vehicle.mount. It never crafts a boat, chooses where to place it, or mounts it.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.vehicle.place.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.vehicle.place.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.place_vehicle",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/place_vehicle",
+    "implementationId": "minecraft.base.place_vehicle",
+    "implementationVersion": "1.0.0"
+  }
+}

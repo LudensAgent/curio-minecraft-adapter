@@ -161,10 +161,11 @@
             "walk",
             "step",
             "drop",
-            "jump"
+            "jump",
+            "ladder"
           ]
         },
-        "maxItems": 4
+        "maxItems": 5
       },
       "unknownFrontierPolicy": {
         "type": "string",

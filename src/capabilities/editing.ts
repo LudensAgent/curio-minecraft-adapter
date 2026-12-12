@@ -30,8 +30,11 @@ import {
   FACE_VECTORS,
   finiteNumber,
   formatFluidSealHint,
+  formatLowerTierPickaxes,
+  formatOverTierPickaxeWearFact,
   heldMatchesToolClass,
   heldMatchesToolRequirement,
+  highTierPickaxeOverkillForBlock,
   isRecord,
   matchingInventoryTools,
   REPLACEABLE_BLOCKS,
@@ -39,6 +42,9 @@ import {
   shearsHarvestNote,
   toolRequirementFor,
   vanillaBlockMineDurabilityCost,
+  type HighTierPickaxeName,
+  type LowTierPickaxeName,
+  type ObservedPickaxeCandidate,
 } from "../actions/targets.ts";
 import { sameCell } from "../navigation/coordinates.ts";
 import { isProtectedEditBlock } from "../navigation/edit-assist.ts";
@@ -46,8 +52,10 @@ import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import {
   isBlockVisuallyObserved,
+  isCaveVineBlock,
   isOpaqueOcclusionBlock,
   MAX_BLOCK_READS,
+  readCaveVineBerriesState,
   type MinecraftBlockReadFact,
 } from "../perception/blocks.ts";
 import type {
@@ -57,8 +65,12 @@ import type {
   MinecraftBuildBatchStepOutcome,
   MinecraftCapabilityStatus,
   MinecraftCapabilityVec3,
+  MinecraftExcavateDirectionProfile,
+  MinecraftExcavateLocalClassification,
+  MinecraftExcavateLocalProfile,
   MinecraftExcavateRequest,
   MinecraftExcavateResult,
+  MinecraftExcavationDirection,
   MinecraftGatherRequest,
   MinecraftGatherResult,
   MinecraftPillarRequest,
@@ -94,6 +106,7 @@ import {
   LAVA_BLOCKS,
   booleanValue,
   feetOf,
+  formatLowerDurabilityPlainToolsFact,
   heldItemOf,
   inventoryCounts,
   inventorySlotOf,
@@ -102,6 +115,7 @@ import {
   isSupportBlock,
   observationOf,
   onGroundOf,
+  resolvePlainDurableToolSlots,
   usableInventoryCapacityFor,
 } from "./observe.ts";
 
@@ -141,6 +155,115 @@ const GRAVITY_BLOCKS: ReadonlySet<string> = new Set([
 ]);
 
 const LIQUID_BLOCKS: ReadonlySet<string> = new Set(["water", "lava", "bubble_column"]);
+
+function compassLabelOf(dx: number, dz: number): string {
+  const ns = dz < 0 ? "N" : dz > 0 ? "S" : "";
+  const ew = dx > 0 ? "E" : dx < 0 ? "W" : "";
+  return `${ns}${ew}` || "?";
+}
+
+function stripBlockNamespace(name: string): string {
+  return name.replace(/^minecraft:/, "");
+}
+
+/**
+ * Bounded, read-only four-direction sample around the final stance. It runs
+ * one batched `readBlocks` call (five cells per direction) and reports only
+ * observed geometry; a direction with unreadable cells is `unloaded`, never
+ * guessed. It does not pick a direction, mine, place or move.
+ */
+function buildExcavateLocalProfile(
+  readBlocks: (cells: readonly MinecraftBlockPosition[]) => {
+    readonly facts: readonly MinecraftBlockReadFact[];
+  },
+  feet: { readonly x: number; readonly y: number; readonly z: number },
+  direction: MinecraftExcavationDirection
+): MinecraftExcavateLocalProfile | undefined {
+  const unit = DIRECTIONS[direction];
+  if (unit === undefined) return undefined;
+  const sx = unit.x > 0.1 ? 1 : unit.x < -0.1 ? -1 : 0;
+  const sz = unit.z > 0.1 ? 1 : unit.z < -0.1 ? -1 : 0;
+  if (sx === 0 && sz === 0) return undefined;
+  const origin = {
+    x: Math.floor(feet.x),
+    y: Math.floor(feet.y),
+    z: Math.floor(feet.z),
+  };
+  type Probe = {
+    readonly body: MinecraftBlockPosition;
+    readonly head: MinecraftBlockPosition;
+    readonly floor: MinecraftBlockPosition;
+    readonly nextBody: MinecraftBlockPosition;
+    readonly nextHead: MinecraftBlockPosition;
+  };
+  const probeFor = (dx: number, dz: number): Probe => ({
+    body: { x: origin.x + dx, y: origin.y, z: origin.z + dz },
+    head: { x: origin.x + dx, y: origin.y + 1, z: origin.z + dz },
+    floor: { x: origin.x + dx, y: origin.y - 1, z: origin.z + dz },
+    nextBody: { x: origin.x + dx * 2, y: origin.y + 1, z: origin.z + dz * 2 },
+    nextHead: { x: origin.x + dx * 2, y: origin.y + 2, z: origin.z + dz * 2 },
+  });
+  const probes: ReadonlyArray<{
+    readonly key: "ahead" | "behind" | "left" | "right";
+    readonly label: string;
+    readonly probe: Probe;
+  }> = [
+    { key: "ahead", label: direction, probe: probeFor(sx, sz) },
+    { key: "behind", label: OPPOSITE_DIRECTION[direction]!, probe: probeFor(-sx, -sz) },
+    { key: "left", label: compassLabelOf(sz, -sx), probe: probeFor(sz, -sx) },
+    { key: "right", label: compassLabelOf(-sz, sx), probe: probeFor(-sz, sx) },
+  ];
+  const uniqueCells = new Map<string, MinecraftBlockPosition>();
+  for (const { probe } of probes) {
+    for (const cell of [probe.body, probe.head, probe.floor, probe.nextBody, probe.nextHead]) {
+      uniqueCells.set(`${cell.x},${cell.y},${cell.z}`, cell);
+    }
+  }
+  const factsByKey = new Map(
+    readBlocks([...uniqueCells.values()]).facts.map(fact => [
+      `${fact.position.x},${fact.position.y},${fact.position.z}`,
+      fact,
+    ] as const)
+  );
+  const classify = (probe: Probe): MinecraftExcavateLocalClassification => {
+    const body = factsByKey.get(`${probe.body.x},${probe.body.y},${probe.body.z}`);
+    if (body === undefined || body.status !== "observed" || body.block === null) return "unloaded";
+    const bodyName = stripBlockNamespace(body.block);
+    if (FLUID_BLOCKS.has(bodyName)) return "liquid";
+    if (GRAVITY_BLOCKS.has(bodyName)) return "gravity_block";
+    const head = factsByKey.get(`${probe.head.x},${probe.head.y},${probe.head.z}`);
+    if (!isPassableBlock(body)) {
+      const nextBody = factsByKey.get(`${probe.nextBody.x},${probe.nextBody.y},${probe.nextBody.z}`);
+      const nextHead = factsByKey.get(`${probe.nextHead.x},${probe.nextHead.y},${probe.nextHead.z}`);
+      const stairContour =
+        head !== undefined && head.status === "observed" && isPassableBlock(head) &&
+        nextBody !== undefined && nextBody.status === "observed" && isSupportBlock(nextBody) &&
+        nextHead !== undefined && nextHead.status === "observed" && isPassableBlock(nextHead);
+      return stairContour ? "ascending_stair" : "solid";
+    }
+    if (head === undefined || head.status !== "observed" || head.block === null) return "unloaded";
+    if (!isPassableBlock(head)) return "solid";
+    const floor = factsByKey.get(`${probe.floor.x},${probe.floor.y},${probe.floor.z}`);
+    if (floor === undefined || floor.status !== "observed" || floor.block === null) return "unloaded";
+    if (FLUID_BLOCKS.has(stripBlockNamespace(floor.block))) return "liquid";
+    return isSupportBlock(floor) ? "open_air" : "drop_or_cavern";
+  };
+  const entry = (probe: Probe, label: string): MinecraftExcavateDirectionProfile =>
+    Object.freeze({ direction: label, classification: classify(probe) });
+  return Object.freeze({
+    origin: Object.freeze(origin),
+    ahead: entry(probes[0]!.probe, probes[0]!.label),
+    behind: entry(probes[1]!.probe, probes[1]!.label),
+    left: entry(probes[2]!.probe, probes[2]!.label),
+    right: entry(probes[3]!.probe, probes[3]!.label),
+  });
+}
+
+function formatLocalProfile(profile: MinecraftExcavateLocalProfile): string {
+  const part = (entry: MinecraftExcavateDirectionProfile): string =>
+    `${entry.direction}(${entry.classification})`;
+  return `ahead=${part(profile.ahead)}, behind=${part(profile.behind)}, left=${part(profile.left)}, right=${part(profile.right)}`;
+}
 
 /** Blocks that yield no drop and take >7s/block without a pickaxe. */
 const PICKAXE_REQUIRED_BLOCKS: ReadonlySet<string> = new Set([
@@ -225,6 +348,19 @@ const FACES: ReadonlySet<string> = new Set([
 
 const EYE_HEIGHT = 1.62;
 const EDIT_REACH = 3.5;
+/** Surface reach aligned with `mineCell`'s 4.5m survival reach (leaving 0.3m margin). */
+const GATHER_SURFACE_REACH = 4.2;
+
+function distanceToBlockSurface(
+  eye: MinecraftCapabilityVec3,
+  cell: MinecraftBlockPosition
+): number {
+  return Math.hypot(
+    Math.max(cell.x - eye.x, 0, eye.x - (cell.x + 1)),
+    Math.max(cell.y - eye.y, 0, eye.y - (cell.y + 1)),
+    Math.max(cell.z - eye.z, 0, eye.z - (cell.z + 1))
+  );
+}
 const MIN_TUNNEL_OPEN_CAVERN_DROP = 3;
 const MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS = 2;
 const BRIDGING_NAVIGATION_HINT =
@@ -375,6 +511,40 @@ function resolveExcavationSlot(
   );
 }
 
+function readSnapshotPickaxeCandidates(
+  snapshot: MinecraftObservationSnapshot
+): ObservedPickaxeCandidate[] {
+  const candidates: ObservedPickaxeCandidate[] = [];
+  for (let slot = 9; slot <= 44; slot += 1) {
+    const raw = jsonValue(snapshot, `inventory.slot.${slot}`, "minecraft.inventory_slot.v1");
+    if (!isRecord(raw) || typeof raw.name !== "string") continue;
+    const used = finiteNumber(raw.durabilityUsed);
+    const max = finiteNumber(raw.maxDurability);
+    candidates.push({
+      name: raw.name,
+      slot,
+      durabilityRemaining: used !== null && max !== null && max > 0 ? Math.max(0, max - used) : null,
+      maxDurability: max,
+    });
+  }
+  return candidates;
+}
+
+function readSnapshotToolDurability(
+  snapshot: MinecraftObservationSnapshot,
+  toolName: string
+): { readonly remainingDurability: number | null; readonly maxDurability: number | null } {
+  const heldRaw = jsonValue(snapshot, "self.held_item", "minecraft.inventory_slot.v1");
+  if (isRecord(heldRaw) && heldRaw.name === toolName) {
+    const used = finiteNumber(heldRaw.durabilityUsed);
+    const max = finiteNumber(heldRaw.maxDurability);
+    if (used !== null && max !== null && max > 0) {
+      return { remainingDurability: Math.max(0, max - used), maxDurability: max };
+    }
+  }
+  return { remainingDurability: null, maxDurability: null };
+}
+
 export async function excavate(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftExcavateRequest
@@ -439,8 +609,23 @@ export async function excavate(
 
   let stepsCleared = 0;
   let activeTool = request.tool;
+  const unpinnedToolItem =
+    request.tool !== undefined &&
+    request.tool.item !== "empty" &&
+    request.tool.inventorySlot === undefined
+      ? request.tool.item
+      : null;
+  let lastUnpinnedToolCount: number | null = null;
+  const toolRolloverNotes: string[] = [];
   let displacedTool: (Record<string, unknown> & { name: string }) | undefined;
   let mainInventoryToolMoved = false;
+  let undercutStairTread: MinecraftBlockPosition | null = null;
+  const visitedExcavateCells = new Set<string>();
+  let overTierWearCount = 0;
+  let overTierBlocksCount = 0;
+  let overTierToolName: string | null = null;
+  let overTierHeldTier: HighTierPickaxeName | null = null;
+  let overTierMinTier: LowTierPickaxeName | null = null;
 
   async function flushSpatial(): Promise<void> {
     if (spatialCells.length === 0 || deps.spatial === undefined) return;
@@ -501,6 +686,124 @@ export async function excavate(
         .join(", ");
       fullSummary = `${summary}; exposed=[${shown}]`;
     }
+    // Objective four-direction geometry, read once after excavation finishes
+    // or stops so the caller observes adjacent passages and ascending stairs.
+    const localProfile = status === "completed" || status === "blocked" || status === "partial"
+      ? (() => {
+          const profileFeet = after === null ? null : feetOf(after);
+          return profileFeet === null
+            ? undefined
+            : buildExcavateLocalProfile(
+                (cells) => deps.body.readBlocks(cells),
+                profileFeet,
+                request.direction ?? "N"
+              );
+        })()
+      : undefined;
+    if (localProfile !== undefined) {
+      fullSummary = `${fullSummary}; localProfile: ${formatLocalProfile(localProfile)}`;
+      if (typeof deps.spatial?.queryNearestCorridor === "function") {
+        const { origin, ahead, left, right } = localProfile;
+        const headingUnit =
+          request.direction === undefined ? undefined : DIRECTIONS[request.direction];
+        const backX = headingUnit ? origin.x - (headingUnit.x > 0.1 ? 1 : headingUnit.x < -0.1 ? -1 : 0) : origin.x;
+        const backZ = headingUnit ? origin.z - (headingUnit.z > 0.1 ? 1 : headingUnit.z < -0.1 ? -1 : 0) : origin.z;
+        let bestNearby: { readonly dir: string; readonly point: MinecraftBlockPosition; readonly dist: number } | null = null;
+        for (const side of [ahead, left, right]) {
+          if (side.classification !== "solid" && side.classification !== "gravity_block") continue;
+          const sideUnit = DIRECTIONS[side.direction as MinecraftExcavationDirection];
+          if (sideUnit === undefined) continue;
+          const sx = sideUnit.x > 0.1 ? 1 : sideUnit.x < -0.1 ? -1 : 0;
+          const sz = sideUnit.z > 0.1 ? 1 : sideUnit.z < -0.1 ? -1 : 0;
+          if (sx === 0 && sz === 0) continue;
+          const hit = deps.spatial.queryNearestCorridor({
+            dim: context.scope.dimension,
+            target: { x: origin.x + sx * 2, y: origin.y, z: origin.z + sz * 2 },
+            maxRadius: 1.99,
+          });
+          if (hit === null) continue;
+          const p = hit.nearestPoint;
+          if (p.x === origin.x && p.y === origin.y && p.z === origin.z) continue;
+          if (visitedExcavateCells.has(`${p.x},${p.y},${p.z}`)) continue;
+          if (p.x === backX && p.z === backZ && Math.abs(p.y - origin.y) <= 1) continue;
+          const dist = Math.hypot(p.x - origin.x, p.y - origin.y, p.z - origin.z);
+          if (dist <= 3 && (bestNearby === null || dist < bestNearby.dist)) {
+            bestNearby = { dir: side.direction, point: p, dist };
+          }
+        }
+        if (bestNearby !== null) {
+          fullSummary = `${fullSummary}; nearbyKnownCorridor=${bestNearby.dir}:(${bestNearby.point.x},${bestNearby.point.y},${bestNearby.point.z})`;
+        }
+      }
+    }
+    if (
+      undercutStairTread !== null &&
+      cells.some(
+        (c) =>
+          c.x === undercutStairTread!.x &&
+          c.y === undercutStairTread!.y &&
+          c.z === undercutStairTread!.z
+      )
+    ) {
+      fullSummary =
+        `${fullSummary}; undercut_notice: mined stair tread support at ` +
+        `(${undercutStairTread.x},${undercutStairTread.y},${undercutStairTread.z}) ` +
+        `beneath an open ascending passage`;
+    }
+    if (
+      overTierWearCount > 0 &&
+      overTierToolName !== null &&
+      overTierHeldTier !== null &&
+      overTierMinTier !== null &&
+      after !== null
+    ) {
+      const overTierNote = formatOverTierPickaxeWearFact({
+        toolName: overTierToolName,
+        heldTier: overTierHeldTier,
+        minimumTier: overTierMinTier,
+        wearCount: overTierWearCount,
+        blockScope: `${overTierBlocksCount} block(s)`,
+        ...readSnapshotToolDurability(after, overTierToolName),
+        lowerTierPickaxes: formatLowerTierPickaxes(
+          readSnapshotPickaxeCandidates(after),
+          overTierHeldTier,
+          overTierMinTier
+        ),
+      });
+      if (overTierNote !== null) {
+        diagnostics.push(overTierNote);
+        fullSummary = `${fullSummary}; ${overTierNote}`;
+      }
+    }
+    if (toolRolloverNotes.length > 0) {
+      for (const note of toolRolloverNotes) {
+        diagnostics.push(note);
+      }
+      fullSummary = `${fullSummary}; ${toolRolloverNotes.join("; ")}`;
+    }
+    if (
+      request.tool?.inventorySlot !== undefined &&
+      request.tool.item !== "empty" &&
+      after !== null &&
+      cells.length > 0
+    ) {
+      const heldRaw = jsonValue(after, "self.held_item", "minecraft.inventory_slot.v1");
+      const effectivePinnedSlot =
+        isRecord(heldRaw) &&
+        heldRaw.name === request.tool.item &&
+        typeof heldRaw.slot === "number"
+          ? heldRaw.slot
+          : request.tool.inventorySlot;
+      const lowerPlainNote = formatLowerDurabilityPlainToolsFact(
+        after,
+        request.tool.item,
+        effectivePinnedSlot
+      );
+      if (lowerPlainNote !== null) {
+        diagnostics.push(lowerPlainNote);
+        fullSummary = `${fullSummary}; note: ${lowerPlainNote}`;
+      }
+    }
     const resultBase = capabilityResultBase(context, {
       status,
       stopReason,
@@ -512,7 +815,7 @@ export async function excavate(
     });
     return Object.freeze({
       ...resultBase,
-      direction: request.direction,
+      direction: request.direction ?? null,
       mode: request.mode,
       startCell: fields.startCell,
       cells: Object.freeze([...cells]),
@@ -523,6 +826,7 @@ export async function excavate(
       ...(exposedList.length === 0
         ? {}
         : { exposedBlocks: Object.freeze(exposedList) }),
+      ...(localProfile === undefined ? {} : { localProfile }),
     });
   }
 
@@ -531,17 +835,26 @@ export async function excavate(
       request.mode !== "tunnel" &&
       request.mode !== "stairs_down" &&
       request.mode !== "stairs" &&
-      request.mode !== "stairs_up"
+      request.mode !== "stairs_up" &&
+      request.mode !== "shaft_down"
     ) {
-      throw new TypeError("mode must be tunnel, stairs_down, stairs_up, or stairs");
+      throw new TypeError("mode must be tunnel, stairs_down, stairs_up, stairs, or shaft_down");
     }
     const isStairsDown =
       request.mode === "stairs" || request.mode === "stairs_down";
-    const unit = DIRECTIONS[request.direction];
+    const isShaftDown = request.mode === "shaft_down";
+    if (isShaftDown && request.direction !== undefined && DIRECTIONS[request.direction] === undefined) {
+      throw new TypeError("direction must be a compass direction");
+    }
+    const unit = isShaftDown
+      ? { x: 0, z: 0 }
+      : request.direction === undefined
+        ? undefined
+        : DIRECTIONS[request.direction];
     if (unit === undefined) {
       throw new TypeError("direction must be a compass direction");
     }
-    if (request.mode !== "tunnel" && unit.x !== 0 && unit.z !== 0) {
+    if (!isShaftDown && request.mode !== "tunnel" && unit.x !== 0 && unit.z !== 0) {
       throw new TypeError("stairs_down and stairs_up require cardinal directions N, E, S, W");
     }
     const length = boundedInteger(request.length, "length", 1, 32, 1);
@@ -550,8 +863,11 @@ export async function excavate(
         startCell: null, planned: length, lastBlock: null,
       }, null);
     }
-    const perStepCells =
-      isStairsDown || request.mode === "stairs_up" ? 3 : 2;
+    const perStepCells = isShaftDown
+      ? 1
+      : isStairsDown || request.mode === "stairs_up"
+        ? 3
+        : 2;
     const fullClearBudget = length * perStepCells + (request.mode === "stairs_up" ? 1 : 0);
     const maxActions = boundedInteger(
       request.authorization.maxActions,
@@ -647,8 +963,11 @@ export async function excavate(
     const startCenterZ = startCell.z + 0.5;
     const shiftedX = startCell.x !== rawCellX;
     const shiftedZ = startCell.z !== rawCellZ;
-    const perpendicularOffset =
-      unit.x === 0 ? Math.abs(startCenterX - start.x) : Math.abs(startCenterZ - start.z);
+    const perpendicularOffset = isShaftDown
+      ? Math.max(Math.abs(startCenterX - start.x), Math.abs(startCenterZ - start.z))
+      : unit.x === 0
+        ? Math.abs(startCenterX - start.x)
+        : Math.abs(startCenterZ - start.z);
     if (
       (perpendicularOffset > 0.15 || shiftedX || shiftedZ) &&
       booleanValue(before, "self.on_ground") !== false &&
@@ -676,9 +995,9 @@ export async function excavate(
         }
         const alignReceipt = await deps.body.actions.walkWaypoints({
           waypoints: [{
-            x: unit.x === 0 || shiftedX ? startCenterX : start.x,
+            x: isShaftDown || unit.x === 0 || shiftedX ? startCenterX : start.x,
             y: start.y,
-            z: unit.z === 0 || shiftedZ ? startCenterZ : start.z,
+            z: isShaftDown || unit.z === 0 || shiftedZ ? startCenterZ : start.z,
           }],
           maxDurationMs: 1_500,
           ...(request.signal === undefined ? {} : { signal: request.signal }),
@@ -698,6 +1017,588 @@ export async function excavate(
       }
     }
     const preDigMovementActions = actions.length;
+    const excavateClock = deps.now ?? Date.now;
+    const excavateCorridorOpId = `excavate:${excavateClock()}:${startCell.x},${startCell.y},${startCell.z}`;
+    const recordExcavateStance = (
+      position: MinecraftBlockPosition,
+      bidirectional: boolean
+    ): void => {
+      visitedExcavateCells.add(`${position.x},${position.y},${position.z}`);
+      if (typeof deps.spatial?.recordCorridorTransition !== "function") return;
+      try {
+        deps.spatial.recordCorridorTransition({
+          dim: context.scope.dimension,
+          position,
+          observedAt: excavateClock(),
+          operationId: excavateCorridorOpId,
+          bidirectional,
+          maxGapMs: 30_000,
+        });
+      } catch {
+        // Derived corridor index failures must never interrupt excavation.
+      }
+    };
+    recordExcavateStance(startCell, false);
+
+    const checkHarvestTierStop = async (
+      entries: ReadonlyArray<{
+        readonly position: MinecraftBlockPosition;
+        readonly fact: MinecraftBlockReadFact;
+      }>,
+      snap: MinecraftObservationSnapshot
+    ): Promise<MinecraftExcavateResult | null> => {
+      if (entries.length === 0) return null;
+      let effectiveToolName: string | null | undefined;
+      if (activeTool !== undefined) {
+        effectiveToolName = activeTool.item === "empty" ? null : activeTool.item;
+      } else if (displacedTool !== undefined) {
+        effectiveToolName = displacedTool.name;
+      } else {
+        const held = heldItemOf(snap);
+        if (held.known) effectiveToolName = held.item?.name ?? null;
+      }
+      if (effectiveToolName === undefined) return null;
+      for (const entry of entries) {
+        const blockName = entry.fact.block;
+        if (blockName === null) continue;
+        const req = toolRequirementFor(blockName);
+        const hardNoPickaxe =
+          (req === null || req.toolClass === "none") &&
+          requiresPickaxeToHarvest(blockName) &&
+          (effectiveToolName === null ||
+            !effectiveToolName.endsWith("_pickaxe"));
+        const tierMismatch =
+          req !== null &&
+          req.toolClass === "pickaxe" &&
+          (effectiveToolName === null ||
+            !heldMatchesToolRequirement(effectiveToolName, req));
+        if (hardNoPickaxe || tierMismatch) {
+          await flushSpatial();
+          const handLabel =
+            effectiveToolName === null ? "empty hand" : effectiveToolName;
+          const needLabel =
+            req !== null && req.toolClass === "pickaxe" && req.minimumTier !== "none"
+              ? `${req.minimumTier} pickaxe or higher`
+              : "a pickaxe";
+          return finish(
+            cells.length > 0 ? "partial" : "blocked",
+            "tool_required_for_harvest",
+            `excavate stopped before breaking ${blockName} at (${entry.position.x},${entry.position.y},${entry.position.z}) with ${handLabel}: ${blockName} requires ${needLabel} for item drops (breaking without one still breaks the block slowly with no drop) — pass tool: { item } (omit inventorySlot unless pinning a specific slot) or equip the required pickaxe for drops, or call block.mine directly if you intentionally want to break ${blockName} without drops`,
+            { startCell, planned: length, lastBlock: blockName },
+            snap
+          );
+        }
+      }
+      return null;
+    };
+
+    const lookupBodyCell = (
+      pos: MinecraftBlockPosition
+    ): "solid" | "non_solid" | "not_loaded" => {
+      const fact = deps.body.readBlocks([pos]).facts[0];
+      if (fact === undefined || fact.status !== "observed") return "not_loaded";
+      return isSupportBlock(fact) ? "solid" : "non_solid";
+    };
+
+    if (isShaftDown) {
+      const isVisiblyTransparentUnderfoot = (block: string | null): boolean =>
+        block !== null &&
+        (block.endsWith("_leaves") ||
+          block.endsWith("glass") ||
+          block.endsWith("_glass_pane") ||
+          block === "ice" ||
+          block === "scaffolding");
+
+      for (let step = 1; step <= length && stepsCleared < length; step += 1) {
+        if (request.signal?.aborted) {
+          await flushSpatial();
+          return finish("cancelled", "aborted", "excavate was cancelled", {
+            startCell, planned: length, lastBlock,
+          }, deps.body.captureSnapshot());
+        }
+        if (!capabilityScopeCurrent(context)) {
+          return finish("unknown", "scope_changed", "the environment changed during excavation", {
+            startCell, planned: length, lastBlock,
+          }, null);
+        }
+        let current =
+          stepSnapshot ?? deps.body.captureSnapshot({ includeNotableBlocks: false });
+        stepSnapshot = null;
+        if (booleanValue(current, "self.on_ground") === false) {
+          const settleDeadline = Date.now() + 450;
+          while (Date.now() < settleDeadline && !request.signal?.aborted) {
+            await sleepAbortable(50, request.signal);
+            current = deps.body.captureSnapshot({ includeNotableBlocks: false });
+            if (booleanValue(current, "self.on_ground") !== false) break;
+          }
+          if (request.signal?.aborted) {
+            await flushSpatial();
+            return finish("cancelled", "aborted", "excavate was cancelled", {
+              startCell, planned: length, lastBlock,
+            }, deps.body.captureSnapshot());
+          }
+        }
+        const hostileHit = hostileWatch?.check(current) ?? null;
+        if (hostileHit !== null) {
+          await flushSpatial();
+          const stopFeet = feetOf(current);
+          const posText =
+            stopFeet === null
+              ? ""
+              : `; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)})`;
+          return finish(
+            cells.length > 0 ? "partial" : "blocked",
+            "observed_hostile",
+            `excavate stopped at step ${step}/${length}: observed approaching hostile ${hostileHit.summary} (within stopOnHostileDistance=${hostileWatch!.maxDistance}m; ${cells.length} block(s) mined${posText})`,
+            { startCell, planned: length, lastBlock },
+            current
+          );
+        }
+        const feet = feetOf(current);
+        if (feet === null) {
+          await flushSpatial();
+          return finish("unknown", "position_unreadable", "the body position became unreadable", {
+            startCell, planned: length, lastBlock,
+          }, current);
+        }
+        const curCellY = Math.floor(feet.y + 0.15);
+        if (startCell.y - curCellY >= length) {
+          stepsCleared = length;
+          break;
+        }
+        const blockStopStatus: MinecraftCapabilityStatus =
+          cells.length > 0 ? "partial" : "blocked";
+        if (booleanValue(current, "self.on_ground") === false) {
+          await flushSpatial();
+          return finish(
+            blockStopStatus,
+            "support_missing",
+            `excavate shaft_down stopped at step ${step}/${length}: body is not grounded at (${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)})`,
+            { startCell, planned: length, lastBlock },
+            current
+          );
+        }
+        const colX = Math.floor(feet.x);
+        const colZ = Math.floor(feet.z);
+        const targetPos: MinecraftBlockPosition = { x: colX, y: curCellY - 1, z: colZ };
+        const eye: MinecraftCapabilityVec3 = { x: feet.x, y: feet.y + EYE_HEIGHT, z: feet.z };
+        const targetFact = deps.body.readBlocks([targetPos]).facts[0];
+        if (targetFact === undefined || targetFact.status !== "observed") {
+          await flushSpatial();
+          return finish(
+            blockStopStatus,
+            "cell_not_observed",
+            `cell (${targetPos.x},${targetPos.y},${targetPos.z}) beneath feet is not currently loaded`,
+            { startCell, planned: length, lastBlock },
+            current
+          );
+        }
+        lastBlock = targetFact.block;
+        if (targetFact.block !== null && LIQUID_BLOCKS.has(targetFact.block)) {
+          await flushSpatial();
+          return finish(
+            blockStopStatus,
+            "liquid_in_cell",
+            `cell (${targetPos.x},${targetPos.y},${targetPos.z}) beneath feet is ${targetFact.block}; shaft_down stops`,
+            { startCell, planned: length, lastBlock: targetFact.block },
+            current
+          );
+        }
+        if (targetFact.block !== null && GRAVITY_BLOCKS.has(targetFact.block)) {
+          await flushSpatial();
+          return finish(
+            blockStopStatus,
+            "gravity_block",
+            `cell (${targetPos.x},${targetPos.y},${targetPos.z}) beneath feet is ${targetFact.block}; no collapse risk is taken (use block.mine on individual ${targetFact.block} cells if you intentionally want to clear them)`,
+            { startCell, planned: length, lastBlock: targetFact.block },
+            current
+          );
+        }
+        if (targetFact.block !== null && matchesStopBlock(targetFact.block)) {
+          const key = `${targetPos.x},${targetPos.y},${targetPos.z}`;
+          if (!exposedByKey.has(key) && exposedByKey.size < 16) {
+            exposedByKey.set(key, Object.freeze({ block: targetFact.block, position: targetPos }));
+          }
+          await flushSpatial();
+          const label = formatExposedBlock({ block: targetFact.block, position: targetPos }, feet);
+          return finish(
+            cells.length > 0 ? "partial" : "completed",
+            "observed_stop_block",
+            `excavate shaft_down stopped at step ${step}/${length}: standing on requested stop block ${label} (${cells.length} block(s) mined; position=(${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}))`,
+            { startCell, planned: length, lastBlock: targetFact.block },
+            current
+          );
+        }
+        if (targetFact.block !== null && BODY_PASSABLE.has(targetFact.block)) {
+          await flushSpatial();
+          return finish(
+            blockStopStatus,
+            "support_missing",
+            `cell (${targetPos.x},${targetPos.y},${targetPos.z}) beneath feet is already passable (${targetFact.block}); shaft_down stops`,
+            { startCell, planned: length, lastBlock: targetFact.block },
+            current
+          );
+        }
+        // Zero-x-ray safety check: ONLY when the block underfoot is physically
+        // transparent (e.g. tree canopy *_leaves or glass) can the player see
+        // open air or lava directly below it before mining.
+        if (isVisiblyTransparentUnderfoot(targetFact.block)) {
+          const belowProbe: MinecraftBlockPosition[] = [
+            { x: colX, y: targetPos.y - 1, z: colZ },
+            { x: colX, y: targetPos.y - 2, z: colZ },
+            { x: colX, y: targetPos.y - 3, z: colZ },
+          ];
+          const belowFacts = deps.body.readBlocks(belowProbe).facts;
+          let contiguousAir = 0;
+          for (let i = 0; i < belowFacts.length; i += 1) {
+            const bf = belowFacts[i]!;
+            const bp = belowProbe[i]!;
+            if (bf.status !== "observed" || bf.block === null) break;
+            if (LAVA_BLOCKS.has(bf.block)) {
+              await flushSpatial();
+              return finish(
+                blockStopStatus,
+                "exposed_fluid",
+                `excavate shaft_down stopped before mining transparent ${targetFact.block} at (${targetPos.x},${targetPos.y},${targetPos.z}): visible ${bf.block} directly below at (${bp.x},${bp.y},${bp.z})`,
+                { startCell, planned: length, lastBlock: bf.block },
+                current
+              );
+            }
+            if (BODY_PASSABLE.has(bf.block) && !LIQUID_BLOCKS.has(bf.block)) {
+              contiguousAir += 1;
+            } else {
+              break;
+            }
+          }
+          if (contiguousAir >= 3) {
+            await flushSpatial();
+            return finish(
+              blockStopStatus,
+              "unsafe_drop_below",
+              `excavate shaft_down stopped before mining transparent ${targetFact.block} at (${targetPos.x},${targetPos.y},${targetPos.z}): >=4-block open drop visible directly below (move sideways onto trunk/lower branch or use water/climbables)`,
+              { startCell, planned: length, lastBlock: targetFact.block },
+              current
+            );
+          }
+        }
+        const tierStop = await checkHarvestTierStop([{ position: targetPos, fact: targetFact }], current);
+        if (tierStop !== null) return tierStop;
+        if (cells.length >= maxActions) {
+          await flushSpatial();
+          return finish(
+            "partial",
+            "action_budget",
+            `excavate stopped at its action budget after ${stepsCleared}/${length} shaft_down step(s) (${cells.length} block(s) mined)`,
+            { startCell, planned: length, lastBlock },
+            deps.body.captureSnapshot()
+          );
+        }
+        if (
+          distance(eye, {
+            x: targetPos.x + 0.5,
+            y: targetPos.y + 0.5,
+            z: targetPos.z + 0.5,
+          }) > EDIT_REACH
+        ) {
+          await flushSpatial();
+          return finish(
+            blockStopStatus,
+            "out_of_reach",
+            `excavate shaft_down stopped: cell (${targetPos.x},${targetPos.y},${targetPos.z}) is outside reach`,
+            { startCell, planned: length, lastBlock },
+            current
+          );
+        }
+        const blockedBeforeDig = dispatchBlocker(context, request.signal, undefined, actions.length > 0);
+        if (blockedBeforeDig !== null) {
+          await flushSpatial();
+          return finish(blockedBeforeDig.status, blockedBeforeDig.stopReason, "excavate stopped before the dig dispatch", {
+            startCell, planned: length, lastBlock,
+          }, deps.body.captureSnapshot());
+        }
+        if (unpinnedToolItem === null && mainInventoryToolMoved && activeTool !== undefined) {
+          const heldCheck = heldItemOf(deps.body.captureSnapshot());
+          const expectedItem = activeTool.item === "empty" ? null : activeTool.item;
+          if (heldCheck.known && (heldCheck.item?.name ?? null) !== expectedItem) {
+            await flushSpatial();
+            return finish(
+              "partial",
+              "tool_no_longer_held",
+              expectedItem === null
+                ? `excavate stopped at step ${step}: the main hand is no longer empty`
+                : `excavate stopped at step ${step}: delegated tool ${expectedItem} is no longer in the main hand`,
+              { startCell, planned: length, lastBlock },
+              deps.body.captureSnapshot()
+            );
+          }
+        }
+        let digTool = activeTool;
+        if (unpinnedToolItem !== null) {
+          const plainCandidates = resolvePlainDurableToolSlots(current, unpinnedToolItem);
+          if (plainCandidates !== null && plainCandidates.length > 0) {
+            const picked = plainCandidates[0]!;
+            if (
+              lastUnpinnedToolCount !== null &&
+              plainCandidates.length < lastUnpinnedToolCount
+            ) {
+              toolRolloverNotes.push(
+                `rolled over depleted ${unpinnedToolItem} -> s${picked.slot} (${picked.remainingDurability}/${picked.maxDurability})`
+              );
+            }
+            lastUnpinnedToolCount = plainCandidates.length;
+            digTool = { item: unpinnedToolItem, inventorySlot: picked.slot };
+          }
+        }
+        const receipt = await deps.body.actions.mineCell({
+          position: targetPos,
+          ...(targetFact.block === null ? {} : { expectedBlock: targetFact.block }),
+          ...(digTool === undefined ? {} : { tool: digTool }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        actions.push(actionRef(receipt));
+        const mapped = mapActionReceiptStatus(receipt);
+        if (mapped.status !== "completed") {
+          await flushSpatial();
+          const detail = receipt.summary ? ` (${receipt.summary})` : "";
+          return finish(mapped.status, mapped.stopReason, `excavate shaft_down stopped at step ${step}: ${mapped.stopReason}${detail}`, {
+            startCell, planned: length, lastBlock,
+          }, receipt.status === "unknown" ? null : deps.body.captureSnapshot());
+        }
+        if (targetFact.block !== null) {
+          const harvest = receipt.observedEffects?.find(({ kind }) => kind === "block.harvest")?.observed;
+          const harvestRec = isRecord(harvest) ? harvest : null;
+          const usedTool =
+            typeof harvestRec?.heldItem === "string"
+              ? harvestRec.heldItem
+              : digTool?.item ?? heldItemOf(current).item?.name ?? null;
+          if (usedTool !== null && harvestRec?.canHarvest !== false) {
+            const wear =
+              finiteNumber(harvestRec?.durabilitySpent) ??
+              vanillaBlockMineDurabilityCost(usedTool, targetFact.block);
+            const overkill = wear > 0 ? highTierPickaxeOverkillForBlock(usedTool, targetFact.block) : null;
+            if (overkill !== null) {
+              overTierWearCount += wear;
+              overTierBlocksCount += 1;
+              overTierToolName = usedTool;
+              overTierHeldTier = overkill.heldTier;
+              if (overkill.minimumTier === "stone" || overTierMinTier === null) {
+                overTierMinTier = overkill.minimumTier;
+              }
+            }
+          }
+        }
+        if (
+          unpinnedToolItem === null &&
+          !mainInventoryToolMoved &&
+          digTool?.inventorySlot !== undefined &&
+          (digTool.inventorySlot < 36 || digTool.inventorySlot > 44) &&
+          activeTool !== undefined
+        ) {
+          if (activeTool.inventorySlot !== undefined) {
+            activeTool = { item: activeTool.item };
+          }
+          mainInventoryToolMoved = true;
+        }
+        if (activeTool?.item === "empty" && activeTool.inventorySlot !== undefined) {
+          activeTool = { item: "empty" };
+        }
+        cells.push(targetPos);
+        if (deps.spatial !== undefined) {
+          spatialCells.push(targetPos);
+        }
+
+        // Wait briefly for gravity to drop and settle the body into the mined cell.
+        let afterMine = deps.body.captureSnapshot({ includeNotableBlocks: false });
+        let landed = feetOf(afterMine);
+        const settleDrop = async (timeoutMs: number): Promise<void> => {
+          const deadline = Date.now() + timeoutMs;
+          while (Date.now() < deadline && !request.signal?.aborted) {
+            if (
+              landed !== null &&
+              landed.y <= feet.y - 0.5 &&
+              booleanValue(afterMine, "self.on_ground") !== false
+            ) {
+              break;
+            }
+            await sleepAbortable(50, request.signal);
+            afterMine = deps.body.captureSnapshot({ includeNotableBlocks: false });
+            landed = feetOf(afterMine);
+          }
+        };
+        await settleDrop(500);
+        if (request.signal?.aborted) {
+          await flushSpatial();
+          return finish("cancelled", "aborted", "excavate was cancelled while settling into vertical shaft", {
+            startCell, planned: length, lastBlock,
+          }, deps.body.captureSnapshot());
+        }
+        // If slightly snagged on a rim edge after mining directly below, center once.
+        if (
+          landed !== null &&
+          landed.y > feet.y - 0.5 &&
+          booleanValue(afterMine, "self.on_ground") !== false &&
+          typeof deps.body.actions.walkWaypoints === "function" &&
+          Math.hypot(colX + 0.5 - landed.x, colZ + 0.5 - landed.z) > 0.08
+        ) {
+          const blockedRecenter = dispatchBlocker(context, request.signal, undefined, true);
+          if (blockedRecenter !== null) {
+            await flushSpatial();
+            return finish(blockedRecenter.status, blockedRecenter.stopReason, "excavate stopped before centering over vertical shaft", {
+              startCell, planned: length, lastBlock,
+            }, afterMine);
+          }
+          const recenter = await deps.body.actions.walkWaypoints({
+            waypoints: [{ x: colX + 0.5, y: landed.y, z: colZ + 0.5 }],
+            maxDurationMs: 1_000,
+            ...(request.signal === undefined ? {} : { signal: request.signal }),
+          });
+          actions.push(actionRef(recenter));
+          const mappedRecenter = mapActionReceiptStatus(recenter);
+          if (mappedRecenter.status === "cancelled" || mappedRecenter.status === "unknown") {
+            await flushSpatial();
+            return finish(mappedRecenter.status, mappedRecenter.stopReason, `excavate stopped while centering over vertical shaft: ${recenter.summary}`, {
+              startCell, planned: length, lastBlock,
+            }, mappedRecenter.status === "cancelled" ? deps.body.captureSnapshot() : null);
+          }
+          afterMine = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          landed = feetOf(afterMine);
+          await settleDrop(350);
+        }
+        if (landed === null) {
+          await flushSpatial();
+          return finish("unknown", "position_unreadable", "the body position became unreadable after vertical dig", {
+            startCell, planned: length, lastBlock,
+          }, afterMine);
+        }
+        const newCellY = Math.floor(landed.y + 0.15);
+        const droppedLayers = curCellY - newCellY;
+        const newFloorPos: MinecraftBlockPosition = { x: colX, y: newCellY - 1, z: colZ };
+        const adjPositions: MinecraftBlockPosition[] = [
+          { x: targetPos.x - 1, y: targetPos.y, z: targetPos.z },
+          { x: targetPos.x + 1, y: targetPos.y, z: targetPos.z },
+          { x: targetPos.x, y: targetPos.y, z: targetPos.z - 1 },
+          { x: targetPos.x, y: targetPos.y, z: targetPos.z + 1 },
+          newFloorPos,
+        ];
+        if (deps.spatial !== undefined) {
+          spatialCells.push(...adjPositions, { x: colX, y: newCellY, z: colZ });
+        }
+        const adjFacts = deps.body.readBlocks(adjPositions).facts;
+        let exposedFluid: { readonly fluid: string; readonly fluidPosition: MinecraftBlockPosition } | null = null;
+        let matchedStopBlock: { readonly block: string; readonly position: MinecraftBlockPosition } | null = null;
+        for (let i = 0; i < adjFacts.length; i += 1) {
+          const fact = adjFacts[i]!;
+          const pos = adjPositions[i]!;
+          if (fact.status !== "observed" || fact.block === null) continue;
+          const key = `${pos.x},${pos.y},${pos.z}`;
+          if (
+            LIQUID_BLOCKS.has(fact.block) &&
+            (exposedFluid === null || (fact.block === "lava" && exposedFluid.fluid !== "lava"))
+          ) {
+            exposedFluid = { fluid: fact.block, fluidPosition: pos };
+          }
+          const isStopMatch = matchesStopBlock(fact.block);
+          if (isStopMatch || isNotableExposedBlock(fact.block)) {
+            if (!exposedByKey.has(key) && exposedByKey.size < 16) {
+              exposedByKey.set(key, Object.freeze({ block: fact.block, position: pos }));
+            }
+            if (isStopMatch && matchedStopBlock === null) {
+              matchedStopBlock = { block: fact.block, position: pos };
+            }
+          }
+        }
+        if (droppedLayers > 0 && booleanValue(afterMine, "self.on_ground") !== false) {
+          stepsCleared = Math.min(length, Math.max(stepsCleared + 1, startCell.y - newCellY));
+          stepsAdvanced += 1;
+          recordExcavateStance({ x: Math.floor(landed.x), y: newCellY, z: Math.floor(landed.z) }, false);
+        }
+        if (exposedFluid !== null) {
+          await flushSpatial();
+          const stopSnap = deps.body.captureSnapshot();
+          const stopFeet = feetOf(stopSnap);
+          const posText =
+            stopFeet === null
+              ? ""
+              : `; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)})`;
+          const fp = exposedFluid.fluidPosition;
+          const sealHint = formatFluidSealHint(
+            targetPos,
+            fp,
+            exposedFluid.fluid,
+            stopFeet,
+            stopFeet === null ? null : { x: stopFeet.x, y: stopFeet.y + EYE_HEIGHT, z: stopFeet.z },
+            lookupBodyCell
+          );
+          return finish(
+            "partial",
+            "exposed_fluid",
+            `excavate shaft_down stopped at step ${stepsCleared}/${length}: mining (${targetPos.x},${targetPos.y},${targetPos.z}) exposed ${exposedFluid.fluid} at (${fp.x},${fp.y},${fp.z}) (${cells.length} block(s) mined${posText}; ${sealHint})`,
+            { startCell, planned: length, lastBlock: exposedFluid.fluid },
+            stopSnap
+          );
+        }
+        if (droppedLayers <= 0 || booleanValue(afterMine, "self.on_ground") === false) {
+          await flushSpatial();
+          return finish(
+            "partial",
+            "advance_off_target",
+            `excavate shaft_down mined (${targetPos.x},${targetPos.y},${targetPos.z}) but body did not settle downward (observed (${landed.x.toFixed(1)},${landed.y.toFixed(1)},${landed.z.toFixed(1)}), onGround=${String(booleanValue(afterMine, "self.on_ground"))})`,
+            { startCell, planned: length, lastBlock },
+            afterMine
+          );
+        }
+        if (droppedLayers > 3) {
+          await flushSpatial();
+          return finish(
+            "partial",
+            "unsafe_drop_below",
+            `excavate shaft_down stopped after unexpected ${droppedLayers}-block drop into (${Math.floor(landed.x)},${newCellY},${Math.floor(landed.z)}) (${cells.length} block(s) mined)`,
+            { startCell, planned: length, lastBlock },
+            afterMine
+          );
+        }
+        if (spatialCells.length >= 32) {
+          await flushSpatial();
+        }
+        if (matchedStopBlock !== null) {
+          await flushSpatial();
+          const stopSnap = deps.body.captureSnapshot();
+          const stopFeet = feetOf(stopSnap);
+          const label = formatExposedBlock(matchedStopBlock, stopFeet);
+          const posText =
+            stopFeet === null
+              ? ""
+              : `; position=(${stopFeet.x.toFixed(1)},${stopFeet.y.toFixed(1)},${stopFeet.z.toFixed(1)})`;
+          return finish(
+            stepsCleared < length ? "partial" : "completed",
+            "observed_stop_block",
+            `excavate shaft_down stopped at step ${stepsCleared}/${length}: observed requested stop block ${label} (${cells.length} block(s) mined${posText})`,
+            { startCell, planned: length, lastBlock: matchedStopBlock.block },
+            stopSnap
+          );
+        }
+        stepSnapshot = afterMine;
+      }
+
+      await flushSpatial();
+      const last = deps.body.captureSnapshot();
+      const endFeet = feetOf(last);
+      const endLabel =
+        endFeet === null
+          ? ""
+          : `; position=(${endFeet.x.toFixed(1)},${endFeet.y.toFixed(1)},${endFeet.z.toFixed(1)})`;
+      const endCellY = endFeet === null ? startCell.y - stepsCleared : Math.floor(endFeet.y + 0.15);
+      const done = stepsCleared >= length;
+      return finish(
+        done ? "completed" : "partial",
+        done ? null : "action_budget",
+        done
+          ? `excavate completed ${stepsCleared}/${length} shaft_down step(s), descending vertically (y ${startCell.y} -> ${endCellY}) (${cells.length} block(s) mined${endLabel})`
+          : `excavate stopped at its action budget after ${stepsCleared}/${length} shaft_down step(s) (y ${startCell.y} -> ${endCellY}) (${cells.length} block(s) mined${endLabel})`,
+        { startCell, planned: length, lastBlock },
+        last
+      );
+    }
 
     for (let step = 1; step <= length; step += 1) {
       if (request.signal?.aborted) {
@@ -793,90 +1694,6 @@ export async function excavate(
       }
       const footFact = columnFacts[request.mode === "stairs_up" ? columnFacts.length - 2 : columnFacts.length - 1]!;
       lastBlock = footFact.block;
-      let pendingUndercut: {
-        readonly supportCell: MinecraftBlockPosition;
-        readonly upperDropCell: MinecraftBlockPosition;
-      } | null = null;
-      if (
-        step === 1 &&
-        isStairsDown &&
-        isSupportBlock(columnFacts[1]!) &&
-        isPassableBlock(columnFacts[0]!) &&
-        ceilingFact.status === "observed" &&
-        isPassableBlock(ceilingFact)
-      ) {
-        const upperStepFloor = {
-          x: Math.floor(startCell.x + unit.x * 2),
-          y: startCell.y + 1,
-          z: Math.floor(startCell.z + unit.z * 2),
-        };
-        const upperFacts = deps.body.readBlocks([
-          upperStepFloor,
-          { ...upperStepFloor, y: upperStepFloor.y + 1 },
-          { ...upperStepFloor, y: upperStepFloor.y + 2 },
-        ]).facts;
-        if (
-          upperFacts.length === 3 &&
-          isSupportBlock(upperFacts[0]!) &&
-          isPassableBlock(upperFacts[1]!) &&
-          isPassableBlock(upperFacts[2]!)
-        ) {
-          pendingUndercut = {
-            supportCell: columnCells[1]!,
-            upperDropCell: { ...upperStepFloor, y: upperStepFloor.y + 1 },
-          };
-        }
-      } else if (
-        request.mode === "tunnel" &&
-        ceilingFact.status === "observed" &&
-        isPassableBlock(ceilingFact)
-      ) {
-        const nx = Math.floor(cell.x + unit.x);
-        const nz = Math.floor(cell.z + unit.z);
-        if (isSupportBlock(columnFacts[0]!)) {
-          const upperFloor = { x: nx, y: cell.y + 2, z: nz };
-          const stairFacts = deps.body.readBlocks([
-            { x: cell.x, y: cell.y + 3, z: cell.z },
-            upperFloor,
-            { ...upperFloor, y: upperFloor.y + 1 },
-            { ...upperFloor, y: upperFloor.y + 2 },
-          ]).facts;
-          if (
-            stairFacts.length === 4 &&
-            isPassableBlock(stairFacts[0]!) &&
-            isSupportBlock(stairFacts[1]!) &&
-            isPassableBlock(stairFacts[2]!) &&
-            isPassableBlock(stairFacts[3]!)
-          ) {
-            pendingUndercut = {
-              supportCell: columnCells[0]!,
-              upperDropCell: { ...upperFloor, y: upperFloor.y + 1 },
-            };
-          }
-        } else if (
-          step === 1 &&
-          isPassableBlock(columnFacts[0]!) &&
-          isSupportBlock(columnFacts[1]!)
-        ) {
-          const upperFloor = { x: nx, y: cell.y + 1, z: nz };
-          const stairFacts = deps.body.readBlocks([
-            upperFloor,
-            { ...upperFloor, y: upperFloor.y + 1 },
-            { ...upperFloor, y: upperFloor.y + 2 },
-          ]).facts;
-          if (
-            stairFacts.length === 3 &&
-            isSupportBlock(stairFacts[0]!) &&
-            isPassableBlock(stairFacts[1]!) &&
-            isPassableBlock(stairFacts[2]!)
-          ) {
-            pendingUndercut = {
-              supportCell: cell,
-              upperDropCell: { ...upperFloor, y: upperFloor.y + 1 },
-            };
-          }
-        }
-      }
       // When excavating stairs_down, columnCells[2] (cell.y) and support (cell.y - 1)
       // lie beneath columnCells[1] (cell.y + 1) and behind the player's standing floor.
       // When columnCells[1] is opaque solid rock, do not X-ray buried cells before digging;
@@ -885,13 +1702,6 @@ export async function excavate(
       const preDigColumnCount = lowerCellConcealed
         ? columnCells.length - 1
         : columnCells.length;
-      const lookupBodyCell = (
-        pos: MinecraftBlockPosition
-      ): "solid" | "non_solid" | "not_loaded" => {
-        const fact = deps.body.readBlocks([pos]).facts[0];
-        if (fact === undefined || fact.status !== "observed") return "not_loaded";
-        return isSupportBlock(fact) ? "solid" : "non_solid";
-      };
 
       for (let i = 0; i < preDigColumnCount; i += 1) {
         const fact = columnFacts[i]!;
@@ -1130,58 +1940,43 @@ export async function excavate(
           toMine.push({ position: columnCells[i]!, fact });
         }
       }
-
-      const checkHarvestTierStop = async (
-        entries: ReadonlyArray<{
-          readonly position: MinecraftBlockPosition;
-          readonly fact: MinecraftBlockReadFact;
-        }>,
-        snap: MinecraftObservationSnapshot
-      ): Promise<MinecraftExcavateResult | null> => {
-        if (entries.length === 0) return null;
-        let effectiveToolName: string | null | undefined;
-        if (activeTool !== undefined) {
-          effectiveToolName = activeTool.item === "empty" ? null : activeTool.item;
-        } else if (displacedTool !== undefined) {
-          effectiveToolName = displacedTool.name;
-        } else {
-          const held = heldItemOf(snap);
-          if (held.known) effectiveToolName = held.item?.name ?? null;
-        }
-        if (effectiveToolName === undefined) return null;
-        for (const entry of entries) {
-          const blockName = entry.fact.block;
-          if (blockName === null) continue;
-          const req = toolRequirementFor(blockName);
-          const hardNoPickaxe =
-            (req === null || req.toolClass === "none") &&
-            requiresPickaxeToHarvest(blockName) &&
-            (effectiveToolName === null ||
-              !effectiveToolName.endsWith("_pickaxe"));
-          const tierMismatch =
-            req !== null &&
-            req.toolClass === "pickaxe" &&
-            (effectiveToolName === null ||
-              !heldMatchesToolRequirement(effectiveToolName, req));
-          if (hardNoPickaxe || tierMismatch) {
-            await flushSpatial();
-            const handLabel =
-              effectiveToolName === null ? "empty hand" : effectiveToolName;
-            const needLabel =
-              req !== null && req.toolClass === "pickaxe" && req.minimumTier !== "none"
-                ? `${req.minimumTier} pickaxe or higher`
-                : "a pickaxe";
-            return finish(
-              cells.length > 0 ? "partial" : "blocked",
-              "tool_required_for_harvest",
-              `excavate stopped before breaking ${blockName} at (${entry.position.x},${entry.position.y},${entry.position.z}) with ${handLabel}: ${blockName} requires ${needLabel} for item drops (breaking without one still breaks the block slowly with no drop) — pass tool: { item } (omit inventorySlot unless pinning a specific slot) or equip the required pickaxe for drops, or call block.mine directly if you intentionally want to break ${blockName} without drops`,
-              { startCell, planned: length, lastBlock: blockName },
-              snap
-            );
+      if (
+        undercutStairTread === null &&
+        (request.mode === "tunnel" || isStairsDown)
+      ) {
+        const treadY = isStairsDown ? cell.y + 1 : cell.y;
+        const miningTread = toMine.some(
+          ({ position, fact }) =>
+            position.x === cell.x &&
+            position.y === treadY &&
+            position.z === cell.z &&
+            isSupportBlock(fact)
+        );
+        if (miningTread) {
+          const nextX = Math.floor(startCell.x + unit.x * (step + 1));
+          const nextZ = Math.floor(startCell.z + unit.z * (step + 1));
+          const [up1, up2, nextTread, nextAir1, nextAir2] = deps.body.readBlocks([
+            { x: cell.x, y: treadY + 1, z: cell.z },
+            { x: cell.x, y: treadY + 2, z: cell.z },
+            { x: nextX, y: treadY + 1, z: nextZ },
+            { x: nextX, y: treadY + 2, z: nextZ },
+            { x: nextX, y: treadY + 3, z: nextZ },
+          ]).facts;
+          const isObservedAir = (fact: MinecraftBlockReadFact | undefined): boolean =>
+            fact?.status === "observed" && fact.block !== null && AIR_BLOCKS.has(fact.block);
+          if (
+            isObservedAir(up1) &&
+            isObservedAir(up2) &&
+            nextTread !== undefined &&
+            nextTread.status === "observed" &&
+            isSupportBlock(nextTread) &&
+            isObservedAir(nextAir1) &&
+            isObservedAir(nextAir2)
+          ) {
+            undercutStairTread = Object.freeze({ x: cell.x, y: treadY, z: cell.z });
           }
         }
-        return null;
-      };
+      }
 
       // Guard against bare-handed or under-tiered excavation of rock/ore blocks
       // that yield no drops (e.g. iron_ore with wooden_pickaxe, diamond_ore with
@@ -1233,7 +2028,7 @@ export async function excavate(
             startCell, planned: length, lastBlock,
           }, deps.body.captureSnapshot());
         }
-        if (mainInventoryToolMoved && activeTool !== undefined) {
+        if (unpinnedToolItem === null && mainInventoryToolMoved && activeTool !== undefined) {
           const heldCheck = heldItemOf(deps.body.captureSnapshot());
           const expectedItem = activeTool.item === "empty" ? null : activeTool.item;
           if (heldCheck.known && (heldCheck.item?.name ?? null) !== expectedItem) {
@@ -1250,7 +2045,26 @@ export async function excavate(
           }
         }
         let digTool = activeTool;
-        if (displacedTool !== undefined) {
+        if (unpinnedToolItem !== null) {
+          const toolSnap =
+            mineIdx === 0 && displacedTool === undefined
+              ? current
+              : deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const plainCandidates = resolvePlainDurableToolSlots(toolSnap, unpinnedToolItem);
+          if (plainCandidates !== null && plainCandidates.length > 0) {
+            const picked = plainCandidates[0]!;
+            if (
+              lastUnpinnedToolCount !== null &&
+              plainCandidates.length < lastUnpinnedToolCount
+            ) {
+              toolRolloverNotes.push(
+                `rolled over depleted ${unpinnedToolItem} -> s${picked.slot} (${picked.remainingDurability}/${picked.maxDurability})`
+              );
+            }
+            lastUnpinnedToolCount = plainCandidates.length;
+            digTool = { item: unpinnedToolItem, inventorySlot: picked.slot };
+          }
+        } else if (displacedTool !== undefined) {
           const slot = resolveExcavationSlot(current, displacedTool.name, displacedTool);
           if (slot === undefined && activeTool === undefined) {
             await flushSpatial();
@@ -1298,18 +2112,6 @@ export async function excavate(
             };
           }
         }
-        if (pendingUndercut !== null && sameCell(target.position, pendingUndercut.supportCell)) {
-          const geometry = `Mining stair support at (${cellKey(target.position)}) would leave a >=2-block drop from the upper stair cell at (${cellKey(pendingUndercut.upperDropCell)}).`;
-          diagnostics.push(`stair_undercut: step ${step}. ${geometry}`);
-          await flushSpatial();
-          return finish(
-            cells.length + floorBlocksPlaced > 0 ? "partial" : "blocked",
-            "stair_undercut",
-            `Excavation stopped at step ${step}/${length}. ${geometry} A 90° turn or a 1-block lateral offset preserves the return stair. Use block.mine if you intend to remove that single support block.`,
-            { startCell, planned: length, lastBlock },
-            deps.body.captureSnapshot()
-          );
-        }
         const receipt = await deps.body.actions.mineCell({
           position: target.position,
           ...(target.fact.block === null ? {} : { expectedBlock: target.fact.block }),
@@ -1324,6 +2126,29 @@ export async function excavate(
           return finish(mapped.status, mapped.stopReason, `excavate stopped at step ${step}: ${mapped.stopReason}${detail}`, {
             startCell, planned: length, lastBlock,
           }, receipt.status === "unknown" ? null : deps.body.captureSnapshot());
+        }
+        if (target.fact.block !== null) {
+          const harvest = receipt.observedEffects?.find(({ kind }) => kind === "block.harvest")?.observed;
+          const harvestRec = isRecord(harvest) ? harvest : null;
+          const usedTool =
+            typeof harvestRec?.heldItem === "string"
+              ? harvestRec.heldItem
+              : digTool?.item ?? heldItemOf(current).item?.name ?? null;
+          if (usedTool !== null && harvestRec?.canHarvest !== false) {
+            const wear =
+              finiteNumber(harvestRec?.durabilitySpent) ??
+              vanillaBlockMineDurabilityCost(usedTool, target.fact.block);
+            const overkill = wear > 0 ? highTierPickaxeOverkillForBlock(usedTool, target.fact.block) : null;
+            if (overkill !== null) {
+              overTierWearCount += wear;
+              overTierBlocksCount += 1;
+              overTierToolName = usedTool;
+              overTierHeldTier = overkill.heldTier;
+              if (overkill.minimumTier === "stone" || overTierMinTier === null) {
+                overTierMinTier = overkill.minimumTier;
+              }
+            }
+          }
         }
         if (displacedFloorCandidate !== undefined && activeFloorBlock !== undefined && digTool !== undefined) {
           const afterMine = deps.body.captureSnapshot({ includeNotableBlocks: false });
@@ -1355,6 +2180,7 @@ export async function excavate(
           }
         }
         if (
+          unpinnedToolItem === null &&
           !mainInventoryToolMoved &&
           digTool?.inventorySlot !== undefined &&
           (digTool.inventorySlot < 36 || digTool.inventorySlot > 44) &&
@@ -1521,7 +2347,8 @@ export async function excavate(
         let floorReceipt = await deps.body.actions.placeCell(floorRequest);
         actions.push(actionRef(floorReceipt));
         // A single backoff can clear body overlap. It cannot expose the far face of a ledge.
-        const retreatDir = OPPOSITE_DIRECTION[request.direction];
+        const retreatDir =
+          request.direction === undefined ? undefined : OPPOSITE_DIRECTION[request.direction];
         if (
           floorReceipt.status === "rejected" &&
           floorReceipt.sdkOutcome === "not_invoked" &&
@@ -2009,12 +2836,18 @@ export async function excavate(
             { startCell, planned: length, lastBlock }, stepSnapshot);
         }
         stepsAdvanced += 1;
+        recordExcavateStance(cell, true);
       }
       // A rounded diagonal step can revisit its own floor patch without crossing a new cell.
       if (!sameCell(cell, prevCell)) {
         consecutiveOpenCavernBridgeSteps = isOpenCavernStep ? consecutiveOpenCavernBridgeSteps + 1 : 0;
       }
       stepsCleared += 1;
+      // Flush sampled staircase/tunnel voxels periodically so freshly cleared
+      // cells are ingested while still close to the bot, not only after long runs.
+      if (spatialCells.length >= 32) {
+        await flushSpatial();
+      }
 
       if (matchedStopBlock !== null) {
         await flushSpatial();
@@ -3110,6 +3943,8 @@ const GATHER_HARVESTABLE_CROPS: ReadonlySet<string> = new Set([
   "pumpkin",
   "kelp",
   "kelp_plant",
+  "cave_vines",
+  "cave_vines_plant",
 ]);
 
 function naturalRockGatherHint(bareBlock: string): string {
@@ -3143,6 +3978,8 @@ const COMMON_MINED_BLOCK_DROPS: Readonly<Record<string, string>> = Object.freeze
   deepslate_emerald_ore: "emerald",
   nether_quartz_ore: "quartz",
   nether_gold_ore: "gold_nugget",
+  cave_vines: "glow_berries",
+  cave_vines_plant: "glow_berries",
 });
 
 function expectedGatherDropItem(block: string): string {
@@ -3187,8 +4024,14 @@ export async function gather(
   let unmatchedDigDurationMs = 0;
   let unmatchedCount = 0;
   let totalNonMatchingWear = 0;
+  let overTierWearCount = 0;
+  let overTierBlocksCount = 0;
+  let overTierToolName: string | null = null;
+  let overTierHeldTier: HighTierPickaxeName | null = null;
+  let overTierMinTier: LowTierPickaxeName | null = null;
   let failedDropPickups = 0;
   let lastPickupStopReason: string | null = null;
+  const gatherToolRolloverNotes: string[] = [];
 
   function finish(
     status: MinecraftCapabilityStatus,
@@ -3236,6 +4079,60 @@ export async function gather(
           summary += `; ${toolEfficiencyNote}`;
         }
       }
+      if (
+        overTierWearCount > 0 &&
+        overTierToolName !== null &&
+        overTierHeldTier !== null &&
+        overTierMinTier !== null &&
+        stopReason !== "tool_requirement_unmet" &&
+        after !== null
+      ) {
+        const overTierNote = formatOverTierPickaxeWearFact({
+          toolName: overTierToolName,
+          heldTier: overTierHeldTier,
+          minimumTier: overTierMinTier,
+          wearCount: overTierWearCount,
+          blockScope: `${overTierBlocksCount} ${fields.block} block(s)`,
+          ...readSnapshotToolDurability(after, overTierToolName),
+          lowerTierPickaxes: formatLowerTierPickaxes(
+            readSnapshotPickaxeCandidates(after),
+            overTierHeldTier,
+            overTierMinTier
+          ),
+        });
+        if (overTierNote !== null) {
+          diagnostics.push(overTierNote);
+          summary += `; ${overTierNote}`;
+        }
+      }
+      if (gatherToolRolloverNotes.length > 0) {
+        for (const note of gatherToolRolloverNotes) {
+          diagnostics.push(note);
+        }
+        summary += `; ${gatherToolRolloverNotes.join("; ")}`;
+      }
+      if (
+        request.tool?.inventorySlot !== undefined &&
+        request.tool.item !== "empty" &&
+        after !== null
+      ) {
+        const heldRaw = jsonValue(after, "self.held_item", "minecraft.inventory_slot.v1");
+        const effectivePinnedSlot =
+          isRecord(heldRaw) &&
+          heldRaw.name === request.tool.item &&
+          typeof heldRaw.slot === "number"
+            ? heldRaw.slot
+            : request.tool.inventorySlot;
+        const lowerPlainNote = formatLowerDurabilityPlainToolsFact(
+          after,
+          request.tool.item,
+          effectivePinnedSlot
+        );
+        if (lowerPlainNote !== null) {
+          diagnostics.push(lowerPlainNote);
+          summary += `; note: ${lowerPlainNote}`;
+        }
+      }
     }
     if (
       minedCells.length > 0 && failedDropPickups > 0 &&
@@ -3280,6 +4177,7 @@ export async function gather(
     const reportClassMismatch = toolClass === "axe" || toolClass === "shovel" || toolClass === "hoe";
     const maxRadius = boundedInteger(request.maxRadius, "maxRadius", 1, 16, 10);
     const maxAge = request.matureOnly === true ? MATURE_CROP_AGE.get(bareBlock) : undefined;
+    const requireBerries = request.matureOnly === true && isCaveVineBlock(bareBlock);
     // A fully grown torchflower is a different block without an age property.
     const skipTorchflowerCrop = request.matureOnly === true && bareBlock === "torchflower_crop";
     const collectDrops = request.collectDrops !== false;
@@ -3368,6 +4266,13 @@ export async function gather(
     const cellKeyOf = (c: MinecraftBlockPosition): string => `${c.x},${c.y},${c.z}`;
     let lastSnap = before;
     let activeTool = request.tool;
+    const unpinnedGatherToolItem =
+      request.tool !== undefined &&
+      request.tool.item !== "empty" &&
+      request.tool.inventorySlot === undefined
+        ? request.tool.item
+        : null;
+    let lastUnpinnedGatherToolCount: number | null = null;
     let lastBlockerReason: string | null = null;
     let lastBlockerMessage: string | null = null;
     let candidateFailures = 0;
@@ -3445,25 +4350,31 @@ export async function gather(
         });
       const matureCandidates: MinecraftBlockPosition[] = [];
       let immatureCount = 0;
-      if (maxAge !== undefined) {
+      if (maxAge !== undefined || requireBerries) {
         for (let i = 0; i < observedCandidates.length; i += MAX_BLOCK_READS) {
           const { facts } = deps.body.readBlocks(observedCandidates.slice(i, i + MAX_BLOCK_READS));
           for (const fact of facts) {
             if (fact.status !== "observed" || fact.block !== block) continue;
-            const age = cropAge(fact);
-            if (age === maxAge) matureCandidates.push(fact.position);
-            else if (age < maxAge) immatureCount += 1;
+            if (requireBerries) {
+              const berries = readCaveVineBerriesState(fact.properties);
+              if (berries === true) matureCandidates.push(fact.position);
+              else if (berries === false) immatureCount += 1;
+            } else if (maxAge !== undefined) {
+              const age = cropAge(fact);
+              if (age === maxAge) matureCandidates.push(fact.position);
+              else if (age < maxAge) immatureCount += 1;
+            }
           }
         }
       }
-      const candidates = (maxAge === undefined ? observedCandidates : matureCandidates)
+      const candidates = (maxAge === undefined && !requireBerries ? observedCandidates : matureCandidates)
         .sort((left, right) => {
           const leftCenter = { x: left.x + 0.5, y: left.y + 0.5, z: left.z + 0.5 };
           const rightCenter = { x: right.x + 0.5, y: right.y + 0.5, z: right.z + 0.5 };
           const leftDist = distance(eye, leftCenter);
           const rightDist = distance(eye, rightCenter);
-          const leftInReach = leftDist <= EDIT_REACH - 0.15 ? 0 : 1;
-          const rightInReach = rightDist <= EDIT_REACH - 0.15 ? 0 : 1;
+          const leftInReach = distanceToBlockSurface(eye, left) <= GATHER_SURFACE_REACH ? 0 : 1;
+          const rightInReach = distanceToBlockSurface(eye, right) <= GATHER_SURFACE_REACH ? 0 : 1;
           if (leftInReach !== rightInReach) return leftInReach - rightInReach;
           // Prefer trunk-base / eye-height targets (dy in 0..2) over high canopy
           // or deep pit blocks that tend to be occluded once walked beneath.
@@ -3550,7 +4461,9 @@ export async function gather(
           : lastBlockerMessage ??
               `no ${block} currently in direct line of sight within ${maxRadius} blocks (block.gather only targets currently visible blocks; move closer, clear occlusion, or use block.mine at an exact coordinate${versionNameHint})${spatialHint}`;
         const maturityHint = immatureCount > 0
-          ? `; ${immatureCount} immature ${block} block(s) observed within radius were skipped by matureOnly=true`
+          ? requireBerries
+            ? `; ${immatureCount} ${block} block(s) without berries observed within radius were skipped by matureOnly=true`
+            : `; ${immatureCount} immature ${block} block(s) observed within radius were skipped by matureOnly=true`
           : skipTorchflowerCrop ? "; matureOnly=true skips torchflower_crop, which matures into torchflower" : "";
         return finish(status, lastBlockerReason ?? "no_observed_target",
           blocker + maturityHint, { block, requestedCount: count }, lastSnap);
@@ -3563,8 +4476,8 @@ export async function gather(
         z: target.z + 0.5,
       };
 
-      // Move within mining reach when the observed block is farther than EDIT_REACH.
-      if (distance(eye, targetCenter) > EDIT_REACH - 0.15) {
+      // Move within mining surface reach when the observed block is farther than GATHER_SURFACE_REACH.
+      if (distanceToBlockSurface(eye, target) > GATHER_SURFACE_REACH) {
         if (deps.navigation === undefined) {
           skipped.add(cellKeyOf(target));
           lastBlockerReason = "out_of_reach";
@@ -3577,7 +4490,7 @@ export async function gather(
         const travel = await deps.navigation.travelTo({
           delegationId: `gather-${context.startedAt}-${travelSeq}`,
           target: { kind: "reach-block", position: target, expectedBlock: block },
-          arrival: { kind: "reach-block", radius: 3.2 },
+          arrival: { kind: "reach-block", radius: 4.0 },
           budget: {
             maxDistance: maxRadius + 8,
             maxWallTimeMs: 12_000,
@@ -3612,7 +4525,7 @@ export async function gather(
             : { x: afterTravelFeet.x, y: afterTravelFeet.y + EYE_HEIGHT, z: afterTravelFeet.z };
         if (
           travel.status !== "ARRIVED" &&
-          (afterTravelEye === null || distance(afterTravelEye, targetCenter) > EDIT_REACH)
+          (afterTravelEye === null || distanceToBlockSurface(afterTravelEye, target) > GATHER_SURFACE_REACH)
         ) {
           skipped.add(cellKeyOf(target));
           lastBlockerReason = travel.stopReason || "unreachable";
@@ -3633,10 +4546,27 @@ export async function gather(
       }
 
       const mineStartedAt = context.now();
+      let gatherDigTool = activeTool;
+      if (unpinnedGatherToolItem !== null) {
+        const plainCandidates = resolvePlainDurableToolSlots(lastSnap, unpinnedGatherToolItem);
+        if (plainCandidates !== null && plainCandidates.length > 0) {
+          const picked = plainCandidates[0]!;
+          if (
+            lastUnpinnedGatherToolCount !== null &&
+            plainCandidates.length < lastUnpinnedGatherToolCount
+          ) {
+            gatherToolRolloverNotes.push(
+              `rolled over depleted ${unpinnedGatherToolItem} -> s${picked.slot} (${picked.remainingDurability}/${picked.maxDurability})`
+            );
+          }
+          lastUnpinnedGatherToolCount = plainCandidates.length;
+          gatherDigTool = { item: unpinnedGatherToolItem, inventorySlot: picked.slot };
+        }
+      }
       const mineReceipt = await deps.body.actions.mineCell({
         position: target,
         expectedBlock: block,
-        ...(activeTool === undefined ? {} : { tool: activeTool }),
+        ...(gatherDigTool === undefined ? {} : { tool: gatherDigTool }),
         ...(request.signal === undefined ? {} : { signal: request.signal }),
       });
       const mineElapsedMs = Math.max(0, context.now() - mineStartedAt);
@@ -3730,6 +4660,17 @@ export async function gather(
           unmatchedDigDurationMs += finiteNumber(harvestEvidence?.digDurationMs) ?? mineElapsedMs;
           totalNonMatchingWear += wear;
           unmatchedToolsUsed.add(heldLabel);
+        } else if (harvestEvidence?.canHarvest !== false && wear > 0) {
+          const overkill = highTierPickaxeOverkillForBlock(heldName, block);
+          if (overkill !== null) {
+            overTierWearCount += wear;
+            overTierBlocksCount += 1;
+            overTierToolName = heldName;
+            overTierHeldTier = overkill.heldTier;
+            if (overkill.minimumTier === "stone" || overTierMinTier === null) {
+              overTierMinTier = overkill.minimumTier;
+            }
+          }
         }
       }
 
@@ -3880,6 +4821,10 @@ export async function applyBuildBatch(
   const stepOutcomes: MinecraftBuildBatchStepOutcome[] = [];
   const noHarvestHeldItems = new Set<string>();
   let noHarvestCount = 0;
+  const slowMineHeldItems = new Set<string>();
+  const slowMineEffectiveClasses = new Set<string>();
+  const observedEffectiveTools: Array<{ readonly name: string; readonly slot: number | null }> = [];
+  let slowMineCount = 0;
   let requestedSteps = 0;
   let currentIndex = 0;
 
@@ -3890,23 +4835,42 @@ export async function applyBuildBatch(
     completedCount: number,
     failedIndex: number | null,
     after: MinecraftObservationSnapshot | null
-  ): MinecraftBuildBatchResult => ({
-    ...capabilityResultBase(context, {
-      status,
-      stopReason,
-      summary: noHarvestCount === 0
-        ? summary
-        : `${summary} (no-drop harvest: ${noHarvestCount} mine step(s) could not harvest with held ${[...noHarvestHeldItems].join(", ")}; pass tool: { item } on mine steps)`,
-      beforeCaptureId: before?.captureId ?? null,
-      afterCaptureId: after?.captureId ?? null,
-      actions,
-      diagnostics,
-    }),
-    requestedSteps,
-    completedCount,
-    failedIndex,
-    stepOutcomes: stepOutcomes.sort((a, b) => a.index - b.index),
-  });
+  ): MinecraftBuildBatchResult => {
+    const effectiveClause = slowMineEffectiveClasses.size === 0
+      ? ""
+      : `, effective tool class: ${[...slowMineEffectiveClasses].join(", ")}`;
+    const observedToolClause = observedEffectiveTools.length === 0
+      ? ""
+      : `; effective tool(s) observed in inventory: ${observedEffectiveTools
+          .map((entry) => (entry.slot === null ? entry.name : `${entry.name} slot ${entry.slot}`))
+          .join(", ")}`;
+    // Purely factual: report a slow/non-matching mine without choosing or
+    // equipping a replacement tool.
+    const toolHintClause = slowMineEffectiveClasses.size === 0
+      ? '; pass tool: { item: "empty" } to avoid tool wear or tool: { item, inventorySlot? } on mine steps'
+      : "; pass tool: { item, inventorySlot? } on mine steps";
+    const slowMineNote = slowMineCount === 0
+      ? ""
+      : ` (non-matching tool mine: ${slowMineCount} mine step(s) mined with held ${[...slowMineHeldItems].join(", ")} at bare-hand speed${effectiveClause}${observedToolClause}${toolHintClause})`;
+    const noHarvestNote = noHarvestCount === 0
+      ? ""
+      : ` (no-drop harvest: ${noHarvestCount} mine step(s) could not harvest with held ${[...noHarvestHeldItems].join(", ")}; pass tool: { item } on mine steps)`;
+    return {
+      ...capabilityResultBase(context, {
+        status,
+        stopReason,
+        summary: `${summary}${slowMineNote}${noHarvestNote}`,
+        beforeCaptureId: before?.captureId ?? null,
+        afterCaptureId: after?.captureId ?? null,
+        actions,
+        diagnostics,
+      }),
+      requestedSteps,
+      completedCount,
+      failedIndex,
+      stepOutcomes: stepOutcomes.sort((a, b) => a.index - b.index),
+    };
+  };
 
   try {
     if (!Array.isArray(request.steps) || request.steps.length < 1 || request.steps.length > 16) {
@@ -4068,20 +5032,31 @@ export async function applyBuildBatch(
     before = deps.body.captureSnapshot();
     let lastSnap: MinecraftObservationSnapshot = before;
     let completedCount = 0;
+    const pinnedSlotOf = (step: (typeof validatedSteps)[number]): { item: string; slot: number } | undefined =>
+      step.kind === "mine"
+        ? step.tool?.inventorySlot !== undefined && step.tool.item !== "empty"
+          ? { item: step.tool.item, slot: step.tool.inventorySlot }
+          : undefined
+        : step.inventorySlot !== undefined
+          ? { item: step.item, slot: step.inventorySlot }
+          : undefined;
     const relocatedSlots = new Map<string, number>();
+    const pinnedToolKeys = new Set<string>();
     for (const step of validatedSteps) {
-      if (step.kind === "mine" || step.inventorySlot === undefined) continue;
-      if (step.inventorySlot < 36 || step.inventorySlot > 44) continue;
-      const key = `${step.item}:${step.inventorySlot}`;
+      const pinned = pinnedSlotOf(step);
+      if (pinned === undefined) continue;
+      const key = `${pinned.item}:${pinned.slot}`;
+      if (step.kind === "mine") pinnedToolKeys.add(key);
+      if (pinned.slot < 36 || pinned.slot > 44) continue;
       if (relocatedSlots.has(key)) continue;
-      const occupant = inventorySlotOf(before, step.inventorySlot);
-      if (!occupant.known || occupant.item?.name === step.item) {
-        relocatedSlots.set(key, step.inventorySlot);
+      const occupant = inventorySlotOf(before, pinned.slot);
+      if (!occupant.known || occupant.item?.name === pinned.item) {
+        relocatedSlots.set(key, pinned.slot);
       }
     }
     const unavailableSlots = new Map<string, "inventory_slot_empty" | "inventory_slot_mismatch">();
     const lastPinnedIndex = validatedSteps.reduce(
-      (last, step, index) => step.kind !== "mine" && step.inventorySlot !== undefined ? index : last,
+      (last, step, index) => pinnedSlotOf(step) !== undefined ? index : last,
       -1
     );
     const touchedCells = new Map<string, MinecraftBlockPosition>();
@@ -4372,13 +5347,14 @@ export async function applyBuildBatch(
 
       let slotKey: string | undefined;
       let effectiveSlot: number | undefined;
-      if (step.kind !== "mine" && step.inventorySlot !== undefined) {
-        slotKey = `${step.item}:${step.inventorySlot}`;
-        effectiveSlot = relocatedSlots.get(slotKey) ?? step.inventorySlot;
+      const stepPin = pinnedSlotOf(step);
+      if (stepPin !== undefined) {
+        slotKey = `${stepPin.item}:${stepPin.slot}`;
+        effectiveSlot = relocatedSlots.get(slotKey) ?? stepPin.slot;
         let stopReason: string | undefined = unavailableSlots.get(slotKey);
         if (stopReason === undefined && effectiveSlot >= 9 && effectiveSlot <= 35) {
           const held = observedBatchHand(lastSnap);
-          if (held?.hotbarSlot !== undefined && held.stack.name === step.item) {
+          if (held?.hotbarSlot !== undefined && held.stack.name === stepPin.item) {
             const source = jsonValue(lastSnap, `inventory.slot.${effectiveSlot}`, "minecraft.inventory_slot.v1");
             // The primitive can reuse an indistinguishable held stack for a main-inventory pin.
             if (isDeepStrictEqual(held.stack, source)) stopReason = "ambiguous_stack_identity";
@@ -4388,7 +5364,7 @@ export async function applyBuildBatch(
           const detail = stopReason === "ambiguous_stack_identity"
             ? "is indistinguishable from the stack already held"
             : stopReason === "inventory_slot_empty" ? "was consumed" : "was displaced";
-          const message = `step[${i}] (${step.kind}): the ${step.item} stack pinned to slot ${step.inventorySlot} ${detail}`;
+          const message = `step[${i}] (${step.kind}): the ${stepPin.item} stack pinned to slot ${stepPin.slot} ${detail}`;
           stepOutcomes.push({
             index: i,
             kind: step.kind,
@@ -4506,10 +5482,16 @@ export async function applyBuildBatch(
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
       } else if (step.kind === "mine") {
+        const effectiveTool =
+          step.tool === undefined
+            ? undefined
+            : effectiveSlot === undefined
+              ? step.tool
+              : { ...step.tool, inventorySlot: effectiveSlot };
         receipt = await deps.body.actions.mineCell({
           position: step.position,
           ...(step.expectedBlock === undefined ? {} : { expectedBlock: step.expectedBlock }),
-          ...(step.tool === undefined ? {} : { tool: step.tool }),
+          ...(effectiveTool === undefined ? {} : { tool: effectiveTool }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
       } else {
@@ -4562,15 +5544,43 @@ export async function applyBuildBatch(
       if (receipt.status === "completed") {
         if (step.kind === "mine") {
           for (const { kind, observed } of receipt.observedEffects ?? []) {
-            if (kind !== "block.harvest" || !isRecord(observed) || observed.canHarvest !== false) continue;
+            if (kind !== "block.harvest" || !isRecord(observed)) continue;
+            const { x, y, z } = step.position;
             const heldItem = typeof observed.heldItem === "string" && observed.heldItem.length > 0
               ? observed.heldItem
               : "unknown item";
-            noHarvestCount += 1;
-            noHarvestHeldItems.add(heldItem);
-            const { x, y, z } = step.position;
-            diagnostics.push(`step[${i}] (mine@${x},${y},${z}) removed block without harvest drops (held=${heldItem})`);
-            break;
+            if (observed.canHarvest === false) {
+              noHarvestCount += 1;
+              noHarvestHeldItems.add(heldItem);
+              diagnostics.push(`step[${i}] (mine@${x},${y},${z}) removed block without harvest drops (held=${heldItem})`);
+              break;
+            }
+            // A harvested block mined with a slow / non-matching held tool.
+            // Report it factually; never auto-equip or pick a replacement.
+            if (observed.toolClassMatched === false) {
+              slowMineCount += 1;
+              slowMineHeldItems.add(heldItem);
+              const effectiveClass = typeof observed.effectiveToolClass === "string" && observed.effectiveToolClass.length > 0
+                ? observed.effectiveToolClass
+                : null;
+              if (effectiveClass !== null) slowMineEffectiveClasses.add(effectiveClass);
+              if (Array.isArray(observed.observedEffectiveTools)) {
+                for (const tool of observed.observedEffectiveTools) {
+                  if (observedEffectiveTools.length >= 2) break;
+                  if (!isRecord(tool) || typeof tool.name !== "string" || tool.name.length === 0) continue;
+                  const slot = finiteNumber(tool.slot);
+                  if (observedEffectiveTools.some((entry) => entry.name === tool.name && entry.slot === slot)) continue;
+                  observedEffectiveTools.push({ name: tool.name, slot });
+                }
+              }
+              const classClause = effectiveClass === null
+                ? ""
+                : ` (effective tool class: ${effectiveClass})`;
+              diagnostics.push(
+                `step[${i}] (mine@${x},${y},${z}) mined with non-matching held ${heldItem}${classClause}`
+              );
+              break;
+            }
           }
         }
         stepOutcomes.push({
@@ -4591,23 +5601,58 @@ export async function applyBuildBatch(
           if (isFarmlandCrop) recordTouched({ ...step.position, y: step.position.y - 1 });
         }
         if (i < lastPinnedIndex) {
+          const prevSnap = lastSnap;
           lastSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
           const held = observedBatchHand(lastSnap);
-          const sourceSlot = step.kind === "mine" ? step.tool?.inventorySlot : effectiveSlot;
-          // Even an unpinned intervening step can empty or replace a tracked stack.
+          const sourceSlot = effectiveSlot;
+          const stepItemName = step.kind === "mine" ? step.tool?.item : step.item;
+          // Track pinned hotbar/main stacks across swaps. An unambiguous 1-to-1
+          // swap caused by equipping a different-name mining tool (or returning
+          // from one) relocates the displaced stack; all other displacements fail closed.
           for (const [key, trackedSlot] of relocatedSlots) {
             if (key === slotKey) continue;
             const occupant = inventorySlotOf(lastSnap, trackedSlot);
             const itemName = key.slice(0, key.lastIndexOf(":"));
             const claimed = trackedSlot === held?.hotbarSlot && sourceSlot !== undefined && sourceSlot !== trackedSlot;
             if (claimed || (occupant.known && occupant.item?.name !== itemName)) {
-              relocatedSlots.delete(key);
-              unavailableSlots.set(key, "inventory_slot_mismatch");
+              let swapTarget: number | undefined;
+              const isDifferentNameToolSwap =
+                (step.kind === "mine" || pinnedToolKeys.has(key)) &&
+                stepItemName !== undefined &&
+                stepItemName !== "empty" &&
+                stepItemName !== itemName &&
+                trackedSlot === held?.hotbarSlot &&
+                held.stack.name === stepItemName;
+              if (isDifferentNameToolSwap) {
+                const prevTracked = inventorySlotOf(prevSnap, trackedSlot);
+                const candidateSlots =
+                  sourceSlot !== undefined && sourceSlot >= 9 && sourceSlot <= 35
+                    ? [sourceSlot]
+                    : Array.from({ length: 27 }, (_, offset) => 9 + offset);
+                const matches = candidateSlots.filter((candidate) => {
+                  const beforeCand = inventorySlotOf(prevSnap, candidate);
+                  const afterCand = inventorySlotOf(lastSnap, candidate);
+                  return (
+                    beforeCand.known &&
+                    beforeCand.item?.name === stepItemName &&
+                    afterCand.known &&
+                    afterCand.item?.name === itemName &&
+                    (prevTracked.item?.count === undefined || afterCand.item.count === prevTracked.item.count)
+                  );
+                });
+                if (matches.length === 1) swapTarget = matches[0];
+              }
+              if (swapTarget !== undefined) {
+                relocatedSlots.set(key, swapTarget);
+              } else {
+                relocatedSlots.delete(key);
+                unavailableSlots.set(key, "inventory_slot_mismatch");
+              }
             }
           }
-          if (step.kind !== "mine" && slotKey !== undefined && held !== undefined) {
+          if (stepPin !== undefined && slotKey !== undefined && held !== undefined) {
             const empty = held === null || held.stack.count === 0;
-            if (empty || held.stack.name !== step.item) {
+            if (empty || held.stack.name !== stepPin.item) {
               relocatedSlots.delete(slotKey);
               unavailableSlots.set(slotKey, empty ? "inventory_slot_empty" : "inventory_slot_mismatch");
             } else if (held.hotbarSlot !== undefined && held.hotbarSlot !== effectiveSlot) {

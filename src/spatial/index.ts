@@ -7,6 +7,20 @@
  */
 
 export {
+  COVERAGE_GRID_LEGEND,
+  DEFAULT_COVERAGE_CELL_SIZE,
+  DEFAULT_COVERAGE_RADIUS_BLOCKS,
+  MAX_COVERAGE_SPAN_BLOCKS,
+  formatObservedCoverageSummary,
+  queryObservedCoverage,
+  summarizeObservedBoxCoverage,
+  type MinecraftSpatialCoverageBounds,
+  type MinecraftSpatialCoverageGap,
+  type MinecraftSpatialCoverageResult,
+  type ObservedBoxCoverageSummary,
+  type QueryObservedCoverageOptions,
+} from "./coverage.ts";
+export {
   createMinecraftSpatialMemory,
   type CreateMinecraftSpatialMemoryOptions,
   type MinecraftSpatialActionIngestOptions,
@@ -15,9 +29,14 @@ export {
   type MinecraftSpatialMarkPlaceWriteRequest,
   type MinecraftSpatialMarkPlaceWriteResult,
   type MinecraftSpatialMemory,
+  type MinecraftRecentlyQueriedResource,
   type MinecraftRememberedEndCrystal,
 } from "./memory.ts";
 export type {
+  MinecraftCorridorBlockedReason,
+  MinecraftCorridorEntryFact,
+  MinecraftCorridorProximityFact,
+  MinecraftCorridorRelayPlan,
   MinecraftNavigationSpatialPort,
   MinecraftRouteArrival,
   MinecraftRouteBoundary,

@@ -12,6 +12,7 @@ import {
   isCellCenteredHorizontal,
   isIntegralDelta,
   isSubCellCenteringMove,
+  isSubCellClimbDismountGeometry,
   isSubCellDropGeometry,
   vec,
   MAX_JUMP_DISTANCE,
@@ -32,6 +33,7 @@ import type {
 } from "../spatial/navigation-types.ts";
 
 const MAX_STEP_UPS_PER_WINDOW = 6;
+const MAX_LADDER_SEGMENT_CELLS = 8;
 /**
  * Matches recessed full-surface blocks such as dirt_path/farmland (-0.0625)
  * and soul_sand/mud (-0.125) when stepping onto a full block (+1.0625/+1.125)
@@ -85,6 +87,10 @@ export function isSubCellCenteringDrop(transition: Pick<MinecraftRouteTransition
   return transition.kind === "drop" && isSubCellDropGeometry(transition.from, transition.to);
 }
 
+export function isSubCellClimbDismount(transition: Pick<MinecraftRouteTransition, "kind" | "from" | "to">): boolean {
+  return transition.kind === "ladder" && isSubCellClimbDismountGeometry(transition.from, transition.to);
+}
+
 /**
  * A declared backend transition this body controller cannot consume yet.
  * Returning a reason stops the delegation with a capability limit instead of
@@ -93,7 +99,11 @@ export function isSubCellCenteringDrop(transition: Pick<MinecraftRouteTransition
 export function segmentUnsupportedReason(
   transition: MinecraftRouteTransition
 ): string | null {
-  if (isSubCellCenteringWalk(transition) || isSubCellCenteringDrop(transition)) return null;
+  if (
+    isSubCellCenteringWalk(transition) ||
+    isSubCellCenteringDrop(transition) ||
+    isSubCellClimbDismount(transition)
+  ) return null;
   const delta = transitionDelta(transition);
   if (delta === null) return "non_integer_horizontal";
   const horizontal = Math.abs(delta.dx) + Math.abs(delta.dz);
@@ -121,8 +131,18 @@ export function segmentUnsupportedReason(
         (delta.dx === 0 || delta.dz === 0)
         ? null
         : "jump_geometry";
-    case "ladder":
-      return "ladder_not_supported";
+    case "ladder": {
+      const sameColumn = delta.dx === 0 && delta.dz === 0;
+      const verticalSpan = Math.abs(delta.dy);
+      if (sameColumn) {
+        return verticalSpan > 1e-6 && verticalSpan <= 1.25 + DEPRESSED_SURFACE_TOLERANCE
+          ? null
+          : "ladder_geometry";
+      }
+      return unitHorizontal && verticalSpan <= 1.25 + DEPRESSED_SURFACE_TOLERANCE
+        ? null
+        : "ladder_geometry";
+    }
     default:
       return "unknown_kind";
   }
@@ -150,6 +170,24 @@ export function planSegment(
 ): SegmentPlan | null {
   const first = route.transitions[0];
   if (first === undefined) return null;
+  if (isSubCellClimbDismount(first)) {
+    const waypoint = vec(first.to.x, first.to.y, first.to.z);
+    if (
+      !isSubCellClimbDismountGeometry(actualFeet, waypoint) ||
+      Math.hypot(waypoint.x - actualFeet.x, waypoint.y - actualFeet.y, waypoint.z - actualFeet.z) >
+        maxSegmentDistance + 1e-9
+    ) {
+      return null;
+    }
+    return Object.freeze({
+      kind: "ladder",
+      direction: null,
+      cells: 1,
+      delta: vec(waypoint.x - actualFeet.x, waypoint.y - actualFeet.y, waypoint.z - actualFeet.z),
+      expectedTo: waypoint,
+      transitions: Object.freeze([first]),
+    });
+  }
   const centeringDrop = isSubCellCenteringDrop(first);
   if (isSubCellCenteringWalk(first) || centeringDrop) {
     const length = horizontalDistance(actualFeet, first.to);
@@ -182,8 +220,72 @@ export function planSegment(
   }
   const firstDelta = transitionDelta(first);
   if (firstDelta === null) return null;
-  if (first.kind === "ladder") return null;
   if (segmentUnsupportedReason(first) !== null) return null;
+  if (first.kind === "ladder") {
+    const sameColumn = firstDelta.dx === 0 && firstDelta.dz === 0;
+    if (!sameColumn) {
+      return Object.freeze({
+        kind: "ladder",
+        direction: compassOfDelta(firstDelta.dx, firstDelta.dz),
+        cells: 1,
+        delta: vec(firstDelta.dx, firstDelta.dy, firstDelta.dz),
+        expectedTo: vec(first.to.x, first.to.y, first.to.z),
+        transitions: Object.freeze([first]),
+      });
+    }
+    const verticalSign = Math.sign(firstDelta.dy);
+    const maxCells = Math.min(
+      MAX_LADDER_SEGMENT_CELLS,
+      Math.max(1, Math.floor(maxSegmentDistance))
+    );
+    const transitions: MinecraftRouteTransition[] = [];
+    const waypoints: MinecraftNavigationVec3[] = [];
+    let expectedFrom = first.from;
+    let totalDy = 0;
+    for (const transition of route.transitions) {
+      if (transitions.length >= maxCells) break;
+      if (transition.kind !== "ladder") break;
+      const delta = transitionDelta(transition);
+      if (
+        delta === null ||
+        delta.dx !== 0 ||
+        delta.dz !== 0 ||
+        Math.sign(delta.dy) !== verticalSign ||
+        segmentUnsupportedReason(transition) !== null
+      ) {
+        break;
+      }
+      if (
+        transitions.length > 0 &&
+        (Math.abs(transition.from.x - expectedFrom.x) > 1e-6 ||
+          Math.abs(transition.from.y - expectedFrom.y) > 1e-6 ||
+          Math.abs(transition.from.z - expectedFrom.z) > 1e-6)
+      ) {
+        break;
+      }
+      if (
+        Math.abs(totalDy + delta.dy) > maxSegmentDistance + 1e-9 &&
+        transitions.length > 0
+      ) {
+        break;
+      }
+      transitions.push(transition);
+      waypoints.push(vec(transition.to.x, transition.to.y, transition.to.z));
+      expectedFrom = transition.to;
+      totalDy += delta.dy;
+    }
+    if (transitions.length === 0) return null;
+    const lastWaypoint = waypoints[waypoints.length - 1]!;
+    return Object.freeze({
+      kind: "ladder",
+      direction: null,
+      cells: transitions.length,
+      delta: vec(0, totalDy, 0),
+      expectedTo: lastWaypoint,
+      transitions: Object.freeze(transitions),
+      waypoints: Object.freeze(waypoints),
+    });
+  }
   if (first.kind !== "walk") {
     return Object.freeze({
       kind: first.kind,

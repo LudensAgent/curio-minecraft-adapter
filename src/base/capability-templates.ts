@@ -22,6 +22,7 @@ import { OBSERVED_ENTITY_TYPES, type MinecraftObserveEntitiesRequest } from "../
 import type {
   MinecraftBuildBatchStep,
   MinecraftCapabilities,
+  MinecraftEngageTargetSpec,
   MinecraftShootEntityRequest,
   MinecraftSwimRequest,
 } from "../capabilities/types.ts";
@@ -70,7 +71,7 @@ import {
   type CapabilityResultView,
 } from "./capability-receipt.ts";
 
-const NAVIGATION_MODES = ["walk", "step", "drop", "jump"] as const;
+const NAVIGATION_MODES = ["walk", "step", "drop", "jump", "ladder"] as const;
 
 const GRANT_AUTHORIZATION = [
   "L4 admission must grant the exact SkillRef before dispatch; the adapter does not read an authorization flag from inputs.",
@@ -575,7 +576,7 @@ function readTravelInput(
             raw.allowedModes,
             "inputs.allowedModes",
             1,
-            4
+            5
           ).map((entry, index) =>
             readEnumString(
               entry,
@@ -765,7 +766,7 @@ function readExploreInput(
             raw.allowedModes,
             "inputs.allowedModes",
             1,
-            4
+            5
           ).map((entry, index) =>
             readEnumString(
               entry,
@@ -1070,7 +1071,7 @@ const SPATIAL_CATEGORIES = [
   "place",
 ] as const;
 
-const SPATIAL_QUERY_MODES = ["anchors", "deepest", "farthest"] as const;
+const SPATIAL_QUERY_MODES = ["anchors", "deepest", "farthest", "coverage"] as const;
 
 interface SpatialQueryInput {
   readonly mode?: (typeof SPATIAL_QUERY_MODES)[number];
@@ -1087,6 +1088,13 @@ interface SpatialQueryInput {
   readonly coneHalfAngleDeg?: number;
   readonly yBand?: { readonly min?: number; readonly max?: number };
   readonly excludeFluids?: boolean;
+  readonly bounds?: {
+    readonly minX: number;
+    readonly maxX: number;
+    readonly minZ: number;
+    readonly maxZ: number;
+  };
+  readonly cellSize?: number;
 }
 
 function readSpatialQueryInput(
@@ -1110,6 +1118,8 @@ function readSpatialQueryInput(
       "coneHalfAngleDeg",
       "yBand",
       "excludeFluids",
+      "bounds",
+      "cellSize",
     ],
     []
   );
@@ -1196,6 +1206,29 @@ function readSpatialQueryInput(
     raw.excludeFluids,
     "inputs.excludeFluids"
   );
+  const bounds =
+    raw.bounds === undefined
+      ? undefined
+      : (() => {
+          const box = readObject(
+            raw.bounds,
+            "inputs.bounds",
+            ["minX", "maxX", "minZ", "maxZ"],
+            ["minX", "maxX", "minZ", "maxZ"]
+          );
+          const minX = readFiniteNumber(box.minX, "inputs.bounds.minX", -30_000_000, 30_000_000);
+          const maxX = readFiniteNumber(box.maxX, "inputs.bounds.maxX", -30_000_000, 30_000_000);
+          const minZ = readFiniteNumber(box.minZ, "inputs.bounds.minZ", -30_000_000, 30_000_000);
+          const maxZ = readFiniteNumber(box.maxZ, "inputs.bounds.maxZ", -30_000_000, 30_000_000);
+          if (minX > maxX || minZ > maxZ) {
+            inputFail("inputs.bounds", "minX <= maxX and minZ <= maxZ required");
+          }
+          if (maxX - minX > 1024 || maxZ - minZ > 1024) {
+            inputFail("inputs.bounds", "span must not exceed 1024 blocks per axis");
+          }
+          return { minX, maxX, minZ, maxZ };
+        })();
+  const cellSize = readOptionalInteger(raw.cellSize, "inputs.cellSize", 16, 256);
   return {
     ...(mode === undefined ? {} : { mode }),
     ...(category === undefined ? {} : { category }),
@@ -1211,6 +1244,8 @@ function readSpatialQueryInput(
     ...(coneHalfAngleDeg === undefined ? {} : { coneHalfAngleDeg }),
     ...(yBand === undefined ? {} : { yBand }),
     ...(excludeFluids === undefined ? {} : { excludeFluids }),
+    ...(bounds === undefined ? {} : { bounds }),
+    ...(cellSize === undefined ? {} : { cellSize }),
   };
 }
 
@@ -1394,8 +1429,8 @@ function readEditAuthorization(value: unknown, field: string, maximum = 128): Ed
 }
 
 interface ExcavateInput {
-  readonly direction: string;
-  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs";
+  readonly direction?: string;
+  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs" | "shaft_down";
   readonly length: number;
   readonly authorization: EditAuthorizationInput;
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
@@ -1629,21 +1664,25 @@ function readExcavateInput(
     inputs,
     "inputs",
     ["direction", "mode", "length", "authorization", "tool", "floorBlock", "stopOnBlocks", "stopOnHostileDistance"],
-    ["direction", "mode", "length"]
+    ["mode", "length"]
   );
   if (
     raw.mode !== "tunnel" &&
     raw.mode !== "stairs_down" &&
     raw.mode !== "stairs_up" &&
-    raw.mode !== "stairs"
+    raw.mode !== "stairs" &&
+    raw.mode !== "shaft_down"
   ) {
     inputFail(
       "inputs.mode",
-      'must be tunnel, stairs_down (descending -1 Y/step), stairs_up (ascending +1 Y/step), or stairs'
+      'must be tunnel, stairs_down (descending -1 Y/step), stairs_up (ascending +1 Y/step), stairs, or shaft_down (vertical -1 Y/step beneath feet)'
     );
   }
-  const direction = readEnumString(raw.direction, "inputs.direction", DIRECTIONS);
-  if (raw.mode !== "tunnel" && direction.length !== 1) {
+  const direction =
+    raw.mode === "shaft_down" && raw.direction === undefined
+      ? undefined
+      : readEnumString(raw.direction, "inputs.direction", DIRECTIONS);
+  if (raw.mode !== "tunnel" && raw.mode !== "shaft_down" && (direction === undefined || direction.length !== 1)) {
     inputFail("inputs.direction", "stairs_down and stairs_up require cardinal directions N, E, S, W");
   }
   const tool = readOptionalMiningTool(raw.tool);
@@ -1683,7 +1722,7 @@ function readExcavateInput(
           );
         })();
   return {
-    direction,
+    ...(direction === undefined ? {} : { direction }),
     mode: raw.mode,
     length: readInteger(raw.length, "inputs.length", 1, 32),
     authorization:
@@ -1896,7 +1935,11 @@ function readInspectBoxInput(
 }
 
 interface EngageEntityInput {
-  readonly entityId: number;
+  /** Single caller-selected target; mutually exclusive with `targets`. */
+  readonly entityId?: number;
+  /** Ordered caller-selected targets; mutually exclusive with `entityId`. */
+  readonly targets?: readonly MinecraftEngageTargetSpec[];
+  readonly onTargetUnavailable?: "stop" | "skip";
   readonly expectedName?: string;
   readonly tool?: { readonly item: string; readonly inventorySlot?: number };
   readonly maxSwings?: number;
@@ -1911,9 +1954,33 @@ function readEngageEntityInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["entityId", "expectedName", "tool", "maxSwings", "maxDurationMs", "minHealth", "useOffHandShield"],
-    ["entityId"]
+    [
+      "entityId",
+      "targets",
+      "onTargetUnavailable",
+      "expectedName",
+      "tool",
+      "maxSwings",
+      "maxDurationMs",
+      "minHealth",
+      "useOffHandShield",
+    ],
+    []
   );
+  const hasEntityId = raw.entityId !== undefined;
+  const hasTargets = raw.targets !== undefined;
+  if (hasEntityId && hasTargets) {
+    inputFail("inputs", "provide either entityId or targets, not both");
+  }
+  if (!hasEntityId && !hasTargets) {
+    inputFail("inputs", "either entityId or targets is required");
+  }
+  if (hasTargets && raw.expectedName !== undefined) {
+    inputFail(
+      "inputs.expectedName",
+      "expectedName cannot be combined with targets; set expectedName on each target entry"
+    );
+  }
   const tool =
     raw.tool === undefined
       ? undefined
@@ -1942,12 +2009,57 @@ function readEngageEntityInput(
     raw.expectedName === undefined
       ? undefined
       : readRequiredString(raw.expectedName, "inputs.expectedName");
-  const maxSwings = readOptionalInteger(raw.maxSwings, "inputs.maxSwings", 1, 12);
+  const targets = hasTargets
+    ? (() => {
+        const seen = new Set<number>();
+        return readArray(raw.targets, "inputs.targets", 1, 8).map(
+          (entry, index): MinecraftEngageTargetSpec => {
+            const field = `inputs.targets[${index}]`;
+            const value = readObject(
+              entry,
+              field,
+              ["entityId", "expectedName", "maxSwings"],
+              ["entityId"]
+            );
+            const entityId = readEntityId(value.entityId, `${field}.entityId`);
+            if (seen.has(entityId)) {
+              inputFail("inputs.targets", `duplicate entityId ${entityId}`);
+            }
+            seen.add(entityId);
+            return {
+              entityId,
+              ...optional(
+                readOptionalString(value.expectedName, `${field}.expectedName`),
+                "expectedName"
+              ),
+              ...optional(
+                readOptionalInteger(value.maxSwings, `${field}.maxSwings`, 1, 12),
+                "maxSwings"
+              ),
+            };
+          }
+        );
+      })()
+    : undefined;
+  const onTargetUnavailable =
+    raw.onTargetUnavailable === undefined
+      ? undefined
+      : (readEnumString(
+          raw.onTargetUnavailable,
+          "inputs.onTargetUnavailable",
+          ["stop", "skip"]
+        ) as "stop" | "skip");
+  const maxSwings = readOptionalInteger(
+    raw.maxSwings,
+    "inputs.maxSwings",
+    1,
+    hasTargets ? 32 : 12
+  );
   const maxDurationMs = readOptionalInteger(
     raw.maxDurationMs,
     "inputs.maxDurationMs",
     1_000,
-    15_000
+    hasTargets ? 30_000 : 15_000
   );
   const minHealth =
     raw.minHealth === undefined
@@ -1955,7 +2067,11 @@ function readEngageEntityInput(
       : readFiniteNumber(raw.minHealth, "inputs.minHealth", 0, 19);
   const useOffHandShield = readOptionalBoolean(raw.useOffHandShield, "inputs.useOffHandShield");
   return {
-    entityId: readEntityId(raw.entityId, "inputs.entityId"),
+    ...(hasEntityId
+      ? { entityId: readEntityId(raw.entityId, "inputs.entityId") }
+      : {}),
+    ...(targets === undefined ? {} : { targets }),
+    ...(onTargetUnavailable === undefined ? {} : { onTargetUnavailable }),
     ...(expectedName === undefined ? {} : { expectedName }),
     ...(tool === undefined ? {} : { tool }),
     ...(maxSwings === undefined ? {} : { maxSwings }),
@@ -1996,6 +2112,66 @@ interface MountInput {
   readonly expectedName?: string;
   readonly maxDistance?: number;
   readonly timeoutMs?: number;
+}
+
+interface PlaceVehicleInput {
+  readonly item: string;
+  readonly inventorySlot?: number;
+  readonly target: {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly expectedBlock?: string;
+  };
+  readonly timeoutMs?: number;
+}
+
+function readPlaceVehicleInput(
+  inputs: Readonly<Record<string, unknown>>
+): PlaceVehicleInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["item", "inventorySlot", "target", "timeoutMs"],
+    ["item", "target"]
+  );
+  const targetObj = readObject(
+    raw.target,
+    "inputs.target",
+    ["x", "y", "z", "expectedBlock"],
+    ["x", "y", "z"]
+  );
+  return {
+    item: readRequiredString(raw.item, "inputs.item"),
+    ...(raw.inventorySlot === undefined
+      ? {}
+      : {
+          inventorySlot: readInteger(
+            raw.inventorySlot,
+            "inputs.inventorySlot",
+            0,
+            45
+          ),
+        }),
+    target: {
+      x: readInteger(targetObj.x, "inputs.target.x", -30_000_000, 30_000_000),
+      y: readInteger(targetObj.y, "inputs.target.y", -2048, 2048),
+      z: readInteger(targetObj.z, "inputs.target.z", -30_000_000, 30_000_000),
+      ...(targetObj.expectedBlock === undefined
+        ? {}
+        : {
+            expectedBlock: readRequiredString(
+              targetObj.expectedBlock,
+              "inputs.target.expectedBlock"
+            ),
+          }),
+    },
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : {
+          timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 10_000),
+        }),
+  };
 }
 
 function readMountInput(
@@ -2281,16 +2457,17 @@ export function createCapabilityTemplates(
       preconditions: [
         "the target and arrival rule are caller-supplied",
         "the spatial backend exposes observed voxel evidence for the route",
-        "pure-voxel walking always runs first; local digging or bridging runs only when editAuthorization explicitly enables it with maxEdits (and bridgeItems or placeItem for placing)",
+        "pure-voxel walking always runs first; editAuthorization.dig clears thin local obstacles (<=4 blocks) and stops with solid_terrain_ahead on continuous solid rock; editAuthorization.place bridges gaps",
+        "editAuthorization.maxEdits (1-128) caps total edits (primarily for gap bridging); continuous tunneling or shaft excavation belongs to block.excavate",
       ],
       inputConstraints: {
         target: "feet/cell/reach-block position",
         arrival:
           "exact (no radius) | near (required radius) | reach-block (target must be reach-block)",
-        allowedModes: "walk/step/drop/jump subset",
+        allowedModes: "walk/step/drop/jump/ladder subset",
         budget: "optional bounded counters (omit for defaults; maxSearchRuns always uses default 128)",
         editAuthorization:
-          "optional { dig?, place?, maxEdits (1-128), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
+          "optional { dig?, place?, maxEdits (1-128, primarily for bridging; dig stops on continuous solid rock), bridgeItems? (1-8) or placeItem? (one item when place=true), tool?, avoidHazards? }",
         stopOnHostileDistance:
           "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
       },
@@ -2364,6 +2541,10 @@ export function createCapabilityTemplates(
                 ...(result.nearestFrontier.reason === undefined ? {} : { reason: result.nearestFrontier.reason }),
               },
             }),
+            ...(result.blockerKind === undefined ? {} : { blockerKind: result.blockerKind }),
+            ...(result.nearbyDoorway === undefined ? {} : { nearbyDoorway: result.nearbyDoorway }),
+            ...(result.nearestCorridorEntry === undefined ? {} : { nearestCorridorEntry: result.nearestCorridorEntry }),
+            ...(result.nearestShaftEntry === undefined ? {} : { nearestShaftEntry: result.nearestShaftEntry }),
           },
         };
       },
@@ -2378,6 +2559,7 @@ export function createCapabilityTemplates(
         "the bearing, distance, lateral tolerance and stop rule are caller-supplied",
         "the spatial backend exposes observed voxel evidence",
         "pure-voxel walking always runs first; local digging or bridging runs only when editAuthorization explicitly enables it with maxEdits (and bridgeItems or placeItem for placing)",
+        "editAuthorization.dig clears thin local obstacles along the bearing; continuous tunneling or shaft excavation belongs to block.excavate",
       ],
       inputConstraints: {
         direction: "N/NE/E/SE/S/SW/W/NW",
@@ -2462,6 +2644,10 @@ export function createCapabilityTemplates(
             lateral: result.progress.lateral,
             changedCells: result.progress.changedCells,
             frontierProbes: result.progress.frontierProbes,
+            ...(result.blockerKind === undefined ? {} : { blockerKind: result.blockerKind }),
+            ...(result.nearbyDoorway === undefined ? {} : { nearbyDoorway: result.nearbyDoorway }),
+            ...(result.nearestCorridorEntry === undefined ? {} : { nearestCorridorEntry: result.nearestCorridorEntry }),
+            ...(result.nearestShaftEntry === undefined ? {} : { nearestShaftEntry: result.nearestShaftEntry }),
           },
         };
       },
@@ -2799,8 +2985,8 @@ export function createCapabilityTemplates(
         'omit tool to keep self.held_item, or pass { item: "empty" } to dig bare-handed',
       ],
       inputConstraints: {
-        direction: "N/NE/E/SE/S/SW/W/NW",
-        mode: "tunnel (level) | stairs_down (down one, alias stairs) | stairs_up (up one). Stairs require N, E, S or W.",
+        direction: "N/NE/E/SE/S/SW/W/NW (optional for shaft_down)",
+        mode: "tunnel (level) | stairs_down (down one, alias stairs) | stairs_up (up one) | shaft_down (vertical dig directly beneath feet, -1 Y/step). Stairs require N, E, S or W.",
         length: "1–32 cells",
         authorization: "edit=true with optional maxActions (1–256)",
         tool: 'optional { item, inventorySlot? } for an exact inventory item (slot 0–45), or { item: "empty", inventorySlot? } to dig bare-handed (empty hotbar slot 36–44 if supplied); omission keeps self.held_item',
@@ -2825,7 +3011,7 @@ export function createCapabilityTemplates(
       ],
       run: async (surface, input, request) => {
         const result = await (surface as MinecraftCapabilities).excavate({
-          direction: input.direction as never,
+          ...(input.direction === undefined ? {} : { direction: input.direction as never }),
           mode: input.mode,
           length: input.length,
           authorization: input.authorization,
@@ -2859,6 +3045,7 @@ export function createCapabilityTemplates(
             ...(minedCells.length === 0
               ? {}
               : { lastCell: minedCells[minedCells.length - 1] }),
+            ...(result.localProfile === undefined ? {} : { localProfile: result.localProfile }),
           },
           effectsKnown,
         };
@@ -3076,6 +3263,51 @@ export function createCapabilityTemplates(
               result.placed ||
               result.afterCaptureId !== null ||
               (result.actions?.length ?? 0) === 0),
+        };
+      },
+    }),
+    capabilityTemplate(body, {
+      bindingKey: "minecraft-mineflayer/base/place_vehicle",
+      implementationId: "minecraft.base.place_vehicle",
+      operationName: "Place a boat or raft onto a caller-supplied water or solid block",
+      noun: "vehicle placement",
+      seam: "capabilities",
+      preconditions: [
+        "the boat or raft item and exact target block are caller-supplied",
+        "the target is a reachable water or solid block with room for the boat or raft",
+      ],
+      inputConstraints: {
+        item: "boat or raft item name (for example oak_boat, birch_boat, bamboo_raft)",
+        inventorySlot: "integer 0..45",
+        target: "{ x, y, z, expectedBlock? } integer block coordinates",
+        timeoutMs: "1–10000 ms",
+      },
+      evidence: [
+        "the B05 use_item receipt and spawned boat entity readback",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readPlaceVehicleInput,
+      run: async (surface, input, request) => {
+        const result = await (surface as MinecraftCapabilities).placeVehicle({
+          item: input.item,
+          ...(input.inventorySlot === undefined
+            ? {}
+            : { inventorySlot: input.inventorySlot }),
+          target: input.target,
+          ...(input.timeoutMs === undefined
+            ? {}
+            : { timeoutMs: input.timeoutMs }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        return {
+          result: result as CapabilityResultView,
+          output: {
+            item: result.item,
+            ...selfPosition(result),
+            ...(result.spawnedEntityId === null
+              ? {}
+              : { spawnedEntityId: result.spawnedEntityId }),
+          },
         };
       },
     }),
@@ -3412,23 +3644,25 @@ export function createCapabilityTemplates(
         "only previously observed anchors and previously visited grounded footprints are returned (no unseen world scanning)",
       ],
       inputConstraints: {
-        mode: "anchors (default) | deepest (nearby lowest visited grounded points) | farthest (farthest visited points along caller-chosen direction)",
+        mode: "anchors (default) | deepest (nearby lowest visited grounded points) | farthest (farthest visited points along caller-chosen direction) | coverage (2D observed voxel chunk coverage, largest unobserved blank regions, and compact ASCII map)",
         category: "all | station | container | resource | place (default all, anchors mode)",
         query: "optional non-empty substring filter on block/place label (anchors mode)",
         minCount: "optional minimum observed block count per anchor, integer 1–4096 (anchors mode)",
         maxDistance: "optional maximum 3D distance 1–512 blocks from center (or current feet)",
-        limit: "optional maximum anchors or points 1–32 (default 16 for anchors, 5 for deepest/farthest)",
-        center: "optional {x,y,z} reference center for anchors and deepest modes (defaults to current feet)",
-        maxHorizontalDistance: "optional horizontal radius 1–512 blocks for deepest mode (default 64)",
+        limit: "optional maximum anchors, points, or blank gaps 1–32 (default 16 for anchors, 5 for deepest/farthest/coverage; coverage caps at 16)",
+        center: "optional {x,y,z} reference center for anchors, deepest, and coverage modes (defaults to current feet)",
+        maxHorizontalDistance: "optional horizontal radius 1–512 blocks for deepest mode (default 64) or coverage half-span when bounds is omitted (default 256)",
         maxY: "optional upper Y filter [-64, 320] for deepest mode",
         direction: "required for farthest mode: N/NE/E/SE/S/SW/W/NW",
         origin: "optional {x,y,z} origin for farthest mode (defaults to current feet)",
         coneHalfAngleDeg: "optional cone half-angle 5–90 degrees for farthest mode (default 35)",
         yBand: "optional { min?, max? } vertical band [-64, 320] for farthest mode",
         excludeFluids: "optional boolean (default true) for deepest/farthest modes",
+        bounds: "optional { minX, maxX, minZ, maxZ } horizontal box for coverage mode (max 1024 blocks per axis; e.g. 0..431)",
+        cellSize: "optional integer 16–256 blocks per 2D grid cell for coverage mode (default 64)",
       },
       evidence: [
-        "observed spatial anchor facts or visited footprint coordinates with distances, surface states, and timestamps",
+        "observed spatial anchor facts, visited footprint coordinates, or 2D observed voxel chunk coverage and unobserved blank regions",
         'R=6 and R=16 resource areas omit position and report precision: "approximate", approximateCenter, samplePosition (closest observed member), approximateRadius, observedCount, patchCount, span, and note',
         "Filtered anchor queries may report nearestFrontier as a reachable endpoint or a bounded remembered route frontier",
         "the durable B06 operation record keyed by the L4 operationId",
@@ -3460,6 +3694,8 @@ export function createCapabilityTemplates(
           ...(input.excludeFluids === undefined
             ? {}
             : { excludeFluids: input.excludeFluids }),
+          ...(input.bounds === undefined ? {} : { bounds: input.bounds }),
+          ...(input.cellSize === undefined ? {} : { cellSize: input.cellSize }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         return {
@@ -3477,6 +3713,7 @@ export function createCapabilityTemplates(
               ...(anchor.precision === undefined ? {} : { precision: anchor.precision }),
               ...(anchor.samplePosition === undefined ? {} : { samplePosition: anchor.samplePosition }),
               ...(anchor.nearestFrontier === undefined ? {} : { nearestFrontier: anchor.nearestFrontier }),
+              ...(anchor.nearestCorridor === undefined ? {} : { nearestCorridor: anchor.nearestCorridor }),
               ...(anchor.approximateCenter === undefined ? {} : { approximateCenter: anchor.approximateCenter }),
               ...(anchor.approximateRadius === undefined ? {} : { approximateRadius: anchor.approximateRadius }),
               ...(anchor.observedCount === undefined ? {} : { observedCount: anchor.observedCount }),
@@ -3505,6 +3742,41 @@ export function createCapabilityTemplates(
                       : { adjacentUnknown: point.adjacentUnknown }),
                     visitedAt: point.visitedAt,
                   })),
+                }),
+            ...(result.corridorEntries === undefined || result.corridorEntries.length === 0
+              ? {}
+              : {
+                  corridorEntries: result.corridorEntries.map((entry) => ({
+                    entry: entry.entry,
+                    distance: entry.distance,
+                    minY: entry.minY,
+                    maxY: entry.maxY,
+                    hits: entry.hits,
+                  })),
+                }),
+            ...(result.coverage === undefined
+              ? {}
+              : {
+                  coverage: {
+                    bounds: result.coverage.bounds,
+                    observedChunks: result.coverage.observedChunks,
+                    totalChunks: result.coverage.totalChunks,
+                    coveragePct: result.coverage.coveragePct,
+                    gridCellBlocks: result.coverage.gridCellBlocks,
+                    gridRows: [...result.coverage.gridRows],
+                    legend: result.coverage.legend,
+                    largestGaps: result.coverage.largestGaps.map((gap) => ({
+                      bounds: gap.bounds,
+                      center: gap.center,
+                      chunks: gap.chunks,
+                      areaBlocks: gap.areaBlocks,
+                      ...(gap.distance === undefined ? {} : { distance: gap.distance }),
+                      ...(gap.bearing === undefined ? {} : { bearing: gap.bearing }),
+                      ...(gap.nearestVisited === undefined
+                        ? {}
+                        : { nearestVisited: gap.nearestVisited }),
+                    })),
+                  },
                 }),
           },
           effectsKnown: true,
@@ -3667,25 +3939,29 @@ export function createCapabilityTemplates(
     capabilityTemplate(body, {
       bindingKey: "minecraft-mineflayer/base/engage_entity",
       implementationId: "minecraft.base.engage_entity",
-      operationName: "Close distance and strike one caller-selected entity",
+      operationName: "Close distance and strike caller-selected entities in order",
       noun: "melee engagement",
       seam: "capabilities",
       preconditions: [
-        "entityId is explicitly selected by the caller and currently observed",
+        "entityId or an ordered targets list (1–8) is explicitly selected by the caller and currently observed",
         "optional tool is equipped only when explicitly requested (never auto-selected)",
-        "never selects or switches to another target and stops on target loss, navigation block, minHealth, maxSwings, timeout or cancellation",
+        "targets are attempted strictly in the caller's order; onTargetUnavailable stop|skip applies only to a target that is temporarily unavailable",
+        "never selects, reorders or switches to an unlisted target and stops on target loss, navigation block, minHealth, maxSwings, timeout or cancellation",
       ],
       inputConstraints: {
-        entityId: "non-negative integer or minecraft:entity:<id>",
-        expectedName: "optional non-empty entity name guard",
+        entityId: "non-negative integer or minecraft:entity:<id>; mutually exclusive with targets",
+        targets: "optional ordered array of 1–8 { entityId, expectedName?, maxSwings? 1–12 }; mutually exclusive with entityId and top-level expectedName",
+        onTargetUnavailable: 'optional "stop" | "skip" for a temporarily unavailable target (default "skip")',
+        expectedName: "optional non-empty entity name guard (single-target only)",
         tool: "optional { item, inventorySlot? }; omitted keeps the current main-hand item (or empty hand)",
-        maxSwings: "optional integer 1–12 (default 4)",
-        maxDurationMs: "optional integer 1000–15000 (default 8000)",
+        maxSwings: "optional integer 1–12 for entityId or 1–32 total for targets (default 4)",
+        maxDurationMs: "optional integer 1000–15000 for entityId or 1000–30000 for targets (default 8000)",
         minHealth: "optional number 0–19 early-stop safety floor",
         useOffHandShield: "optional boolean (default false), requires a shield already equipped in off-hand (slot 45)",
       },
       evidence: [
         "swings, hitsConfirmed, targetRemoved, finalDistance, finalHealth, observed heldItem and action receipts",
+        "per-target targetResults (status, stopReason, swings, hitsConfirmed, targetRemoved, finalDistance) for multi-target calls",
         "shieldRaises and observed shieldWearDelta when off-hand guard is authorized",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
@@ -3693,7 +3969,9 @@ export function createCapabilityTemplates(
       run: async (surface, input, request) => {
         const result = await (surface as MinecraftCapabilities).engageEntity({
           delegationId: request.operationId,
-          entityId: input.entityId,
+          ...(input.entityId === undefined ? {} : { entityId: input.entityId }),
+          ...(input.targets === undefined ? {} : { targets: input.targets }),
+          ...(input.onTargetUnavailable === undefined ? {} : { onTargetUnavailable: input.onTargetUnavailable }),
           ...(input.expectedName === undefined ? {} : { expectedName: input.expectedName }),
           ...(input.tool === undefined ? {} : { tool: input.tool }),
           ...(input.maxSwings === undefined ? {} : { maxSwings: input.maxSwings }),
@@ -3716,6 +3994,27 @@ export function createCapabilityTemplates(
             ...(typeof result.heldItem === "string" ? { heldItem: result.heldItem } : {}),
             ...(result.shieldRaises === undefined ? {} : { shieldRaises: result.shieldRaises }),
             ...(result.shieldWearDelta === undefined ? {} : { shieldWearDelta: result.shieldWearDelta }),
+            ...(result.targetResults === undefined
+              ? {}
+              : {
+                  targetResults: result.targetResults.map((outcome) => ({
+                    entityId: outcome.entityId,
+                    ...(outcome.expectedName === null
+                      ? {}
+                      : { expectedName: outcome.expectedName }),
+                    status: outcome.status,
+                    ...(outcome.stopReason === null
+                      ? {}
+                      : { stopReason: outcome.stopReason }),
+                    summary: outcome.summary,
+                    swings: outcome.swings,
+                    hitsConfirmed: outcome.hitsConfirmed,
+                    targetRemoved: outcome.targetRemoved,
+                    ...(outcome.finalDistance === null
+                      ? {}
+                      : { finalDistance: outcome.finalDistance }),
+                  })),
+                }),
           },
           effectsKnown: result.status !== "unknown",
         };

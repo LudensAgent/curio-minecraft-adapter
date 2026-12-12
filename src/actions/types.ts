@@ -22,6 +22,7 @@ export type MinecraftActionType =
   | "press_keys"
   | "move_step"
   | "jump_to"
+  | "climb_segment"
   | "walk_waypoints"
   | "mine_cell"
   | "place_cell"
@@ -111,10 +112,14 @@ export interface MinecraftActionRequestBase {
 }
 
 export interface MinecraftLookActionRequest extends MinecraftActionRequestBase {
-  /** Yaw in radians; finite. Normalized to [-PI, PI) for the receipt. */
-  readonly yaw: number;
-  /** Pitch in radians within [-PI/2, PI/2]. */
-  readonly pitch: number;
+  /** Mineflayer yaw in radians (0=N/-Z, +PI/2=W/-X, +-PI=S/+Z, -PI/2=E/+X). Supply exactly one of yaw, direction, or target. */
+  readonly yaw?: number;
+  /** Compass heading converted to Mineflayer yaw (N=-Z, E=+X, S=+Z, W=-X). Mutually exclusive with yaw and target. */
+  readonly direction?: MinecraftMoveDirection;
+  /** World point to aim at from current eye position; derives both yaw and pitch. Mutually exclusive with yaw, direction, and pitch. */
+  readonly target?: MinecraftActionVec3;
+  /** Mineflayer pitch in radians within [-PI/2, PI/2] (negative down, positive up). Defaults to 0 with yaw or direction; disallowed with target. */
+  readonly pitch?: number;
 }
 
 export interface MinecraftPressKeysActionRequest extends MinecraftActionRequestBase {
@@ -128,6 +133,13 @@ export interface MinecraftJumpToActionRequest extends MinecraftActionRequestBase
   /** Feet position for the single, already selected landing. */
   readonly target: MinecraftActionVec3;
   readonly kind: "jump" | "step" | "drop";
+}
+
+export interface MinecraftClimbSegmentActionRequest extends MinecraftActionRequestBase {
+  /** Feet position at the end of the delegated climbable segment. */
+  readonly target: MinecraftActionVec3;
+  /** Optional ordered climbable waypoints along a vertical segment. */
+  readonly waypoints?: readonly MinecraftWalkWaypoint[];
 }
 
 export interface MinecraftMoveStepActionRequest extends MinecraftActionRequestBase {
@@ -422,10 +434,10 @@ export type MinecraftFurnaceStep =
       readonly timeoutMs?: number;
     }
   | {
-      readonly kind: "take_output";
+      readonly kind: "take_output" | "take_input" | "take_fuel";
       /** Destination slot; omitted selects the first stackable or empty player inventory slot (9..44). */
       readonly destination?: MinecraftWindowSlotRef;
-      /** Exact count to take; omitted takes the full currently observed output stack. */
+      /** Exact count to take; omitted takes the full currently observed stack. */
       readonly count?: number;
       readonly item?: MinecraftItemConstraint;
     };
@@ -630,6 +642,7 @@ export interface MinecraftActionPort {
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
   moveStep(request: MinecraftMoveStepActionRequest): Promise<MinecraftActionResult>;
   jumpTo?(request: MinecraftJumpToActionRequest): Promise<MinecraftActionResult>;
+  climbSegment?(request: MinecraftClimbSegmentActionRequest): Promise<MinecraftActionResult>;
   walkWaypoints(
     request: MinecraftWalkWaypointsActionRequest
   ): Promise<MinecraftActionResult>;

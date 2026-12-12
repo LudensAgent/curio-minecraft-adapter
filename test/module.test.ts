@@ -2041,3 +2041,37 @@ test("Host periodically refreshes self.status_summary while idle so daylight tim
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("gameAdapterPort.getInitialContext exposes the Minecraft Java version and Overworld bounds", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-initial-context-"));
+  const transport = createActionTransport();
+  let lease: ReturnType<MinecraftAdapterHost["openLease"]> | undefined;
+  try {
+    const module = createMinecraftAdapterModule({
+      createBot: transport.createBot,
+      spatial: false,
+    });
+    const host = (await module.createHost(
+      await moduleHostInput(directory, transport)
+    )) as MinecraftAdapterHost;
+    lease = host.openLease({ portId: "port-ctx", scopeId: "scope-ctx" });
+    assert.equal(typeof lease.gameAdapterPort.getInitialContext, "function");
+
+    const beforeConnect = await lease.gameAdapterPort.getInitialContext!();
+    assert.equal(beforeConnect.gameVersion, "1.20.1");
+    assert.match(beforeConnect.summary, /Minecraft Java Edition 1\.20\.1/);
+    assert.match(beforeConnect.summary, /Y=-64\.\.319/);
+
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "initial context bot");
+    transport.bots[0]!.emit("spawn");
+    await initialized;
+
+    const afterConnect = await lease.gameAdapterPort.getInitialContext!();
+    assert.equal(afterConnect.gameVersion, "1.20.1");
+    assert.match(afterConnect.summary, /Minecraft Java Edition 1\.20\.1/);
+  } finally {
+    await lease?.gameAdapterPort.shutdown?.();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

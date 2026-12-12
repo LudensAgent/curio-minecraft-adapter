@@ -9,7 +9,12 @@ import { createSpatialFactsBridge } from "@ludensagent/cognitive-resources/spati
 import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
 import { readSpatialVisionCell } from "../src/spatial/memory.ts";
 import { ResourcePatchIndex, packPatchOffsets, unpackPatchOffsets } from "../src/spatial/resource-patches.ts";
-import { isExplicitStructuralBulkQuery, isResourceAnchorBlock, resourceMergeRadius } from "../src/spatial/semantics.ts";
+import {
+  findUnmatchedExplicitQueryTargets,
+  isExplicitStructuralBulkQuery,
+  isResourceAnchorBlock,
+  resourceMergeRadius,
+} from "../src/spatial/semantics.ts";
 
 import {
   actionResult,
@@ -78,11 +83,12 @@ test("only visible and action-confirmed blocks create resource and station ancho
     ["lectern", "station"],
     ["water_cauldron", "station"],
     ["lodestone", "station"],
+    ["lava", "resource"],
   ] as const;
   const bulk = [
     "stone", "deepslate", "cobblestone", "granite", "diorite", "andesite", "tuff",
     "netherrack", "basalt", "blackstone", "end_stone", "dirt", "grass_block", "sand",
-    "red_sand", "water", "lava", "oak_leaves", "short_grass",
+    "red_sand", "water", "oak_leaves", "short_grass",
   ];
   const contact = { x: 2, y: 64, z: 2 };
   const samples = [
@@ -1183,4 +1189,72 @@ test("coordinate triples and axis-range clauses do not match container externalR
     const res = await memory.searchAnchors({ scope: context.spatialScope, query, center, limit: 12 }, context);
     assert.deepEqual(res.anchors.map(({ label }) => label), expected, query);
   }
+});
+
+test("overworld lava creates 16m patch resource anchors with bilingual recall while the_nether lava sea stays unindexed", async (t) => {
+  assert.equal(isResourceAnchorBlock("lava", "overworld"), true);
+  assert.equal(isResourceAnchorBlock("minecraft:lava", "overworld"), true);
+  assert.equal(isResourceAnchorBlock("lava", "the_nether"), false);
+  assert.equal(resourceMergeRadius("lava"), 16);
+
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+
+  const overworldCtx = contextFor(memory, "overworld");
+  const netherCtx = contextFor(memory, "the_nether");
+
+  // Three adjacent visible overworld lava cells merge into one 16m patch anchor;
+  // local_sensor lava must not index (zero x-ray boundary).
+  await memory.ingestSnapshot(snapshotOf([
+    blockObservation({ x: 10, y: -54, z: 20 }, "lava", { observedAt: BASE_TIME }),
+    blockObservation({ x: 11, y: -54, z: 20 }, "lava", { observedAt: BASE_TIME }),
+    blockObservation({ x: 12, y: -54, z: 21 }, "lava", { observedAt: BASE_TIME }),
+    blockObservation({ x: 80, y: -54, z: 80 }, "lava", { origin: "local_sensor", observedAt: BASE_TIME }),
+    blockObservation({ x: -10, y: -50, z: -10 }, "magma_block", { observedAt: BASE_TIME }),
+  ], { dimension: "overworld", capturedAt: BASE_TIME }));
+
+  // Nether lava ocean cells must stay unindexed.
+  await memory.ingestSnapshot(snapshotOf([
+    blockObservation({ x: 0, y: 31, z: 0 }, "lava", { observedAt: BASE_TIME }),
+    blockObservation({ x: 32, y: 31, z: 0 }, "lava", { observedAt: BASE_TIME }),
+  ], { dimension: "the_nether", capturedAt: BASE_TIME }));
+
+  const netherLava = await memory.searchAnchors({ scope: netherCtx.spatialScope, query: "lava" }, netherCtx);
+  assert.deepEqual(netherLava.anchors, []);
+
+  for (const [query, expected] of [
+    ["lava", ["lava"]],
+    ["lava pool", ["lava"]],
+    ["lava lake", ["lava"]],
+    ["熔岩", ["lava"]],
+    ["岩浆", ["lava"]],
+    ["岩浆湖", ["lava"]],
+    ["岩浆块", ["magma_block"]],
+  ] as const) {
+    const res = await memory.searchAnchors({ scope: overworldCtx.spatialScope, query, limit: 8 }, overworldCtx);
+    assert.deepEqual(res.anchors.map(({ label }) => label), expected, query);
+  }
+
+  // Casting all observed lava cells into obsidian revokes the lava patch and indexes obsidian.
+  await memory.ingestSnapshot(snapshotOf([
+    blockObservation({ x: 10, y: -54, z: 20 }, "obsidian", { observedAt: BASE_TIME + 100 }),
+    blockObservation({ x: 11, y: -54, z: 20 }, "obsidian", { observedAt: BASE_TIME + 100 }),
+    blockObservation({ x: 12, y: -54, z: 21 }, "obsidian", { observedAt: BASE_TIME + 100 }),
+  ], { dimension: "overworld", capturedAt: BASE_TIME + 100 }));
+
+  const afterCast = await memory.searchAnchors({ scope: overworldCtx.spatialScope, query: "lava" }, overworldCtx);
+  assert.deepEqual(afterCast.anchors, []);
+  const obsAfter = await memory.searchAnchors({ scope: overworldCtx.spatialScope, query: "obsidian" }, overworldCtx);
+  assert.deepEqual(obsAfter.anchors.map(({ label }) => label), ["obsidian"]);
+
+  // Explicit target check reports lava unmatched when absent from query results.
+  assert.deepEqual(
+    findUnmatchedExplicitQueryTargets("lava diamond_ore", [{ label: "diamond_ore" }], [{ label: "diamond_ore", count: 1 }]),
+    ["lava"]
+  );
+  assert.deepEqual(
+    findUnmatchedExplicitQueryTargets("熔岩 铁矿", [{ label: "iron_ore" }], [{ label: "iron_ore", count: 1 }]),
+    ["lava"]
+  );
 });

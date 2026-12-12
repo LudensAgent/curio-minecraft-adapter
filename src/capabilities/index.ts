@@ -10,7 +10,7 @@
 
 import type { MinecraftCapabilityDependencies, MinecraftCapabilities } from "./types.ts";
 import { approach, approachVisible, descend, retreat, swim } from "./movement.ts";
-import { driveVehicle, mountVehicle } from "./vehicle.ts";
+import { dismountVehicle, driveVehicle, mountVehicle, placeVehicle } from "./vehicle.ts";
 import { glide } from "./flight.ts";
 import { activatePortal, observePortal, traversePortal } from "./portal.ts";
 import {
@@ -70,6 +70,9 @@ export type {
   MinecraftEditAuthorization,
   MinecraftEngageEntityRequest,
   MinecraftEngageEntityResult,
+  MinecraftEngageTargetOutcome,
+  MinecraftEngageTargetSpec,
+  MinecraftEngageUnavailablePolicy,
   MinecraftShootEntityRequest,
   MinecraftShootEntityResult,
   MinecraftExcavateRequest,
@@ -103,6 +106,10 @@ export type {
   MinecraftHoldItemRequest,
   MinecraftHoldItemResult,
   MinecraftMountVehicleRequest,
+  MinecraftPlaceVehicleRequest,
+  MinecraftPlaceVehicleResult,
+  MinecraftDismountVehicleRequest,
+  MinecraftDismountVehicleResult,
   MinecraftPickupRequest,
   MinecraftPickupResult,
   MinecraftPlayerEquipment,
@@ -189,8 +196,10 @@ export function createMinecraftCapabilities(
     descend: (request) => descend(deps, asRequest(request)),
     retreat: (request) => retreat(deps, asRequest(request)),
     swim: (request) => swim(deps, asRequest(request)),
+    placeVehicle: (request) => placeVehicle(deps, asRequest(request)),
     mountVehicle: (request) => mountVehicle(deps, asRequest(request)),
     driveVehicle: (request) => driveVehicle(deps, asRequest(request)),
+    dismountVehicle: (request = {}) => dismountVehicle(deps, asRequest(request)),
     glide: (request) => glide(deps, asRequest(request)),
     observePortal: (positions) => observePortal(deps, positions),
     activatePortal: (request) => activatePortal(deps, asRequest(request)),

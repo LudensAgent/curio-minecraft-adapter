@@ -24,6 +24,11 @@ import type {
   MinecraftFootprintSurfaceState,
 } from "../spatial/footprints.ts";
 import type {
+  MinecraftSpatialCoverageBounds,
+  MinecraftSpatialCoverageResult,
+} from "../spatial/coverage.ts";
+import type { MinecraftSpatialAnchorCount } from "../spatial/anchor-counts.ts";
+import type {
   MinecraftRememberedEndCrystal,
   MinecraftSpatialAnchorSearchResult,
   MinecraftSpatialMarkPlaceAction,
@@ -32,6 +37,8 @@ import type {
   SpatialAnchorSearchQuery,
 } from "../spatial/memory.ts";
 import type {
+  MinecraftCorridorEntryFact,
+  MinecraftCorridorProximityFact,
   MinecraftRouteSearchRequest,
   MinecraftRouteSearchResult,
 } from "../spatial/navigation-types.ts";
@@ -171,6 +178,30 @@ export interface MinecraftCapabilitySpatialPort {
   searchRouteCandidate?(
     request: MinecraftRouteSearchRequest
   ): Promise<MinecraftRouteSearchResult>;
+  /** Read-only traversed vertical shaft/corridor entries near a reference. */
+  queryCorridorEntries?(request: {
+    readonly dim: string;
+    readonly reference: MinecraftBlockPosition;
+    readonly minVerticalSpan?: number;
+    readonly limit?: number;
+  }): readonly MinecraftCorridorEntryFact[];
+  /** Read-only nearest traversed corridor point with optional directed reachability. */
+  queryNearestCorridor?(request: {
+    readonly dim: string;
+    readonly target: MinecraftBlockPosition;
+    readonly reference?: MinecraftBlockPosition;
+    readonly maxRadius?: number;
+  }): MinecraftCorridorProximityFact | null;
+  /** Records one measured grounded stance transition into the disposable corridor lattice. */
+  recordCorridorTransition?(input: {
+    readonly dim: string;
+    readonly position: MinecraftBlockPosition;
+    readonly observedAt: number;
+    readonly operationId?: string;
+    readonly isDoorway?: boolean;
+    readonly bidirectional?: boolean;
+    readonly maxGapMs?: number;
+  }): void;
   markPlace?(
     request: MinecraftSpatialMarkPlaceWriteRequest
   ): Promise<MinecraftSpatialMarkPlaceWriteResult>;
@@ -179,12 +210,25 @@ export interface MinecraftCapabilitySpatialPort {
     position: MinecraftBlockPosition,
     expectedBlock?: string
   ): boolean;
+  /** Read-only chunk-level check for whether any vertical section in `(cx, cz)` has observed evidence. */
+  hasObservedChunk?(dim: string, cx: number, cz: number): boolean;
   /** Remembered (active) `end_crystal` anchors in one dimension. */
   listRememberedEndCrystals?(dim: string): readonly MinecraftRememberedEndCrystal[];
   /** Mark remembered `end_crystal` anchors near a destroyed crystal as gone. */
   markEndCrystalGone?(
     dim: string,
     position: MinecraftBlockPosition,
+    observedAt?: number
+  ): Promise<boolean>;
+  /** Remembered (active) tracked mob species counts in one dimension. */
+  summarizeTrackedMobs?(dim: string): readonly MinecraftSpatialAnchorCount[];
+  /** Immediately mark a tracked mob record as gone (e.g. after confirmed kill). */
+  markTrackedMobGone?(
+    dim: string,
+    target: {
+      readonly uuid?: string;
+      readonly entityId?: string;
+    },
     observedAt?: number
   ): Promise<boolean>;
 }
@@ -401,6 +445,35 @@ export interface MinecraftDriveVehicleResult extends MinecraftCapabilityResultBa
   readonly distanceTravelled: number | null;
 }
 
+export interface MinecraftPlaceVehicleRequest {
+  readonly item: string;
+  readonly inventorySlot?: number;
+  readonly target: MinecraftBlockPosition & { readonly expectedBlock?: string };
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftPlaceVehicleResult extends MinecraftCapabilityResultBase {
+  readonly item: string;
+  readonly spawnedEntityId: number | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+}
+
+export interface MinecraftDismountVehicleRequest {
+  readonly timeoutMs?: number;
+  readonly recover?: boolean;
+  readonly recoverTimeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface MinecraftDismountVehicleResult extends MinecraftCapabilityResultBase {
+  readonly dismounted: boolean | null;
+  readonly recovered: boolean;
+  readonly vehicleEntityId: string | null;
+  readonly recoveredItem: string | null;
+  readonly position: MinecraftCapabilityVec3 | null;
+}
+
 /* -------------------------------------------------------------------- flight */
 
 export interface MinecraftGlideRequest {
@@ -519,10 +592,11 @@ export interface MinecraftEditAuthorization {
 export type MinecraftExcavationDirection = "N" | "NE" | "E" | "SE" | "S" | "SW" | "W" | "NW";
 
 export interface MinecraftExcavateRequest {
-  readonly direction: MinecraftExcavationDirection;
-  /** `tunnel` stays level; `stairs_down` (or alias `stairs`) descends 1 block/step; `stairs_up` ascends 1 block/step. */
-  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs";
-  /** Number of steps along the frozen direction (1-32). Stairs require N, E, S, or W. */
+  /** Required for `tunnel` (8 compass directions) and `stairs_down`/`stairs_up` (cardinal); optional for `shaft_down`. */
+  readonly direction?: MinecraftExcavationDirection;
+  /** `tunnel` stays level; `stairs_down` (or alias `stairs`) descends 1 block/step; `stairs_up` ascends 1 block/step; `shaft_down` digs vertically beneath feet (-1 Y/step). */
+  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs" | "shaft_down";
+  /** Number of steps along the frozen direction (1-32), or vertical layers for `shaft_down`. Stairs require N, E, S, or W. */
   readonly length: number;
   readonly authorization: MinecraftEditAuthorization;
   /** Exact tool; the adapter never selects a replacement. */
@@ -553,9 +627,37 @@ export interface MinecraftExposedBlockFact {
   readonly position: MinecraftBlockPosition;
 }
 
+export type MinecraftExcavateLocalClassification =
+  | "ascending_stair"
+  | "solid"
+  | "open_air"
+  | "drop_or_cavern"
+  | "liquid"
+  | "gravity_block"
+  | "unloaded";
+
+/** Objective geometry of one cardinal direction around the final stance. */
+export interface MinecraftExcavateDirectionProfile {
+  /** Compass label of the probed direction (e.g. "W"). */
+  readonly direction: string;
+  readonly classification: MinecraftExcavateLocalClassification;
+}
+
+/**
+ * Read-only four-direction geometry sample attached when excavation stops
+ * blocked or partial. It reports facts only and never chooses a direction.
+ */
+export interface MinecraftExcavateLocalProfile {
+  readonly origin: MinecraftBlockPosition;
+  readonly ahead: MinecraftExcavateDirectionProfile;
+  readonly behind: MinecraftExcavateDirectionProfile;
+  readonly left: MinecraftExcavateDirectionProfile;
+  readonly right: MinecraftExcavateDirectionProfile;
+}
+
 export interface MinecraftExcavateResult extends MinecraftCapabilityResultBase {
-  readonly direction: MinecraftExcavationDirection;
-  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs";
+  readonly direction: MinecraftExcavationDirection | null;
+  readonly mode: "tunnel" | "stairs_down" | "stairs_up" | "stairs" | "shaft_down";
   readonly startCell: MinecraftBlockPosition | null;
   readonly cells: readonly MinecraftBlockPosition[];
   readonly planned: number;
@@ -564,6 +666,8 @@ export interface MinecraftExcavateResult extends MinecraftCapabilityResultBase {
   readonly lastBlock: string | null;
   /** Notable physically exposed blocks observed adjacent to the excavated shaft. */
   readonly exposedBlocks?: readonly MinecraftExposedBlockFact[];
+  /** Present only when the run stopped with status `blocked` or `partial`. */
+  readonly localProfile?: MinecraftExcavateLocalProfile;
 }
 
 export interface MinecraftPlaceBlockRequest {
@@ -860,7 +964,7 @@ export interface MinecraftFindItemResult extends MinecraftCapabilityResultBase {
   readonly unopenedContainers: readonly MinecraftFindItemUnopenedContainer[];
 }
 
-export type MinecraftSpatialQueryMode = "anchors" | "deepest" | "farthest";
+export type MinecraftSpatialQueryMode = "anchors" | "deepest" | "farthest" | "coverage";
 
 export type MinecraftSpatialQueryCategory =
   | "all"
@@ -878,9 +982,9 @@ export interface MinecraftSpatialQueryRequest {
   /** Optional maximum 3D distance from `center`, or from current feet when no center is provided. */
   readonly maxDistance?: number;
   readonly limit?: number;
-  /** Optional reference center for `anchors` and `deepest` (defaults to current feet). */
+  /** Optional reference center for `anchors`, `deepest`, and `coverage` (defaults to current feet). */
   readonly center?: MinecraftBlockPosition;
-  /** Optional horizontal radius for `deepest` (1-512, default 64). */
+  /** Optional horizontal radius for `deepest` (1-512, default 64) or half-size for `coverage` when `bounds` is omitted (1-512, default 256). */
   readonly maxHorizontalDistance?: number;
   /** Optional upper Y bound for `deepest` (e.g. <= 50). */
   readonly maxY?: number;
@@ -894,6 +998,10 @@ export interface MinecraftSpatialQueryRequest {
   readonly yBand?: { readonly min?: number; readonly max?: number };
   /** Exclude flooded visited cells when verified against loaded voxels (default true). */
   readonly excludeFluids?: boolean;
+  /** Optional horizontal block box to inspect in `coverage` mode (max 1024 blocks per axis). */
+  readonly bounds?: MinecraftSpatialCoverageBounds;
+  /** Optional grid cell size in blocks for `coverage` mode (16-256, default 64). */
+  readonly cellSize?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -912,6 +1020,12 @@ export interface MinecraftSpatialQueryAnchor {
     readonly position: MinecraftBlockPosition;
     readonly remainingDistance: number;
     readonly status: "reachable" | "frontier";
+  };
+  /** Closest measured corridor point near this anchor (read-only proximity fact). */
+  readonly nearestCorridor?: {
+    readonly nearestPoint: MinecraftBlockPosition;
+    readonly distance: number;
+    readonly connectedFromReference: "yes" | "no" | "unknown";
   };
   readonly approximateRadius?: number;
   readonly observedCount?: number;
@@ -945,6 +1059,17 @@ export interface MinecraftSpatialDeepestReachable {
   readonly probeStatus: string;
 }
 
+/** One measured corridor/shaft entrance, read-only and derived from walking. */
+export interface MinecraftSpatialCorridorEntry {
+  readonly entry: MinecraftBlockPosition;
+  /** Lowest measured anchor in the connected vertical corridor component, when known. */
+  readonly bottom?: MinecraftBlockPosition;
+  readonly distance: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly hits: number;
+}
+
 export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBase {
   readonly mode: MinecraftSpatialQueryMode;
   readonly category: MinecraftSpatialQueryCategory;
@@ -954,6 +1079,10 @@ export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBa
   readonly anchors: readonly MinecraftSpatialQueryAnchor[];
   readonly points?: readonly MinecraftSpatialQueryPoint[];
   readonly deepestReachable?: MinecraftSpatialDeepestReachable | null;
+  /** Measured corridor/shaft entries near the query reference (deepest mode). */
+  readonly corridorEntries?: readonly MinecraftSpatialCorridorEntry[];
+  /** Observed voxel chunk coverage and blank regions (coverage mode). */
+  readonly coverage?: MinecraftSpatialCoverageResult;
 }
 
 export interface MinecraftSpatialMarkPlaceRequest {
@@ -1007,8 +1136,30 @@ export interface MinecraftInspectBoxResult extends MinecraftCapabilityResultBase
   readonly cells: readonly MinecraftInspectBoxCell[];
 }
 
-export interface MinecraftEngageEntityRequest {
+export interface MinecraftEngageTargetSpec {
   readonly entityId: number;
+  readonly expectedName?: string;
+  readonly maxSwings?: number;
+}
+
+/** What to do when one caller-selected target is temporarily unavailable. */
+export type MinecraftEngageUnavailablePolicy = "stop" | "skip";
+
+export interface MinecraftEngageTargetOutcome {
+  readonly entityId: number;
+  readonly expectedName: string | null;
+  readonly status: MinecraftCapabilityStatus;
+  readonly stopReason: string | null;
+  readonly summary: string;
+  readonly swings: number;
+  readonly hitsConfirmed: number;
+  readonly targetRemoved: boolean;
+  readonly finalDistance: number | null;
+}
+
+export interface MinecraftEngageEntityRequest {
+  /** Single caller-selected target; mutually exclusive with `targets`. */
+  readonly entityId?: number;
   readonly delegationId: string;
   readonly expectedName?: string;
   readonly tool?: {
@@ -1019,6 +1170,10 @@ export interface MinecraftEngageEntityRequest {
   readonly maxDurationMs?: number;
   readonly minHealth?: number;
   readonly useOffHandShield?: boolean;
+  /** Ordered caller-selected targets; mutually exclusive with `entityId`. */
+  readonly targets?: readonly MinecraftEngageTargetSpec[];
+  /** Multi-target only: continue (default `skip`) or stop when a target is unavailable. */
+  readonly onTargetUnavailable?: MinecraftEngageUnavailablePolicy;
   readonly signal?: AbortSignal;
 }
 
@@ -1056,6 +1211,8 @@ export interface MinecraftEngageEntityResult extends MinecraftCapabilityResultBa
   readonly heldItem?: string | null;
   readonly shieldRaises?: number;
   readonly shieldWearDelta?: number;
+  /** Present only for multi-target `targets` requests; omitted for single `entityId`. */
+  readonly targetResults?: readonly MinecraftEngageTargetOutcome[];
 }
 
 /* --------------------------------------------------------------- build batch */
@@ -1188,8 +1345,12 @@ export interface MinecraftCapabilities {
   readonly descend: (request: MinecraftDescendRequest) => Promise<MinecraftDescendResult>;
   readonly retreat: (request: MinecraftRetreatRequest) => Promise<MinecraftRetreatResult>;
   readonly swim: (request: MinecraftSwimRequest) => Promise<MinecraftSwimResult>;
+  readonly placeVehicle: (request: MinecraftPlaceVehicleRequest) => Promise<MinecraftPlaceVehicleResult>;
   readonly mountVehicle: (request: MinecraftMountVehicleRequest) => Promise<MinecraftVehicleResult>;
   readonly driveVehicle: (request: MinecraftDriveVehicleRequest) => Promise<MinecraftDriveVehicleResult>;
+  readonly dismountVehicle: (
+    request?: MinecraftDismountVehicleRequest
+  ) => Promise<MinecraftDismountVehicleResult>;
   readonly glide: (request: MinecraftGlideRequest) => Promise<MinecraftGlideResult>;
   readonly observePortal: (positions: readonly MinecraftBlockPosition[]) => MinecraftPortalFactsResult;
   readonly activatePortal: (

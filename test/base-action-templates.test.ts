@@ -406,6 +406,8 @@ test("action Base readers accept every optional field", async () => {
             timeoutMs: 1_000,
           },
           { kind: "take_output", destination: slot, count: 1, item: { name: "iron_ingot" } },
+          { kind: "take_input", destination: slot, count: 1, item: { name: "iron_ore" } },
+          { kind: "take_fuel", destination: slot, count: 1, item: { name: "coal" } },
         ],
         closeContainer: true,
         timeoutMs: 1_000,
@@ -752,5 +754,162 @@ test("item.use projects a spawned entity id and satisfies the output contract", 
       assert.equal(outcome.output.spawnedEntityId, scenario.expected, scenario.label);
     }
     validateDataValue(contract.output, outcome.output, scenario.label);
+  }
+});
+
+test("furnace.operate template accepts item.count fallback and take_input/take_fuel steps", async () => {
+  const position = { x: 1, y: 64, z: 2 };
+  const cases = [
+    {
+      label: "put_input falls back to item.count when sibling count is omitted and strips fallback item.count",
+      step: { kind: "put_input", item: { name: "kelp", count: 6 } },
+      expected: { kind: "put_input", count: 6, item: { name: "kelp" } },
+    },
+    {
+      label: "put_fuel falls back to item.count when sibling count is omitted and strips fallback item.count",
+      step: { kind: "put_fuel", item: { name: "coal", count: 3 } },
+      expected: { kind: "put_fuel", count: 3, item: { name: "coal" } },
+    },
+    {
+      label: "explicit sibling count overrides item.count while preserving item.count constraint",
+      step: { kind: "put_input", count: 2, item: { name: "raw_iron", count: 16 } },
+      expected: { kind: "put_input", count: 2, item: { name: "raw_iron", count: 16 } },
+    },
+    {
+      label: "take_input omits count and item for full-stack withdrawal",
+      step: { kind: "take_input" },
+      expected: { kind: "take_input" },
+    },
+    {
+      label: "take_fuel accepts count, item, and destination",
+      step: {
+        kind: "take_fuel",
+        count: 4,
+        item: { name: "coal" },
+        destination: { namespace: "player", slot: 36 },
+      },
+      expected: {
+        kind: "take_fuel",
+        count: 4,
+        item: { name: "coal" },
+        destination: { namespace: "player", slot: 36 },
+      },
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    let seen: unknown;
+    const templates = createMinecraftBaseTemplates({
+      actions: {
+        furnace: async (req: unknown) => {
+          seen = req;
+          return receipt("furnace");
+        },
+      } as never,
+    });
+    const template = templates.find(
+      (entry) => entry.bindingKey === "minecraft-mineflayer/base/furnace"
+    )!;
+    await template.invoke({
+      operationId: `op-furnace-${tc.label}`,
+      inputs: { position, steps: [tc.step] },
+      reservedEffects: [],
+    });
+    assert.deepEqual(
+      (seen as { steps: unknown[] }).steps,
+      [tc.expected],
+      tc.label
+    );
+  }
+
+  const invalidCases = [
+    {
+      label: "put_input missing both sibling count and item.count",
+      step: { kind: "put_input", item: { name: "kelp" } },
+      pattern: /steps\[0\]\.count/,
+    },
+    {
+      label: "put_fuel with item.count=0 and missing sibling count",
+      step: { kind: "put_fuel", item: { name: "coal", count: 0 } },
+      pattern: /steps\[0\]\.count/,
+    },
+  ] as const;
+
+  const templates = createMinecraftBaseTemplates({
+    actions: { furnace: async () => receipt("furnace") } as never,
+  });
+  const template = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/furnace"
+  )!;
+  for (const tc of invalidCases) {
+    await assert.rejects(
+      () =>
+        template.invoke({
+          operationId: `op-furnace-invalid-${tc.label}`,
+          inputs: { position, steps: [tc.step] },
+          reservedEffects: [],
+        }),
+      tc.pattern,
+      tc.label
+    );
+  }
+});
+
+test("look Base template validates direction/target/yaw forms and projects observed pose", async () => {
+  const seenCalls: Record<string, unknown>[] = [];
+  const templates = createMinecraftBaseTemplates({
+    actions: {
+      look: async (request: Record<string, unknown>) => {
+        seenCalls.push(request);
+        return {
+          ...receipt("look"),
+          inputs: request,
+          observedEffects: [
+            {
+              kind: "self.pose",
+              target: "self",
+              observed: { yaw: -Math.PI, pitch: -0.2 },
+              observedAt: 1000,
+              method: "readback",
+            },
+          ],
+        };
+      },
+    } as never,
+  });
+  const look = templates.find(
+    (entry) => entry.bindingKey === "minecraft-mineflayer/base/look"
+  )!;
+
+  const validCases = [
+    { label: "direction only", inputs: { direction: "S" }, expected: { direction: "S" } },
+    { label: "direction with pitch", inputs: { direction: "SE", pitch: -0.2 }, expected: { direction: "SE", pitch: -0.2 } },
+    { label: "target point", inputs: { target: { x: 132, y: -17, z: 206 } }, expected: { target: { x: 132, y: -17, z: 206 } } },
+    { label: "yaw without pitch", inputs: { yaw: 0 }, expected: { yaw: 0 } },
+  ] as const;
+
+  for (const tc of validCases) {
+    assert.equal(look.validateInputs?.(tc.inputs)?.ok, true, tc.label);
+    seenCalls.length = 0;
+    const outcome = await look.invoke({
+      operationId: `op-look-${tc.label}`,
+      inputs: tc.inputs,
+      reservedEffects: [],
+    });
+    assert.deepEqual(seenCalls, [tc.expected], tc.label);
+    assert.equal(outcome.output.yaw, -Math.PI, tc.label);
+    assert.equal(outcome.output.pitch, -0.2, tc.label);
+  }
+
+  const invalidCases = [
+    { label: "empty", inputs: {} },
+    { label: "yaw + direction", inputs: { yaw: 0, direction: "S" } },
+    { label: "direction + target", inputs: { direction: "S", target: { x: 1, y: 2, z: 3 } } },
+    { label: "target + pitch", inputs: { target: { x: 1, y: 2, z: 3 }, pitch: 0 } },
+    { label: "unknown direction", inputs: { direction: "NORTH" } },
+  ] as const;
+
+  for (const tc of invalidCases) {
+    assert.equal(look.validateInputs?.(tc.inputs)?.ok, false, tc.label);
   }
 });

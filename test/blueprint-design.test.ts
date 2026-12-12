@@ -109,8 +109,8 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
       /perimeter ground.*1 block.*cardinal.*2 blocks.*y\+2/i,
     ]],
     ["perimeter drops", [/perimeter apron/i, /siteBounds/, /adjacent pit coordinates/i, /route\.warnings/]],
-    ["structural materials", [/stone_bricks/, /\*_log.*properties.*axis/, /\*_wood.*axis/, /glass_pane/, /\*_fence/]],
-    ["door states", [/1x2/, /\*_door.*facing/, /\*_door.*half.*"lower".*"upper"/, /\*_door.*hinge.*\bopen\b/]],
+    ["structural materials", [/continuous solid floor.*entire interior footprint/i, /four explicit perimeter walls/i, /stone_bricks/, /\*_log.*properties.*axis/, /\*_wood.*axis/, /glass_pane/, /\*_fence/]],
+    ["door states", [/passable entrance.*\*_door.*1x2/i, /1x2/, /\*_door.*facing/, /\*_door.*half.*"lower".*"upper"/, /\*_door.*hinge.*\bopen\b/, /route\.prerequisites/]],
     ["roof states", [/\*_stairs.*properties.*facing.*half.*shape/, /\*_slab.*properties.*type.*"double"/]],
     ["directional blocks", [/\*_trapdoor.*facing/, /\*_fence_gate.*facing/, /wall_torch.*facing/, /ladder.*facing/]],
     ["interior clearance", [/0\.6.*1\.8/, />= 3 blocks/, /\*_bed.*2 horizontal/, /wall_torch/, /lantern/]],
@@ -123,6 +123,17 @@ test("minecraftAdapterModule exposes MINECRAFT_BLUEPRINT_DESIGN_SPEC with factua
       /expect: "empty".*interior clearance/i,
       /blueprint__plan.*leftover pillar blocks.*misplaced.*dismantl.*before completion/i,
       /blueprint__plan.*preserves placed interior fixtures.*expect: "empty".*clearance cells/i,
+    ]],
+    ["architectural craft and lived-in vocabulary", [
+      /Architectural Craft & Lived-In Vocabulary/,
+      /follow the aesthetic, silhouette and palette requested in `intent`/i,
+      /inset.*glass_pane.*\*_fence.*\*_trapdoor/i,
+      /pitched\/gable roofs.*opposing.*\*_stairs.*stepping inward by 1 block per layer/i,
+      /flat, desert, modern or fortified roofs.*cornices.*parapets/i,
+      /towers or pavilions.*stepped eaves/i,
+      /functional zones matching `intent`/i,
+      /craftable architectural variants.*route\.prerequisites/i,
+      /dye color prefix.*NEVER a wood species/i,
     ]],
   ] as const;
   for (const [topic, patterns] of rules) {
@@ -301,6 +312,11 @@ test("a rear ledge reaches the doorway but cannot hide a broken lower portal app
     ["rubble blocks the jump from the apron", [lower, middle, upper, { x: 2, y: 68, z: 0, expect: "stone" }], /jump headroom.*y\+2/],
     ["continuous ramp from the apron", [lower, middle, upper], undefined],
     ["rear access with no planned lower footing", [], undefined],
+    ["buried foundation backfill under a plateau portal does not trigger lower-ditch requirement", [
+      { x: 2, y: 67, z: 1, expect: "cobblestone" },
+      { x: 2, y: 68, z: 1, expect: "cobblestone" },
+      { x: 2, y: 69, z: 1, expect: "cobblestone" },
+    ], undefined],
     ["a solid outside the site does not declare a lower landing", [{ ...lower, x: -1 }], undefined],
     ["water below the sill is not a landing", [{ ...lower, expect: "water" }], undefined],
   ] as const) {
@@ -1023,6 +1039,36 @@ test("surveyed footing cavities below siteBounds are warnings for both placement
   }
 });
 
+test("elevated roof spans over hollow rooms below siteBounds warn instead of demanding interior backfill", () => {
+  const wallTopWest = { x: 0, y: 67, z: 0 };
+  const wallTopEast = { x: 2, y: 67, z: 0 };
+  const roofWest = { x: 0, y: 68, z: 0, expect: "sandstone" };
+  const roofMid = { x: 1, y: 68, z: 0, expect: "sandstone" };
+  const roofEast = { x: 2, y: 68, z: 0, expect: "sandstone" };
+  const roomUpper = { x: 1, y: 67, z: 0 };
+  const roomMid = { x: 1, y: 66, z: 0 };
+  const roomLower = { x: 1, y: 65, z: 0 };
+  const error = ["unfilled_terrain_pit", "error"] as const;
+  const warning = ["sub_bounds_cavity", "warning"] as const;
+  const baseObserved = [survey(wallTopWest, "acacia_planks"), survey(wallTopEast, "acacia_planks")];
+  const cases = [
+    ["roof min.y at deck over hollow room warns", 68, [survey(roomUpper, "air"), survey(roomMid, "air")], [[...warning, roomUpper]]],
+    ["roof min.y includes wall top over multi-block room warns", 67, [survey(roomUpper, "air"), survey(roomMid, "air")], [[...warning, roomMid]]],
+    ["roof min.y two blocks below deck over deeper room warns", 66, [survey(roomUpper, "air"), survey(roomMid, "air"), survey(roomLower, "air")], [[...warning, roomLower]]],
+    ["shallow ground pit bottoming inside siteBounds still errors", 67, [survey(roomUpper, "air"), survey(roomMid, "stone")], [[...error, roomUpper]]],
+    ["unobserved below siteBounds does not suppress in-bounds pit error", 67, [survey(roomUpper, "air")], [[...error, roomUpper]]],
+  ] as const;
+  for (const [title, minY, roomObs, expected] of cases) {
+    const issues = validateDesign({
+      title,
+      cells: [roofWest, roofMid, roofEast],
+      observedCells: [...baseObserved, ...roomObs],
+      siteBounds: { min: { x: 0, y: minY, z: 0 }, max: { x: 2, y: 71, z: 0 } },
+    });
+    assert.deepEqual(issues.map(({ code, severity, cell }) => [code, severity, cell]), expected, title);
+  }
+});
+
 test("both doorway thresholds follow the facing axis and distinguish inside pits from outside steps", () => {
   const door = { x: 10, y: 66, z: -8, expect: "oak_door" };
   const farCorner = { x: 12, y: 68, z: -6, expect: "wall_torch" };
@@ -1259,5 +1305,616 @@ test("existing farm, material, fluid-edge and phase-coverage rules survive place
   for (const { title, cells, phases, observedCells, expected } of cases) {
     const issues = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!({ title, cells, phases, observedCells });
     assert.deepEqual(issues.map(({ code, severity, cell }) => [code, severity, cell]), expected, title);
+  }
+});
+
+test("rejects unobserved underground subgrade layers beneath already-observed solid ground", () => {
+  const below = { x: 0, y: 62, z: 0 };
+  const surface = { x: 0, y: 63, z: 0 };
+  const cases = [
+    {
+      title: "buried subgrade under untouched observed grass_block",
+      cells: [{ ...below, expect: "cobblestone", role: "subgrade" as const }],
+      observedCells: [survey(surface, "grass_block")],
+      expectedCodes: ["buried_unobserved_subgrade"],
+    },
+    {
+      title: "buried subgrade under planned solid floor replacing grass_block",
+      cells: [
+        { ...below, expect: "cobblestone", role: "subgrade" as const },
+        { ...surface, expect: "spruce_planks" },
+      ],
+      observedCells: [survey(surface, "grass_block")],
+      expectedCodes: ["buried_unobserved_subgrade"],
+    },
+    {
+      title: "occluded subgrade entry under observed solid ground",
+      cells: [{ ...below, expect: "dirt", role: "subgrade" as const }],
+      observedCells: [
+        { ...below, status: "occluded", actual: null, empty: false },
+        survey(surface, "dirt"),
+      ],
+      expectedCodes: ["buried_unobserved_subgrade"],
+    },
+    {
+      title: "observed pit below solid ground is allowed",
+      cells: [
+        { ...below, expect: "dirt", role: "subgrade" as const },
+        { ...surface, expect: "spruce_planks" },
+      ],
+      observedCells: [survey(below, "air"), survey(surface, "grass_block")],
+      expectedCodes: [],
+    },
+    {
+      title: "observed solid footing below solid ground is allowed",
+      cells: [
+        { ...below, expect: "dirt", role: "subgrade" as const },
+        { ...surface, expect: "spruce_planks" },
+      ],
+      observedCells: [survey(below, "dirt"), survey(surface, "grass_block")],
+      expectedCodes: [],
+    },
+    {
+      title: "unobserved subgrade below planned empty excavation is allowed",
+      cells: [
+        { ...below, expect: "dirt", role: "subgrade" as const },
+        { ...surface, expect: "empty" },
+      ],
+      observedCells: [survey(surface, "grass_block")],
+      expectedCodes: [],
+    },
+    {
+      title: "unobserved subgrade below non-supporting snow is allowed",
+      cells: [{ ...below, expect: "dirt", role: "subgrade" as const }],
+      observedCells: [survey(surface, "snow")],
+      expectedCodes: [],
+    },
+    {
+      title: "structural non-subgrade cell below observed solid ground is allowed",
+      cells: [{ ...below, expect: "cobblestone" }],
+      observedCells: [survey(surface, "grass_block")],
+      expectedCodes: [],
+    },
+  ];
+  for (const { title, cells, observedCells, expectedCodes } of cases) {
+    const issues = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!({ title, cells, observedCells });
+    assert.deepEqual(
+      issues.filter(({ code }) => code === "buried_unobserved_subgrade").map(({ code }) => code),
+      expectedCodes,
+      title,
+    );
+  }
+});
+
+test("validateDesign catches solid-filled houses, missing floors, sealed shells, and blocked doors while allowing valid structures", () => {
+  const ENVELOPE_CODES = new Set([
+    "solid_building_interior",
+    "missing_building_floor",
+    "missing_building_doorway",
+    "door_passage_blocked",
+  ]);
+  type TestCell = {
+    x: number;
+    y: number;
+    z: number;
+    expect: string;
+    role?: "subgrade";
+    properties?: Record<string, string | number | boolean>;
+  };
+  const box = (
+    minX: number, minY: number, minZ: number,
+    maxX: number, maxY: number, maxZ: number,
+    expect: string,
+    role?: "subgrade",
+  ): TestCell[] => {
+    const out: TestCell[] = [];
+    for (let y = minY; y <= maxY; y += 1) {
+      for (let z = minZ; z <= maxZ; z += 1) {
+        for (let x = minX; x <= maxX; x += 1) {
+          out.push(role ? { x, y, z, expect, role } : { x, y, z, expect });
+        }
+      }
+    }
+    return out;
+  };
+  const merge = (...groups: readonly (readonly TestCell[])[]): TestCell[] => {
+    const map = new Map<string, TestCell>();
+    for (const group of groups) {
+      for (const cell of group) map.set(`${cell.x},${cell.y},${cell.z}`, cell);
+    }
+    return [...map.values()];
+  };
+  const hollowRoom = (opts: {
+    size?: number;
+    floorY?: number;
+    wallHeight?: number;
+    floor?: boolean;
+    subgradePerimeterOnly?: boolean;
+    doorway?: "oak_door" | "empty_1x2" | "empty_2x2" | "crawl_1x1" | "window_1x1" | "none";
+    extra?: readonly TestCell[];
+  } = {}): TestCell[] => {
+    const size = opts.size ?? 5;
+    const floorY = opts.floorY ?? 70;
+    const wallHeight = opts.wallHeight ?? 3;
+    const maxCoord = size - 1;
+    const mid = Math.floor(maxCoord / 2);
+    const groups: TestCell[][] = [];
+    if (opts.floor !== false) {
+      groups.push(box(0, floorY, 0, maxCoord, floorY, maxCoord, "oak_planks"));
+    } else if (opts.subgradePerimeterOnly) {
+      groups.push(
+        box(0, floorY, 0, maxCoord, floorY, 0, "dirt", "subgrade"),
+        box(0, floorY, maxCoord, maxCoord, floorY, maxCoord, "dirt", "subgrade"),
+        box(0, floorY, 1, 0, floorY, maxCoord - 1, "dirt", "subgrade"),
+        box(maxCoord, floorY, 1, maxCoord, floorY, maxCoord - 1, "dirt", "subgrade"),
+      );
+    }
+    groups.push(
+      box(0, floorY + 1, 0, maxCoord, floorY + wallHeight, 0, "cobblestone"),
+      box(0, floorY + 1, maxCoord, maxCoord, floorY + wallHeight, maxCoord, "cobblestone"),
+      box(0, floorY + 1, 1, 0, floorY + wallHeight, maxCoord - 1, "cobblestone"),
+      box(maxCoord, floorY + 1, 1, maxCoord, floorY + wallHeight, maxCoord - 1, "cobblestone"),
+      box(1, floorY + 1, 1, maxCoord - 1, floorY + wallHeight, maxCoord - 1, "empty"),
+    );
+    const doorway = opts.doorway ?? "oak_door";
+    if (doorway === "oak_door") {
+      groups.push([
+        { x: mid, y: floorY + 1, z: 0, expect: "oak_door", properties: { facing: "south", half: "lower" } },
+        { x: mid, y: floorY + 2, z: 0, expect: "oak_door", properties: { facing: "south", half: "upper" } },
+      ]);
+    } else if (doorway === "empty_1x2") {
+      groups.push(box(mid, floorY + 1, 0, mid, floorY + 2, 0, "empty"));
+    } else if (doorway === "empty_2x2") {
+      groups.push(box(mid, floorY + 1, 0, mid + 1, floorY + 2, 0, "empty"));
+    } else if (doorway === "crawl_1x1") {
+      groups.push([{ x: mid, y: floorY + 1, z: 0, expect: "empty" }]);
+    } else if (doorway === "window_1x1") {
+      groups.push([{ x: mid, y: floorY + 2, z: 0, expect: "empty" }]);
+    }
+    if (opts.extra) groups.push([...opts.extra]);
+    return merge(...groups);
+  };
+
+  const cases: readonly { title: string; cells: readonly TestCell[]; expectedCodes: readonly string[] }[] = [
+    {
+      title: "valid 5x5 hollow house with continuous floor and oak_door",
+      cells: hollowRoom({ doorway: "oak_door" }),
+      expectedCodes: [],
+    },
+    {
+      title: "valid 5x5 hollow house with continuous floor and 1x2 empty doorway",
+      cells: hollowRoom({ doorway: "empty_1x2" }),
+      expectedCodes: [],
+    },
+    {
+      title: "valid 7x7 hollow house with 2-wide empty doorway under lintel",
+      cells: hollowRoom({ size: 7, doorway: "empty_2x2" }),
+      expectedCodes: [],
+    },
+    {
+      title: "valid 7x7 hollow house with 2-wide empty doorway flanked by lower jamb torches",
+      cells: hollowRoom({
+        size: 7,
+        floorY: 71,
+        wallHeight: 5,
+        doorway: "empty_2x2",
+        extra: [
+          { x: 2, y: 72, z: 0, expect: "torch" },
+          { x: 5, y: 72, z: 0, expect: "torch" },
+        ],
+      }),
+      expectedCodes: [],
+    },
+    {
+      title: "valid 7x7 hollow house with wide 3-block ground arch does not falsely flag upper slice as missing floor",
+      cells: hollowRoom({
+        size: 7,
+        floorY: 71,
+        wallHeight: 4,
+        doorway: "none",
+        extra: box(2, 72, 0, 4, 73, 0, "empty"),
+      }),
+      expectedCodes: [],
+    },
+    {
+      title: "valid 5x5 hollow house with 2-layer plinth+floor and solid stepped gable roof",
+      cells: merge(
+        box(0, 69, 0, 4, 69, 4, "cobblestone"),
+        hollowRoom({ floorY: 70, doorway: "oak_door" }),
+        box(0, 74, 0, 4, 74, 4, "oak_planks"),
+        box(1, 75, 0, 3, 75, 4, "oak_planks"),
+        box(2, 76, 0, 2, 76, 4, "oak_planks"),
+      ),
+      expectedCodes: [],
+    },
+    {
+      title: "valid sealed basement/tower with ladder vertical exit",
+      cells: hollowRoom({
+        doorway: "none",
+        extra: [{ x: 2, y: 71, z: 2, expect: "ladder", properties: { facing: "north" } }],
+      }),
+      expectedCodes: [],
+    },
+    {
+      title: "valid two-story hollow house with stairwell opening in second floor",
+      cells: merge(
+        hollowRoom({ floorY: 70, wallHeight: 3, doorway: "oak_door" }),
+        hollowRoom({
+          floorY: 74,
+          wallHeight: 2,
+          doorway: "none",
+          extra: [
+            { x: 2, y: 74, z: 2, expect: "empty" },
+            { x: 2, y: 73, z: 2, expect: "oak_stairs", properties: { facing: "north" } },
+          ],
+        }),
+      ),
+      expectedCodes: [],
+    },
+    {
+      title: "valid oak_door with oak_stairs step-up immediately outside",
+      cells: hollowRoom({
+        doorway: "oak_door",
+        extra: [{ x: 2, y: 71, z: -1, expect: "oak_stairs", properties: { facing: "south" } }],
+      }),
+      expectedCodes: [],
+    },
+    {
+      title: "valid crafted cottage with log frame, glass_pane windows, overhanging stair roof, porch awning, and lived-in nooks",
+      cells: merge(
+        hollowRoom({
+          size: 7,
+          floorY: 70,
+          wallHeight: 3,
+          doorway: "oak_door",
+          extra: [
+            // Corner log posts.
+            ...box(0, 71, 0, 0, 73, 0, "oak_log"),
+            ...box(6, 71, 0, 6, 73, 0, "oak_log"),
+            ...box(0, 71, 6, 0, 73, 6, "oak_log"),
+            ...box(6, 71, 6, 6, 73, 6, "oak_log"),
+            // Inset windows and shutters.
+            { x: 1, y: 72, z: 0, expect: "glass_pane" },
+            { x: 5, y: 72, z: 0, expect: "glass_pane" },
+            { x: 1, y: 71, z: -1, expect: "oak_trapdoor", properties: { facing: "north" } },
+            // Porch step, fence posts, slab awning, and warm lantern.
+            { x: 3, y: 71, z: -1, expect: "oak_stairs", properties: { facing: "south" } },
+            { x: 2, y: 71, z: -2, expect: "oak_fence" },
+            { x: 4, y: 71, z: -2, expect: "oak_fence" },
+            ...box(2, 73, -2, 4, 73, -1, "spruce_slab"),
+            { x: 2, y: 72, z: -1, expect: "lantern" },
+            // Overhanging pitched roof (1-block eaves).
+            ...box(-1, 74, -1, 7, 74, 7, "spruce_stairs"),
+            ...box(0, 75, 0, 6, 75, 6, "spruce_slab"),
+            // Lived-in interior nooks around clear walkways.
+            { x: 1, y: 71, z: 5, expect: "white_bed" },
+            { x: 2, y: 71, z: 5, expect: "red_carpet" },
+            { x: 1, y: 71, z: 4, expect: "barrel" },
+            { x: 5, y: 71, z: 5, expect: "crafting_table" },
+            { x: 5, y: 71, z: 4, expect: "furnace" },
+            { x: 5, y: 71, z: 3, expect: "chest" },
+            { x: 4, y: 71, z: 5, expect: "flower_pot" },
+          ],
+        }),
+      ),
+      expectedCodes: [],
+    },
+    {
+      title: "solid-filled 5x5x3 house cube with no hollow room",
+      cells: box(0, 70, 0, 4, 72, 4, "cobblestone"),
+      expectedCodes: ["solid_building_interior"],
+    },
+    {
+      title: "solid-filled 4x4x2 house with oak_door mounted on solid exterior face",
+      cells: merge(
+        box(0, 70, 0, 3, 71, 3, "acacia_planks"),
+        [
+          { x: 1, y: 70, z: 3, expect: "acacia_door", properties: { facing: "south", half: "lower" } },
+          { x: 1, y: 71, z: 3, expect: "acacia_door", properties: { facing: "south", half: "upper" } },
+        ],
+      ),
+      expectedCodes: ["door_passage_blocked", "solid_building_interior"],
+    },
+    {
+      title: "solid-filled 4x4x2 house with 1x2 doorway cutout into solid interior",
+      cells: merge(
+        box(0, 70, 0, 3, 71, 3, "cobblestone"),
+        box(1, 70, 3, 1, 71, 3, "empty"),
+      ),
+      expectedCodes: ["solid_building_interior"],
+    },
+    {
+      title: "solid-filled 4x4x2 house with embedded torch fixture",
+      cells: merge(
+        box(0, 70, 0, 3, 71, 3, "cobblestone"),
+        [{ x: 1, y: 70, z: 0, expect: "torch" }],
+      ),
+      expectedCodes: ["solid_building_interior"],
+    },
+    {
+      title: "hollow 5x5 house missing interior floor (subgrade perimeter only, camp_house_01 pattern)",
+      cells: hollowRoom({ floor: false, subgradePerimeterOnly: true, doorway: "empty_1x2" }),
+      expectedCodes: ["missing_building_floor"],
+    },
+    {
+      title: "hollow 5x5 house with missing center floor patch",
+      cells: hollowRoom({
+        doorway: "oak_door",
+        extra: [{ x: 2, y: 70, z: 2, expect: "empty" }],
+      }),
+      expectedCodes: ["missing_building_floor"],
+    },
+    {
+      title: "hollow 5x5 house completely sealed without any entrance",
+      cells: hollowRoom({ doorway: "none" }),
+      expectedCodes: ["missing_building_doorway"],
+    },
+    {
+      title: "hollow 5x5 house with only a 1x1 crawl hole in wall",
+      cells: hollowRoom({ doorway: "crawl_1x1" }),
+      expectedCodes: ["missing_building_doorway"],
+    },
+    {
+      title: "hollow 5x5 house with only a 1x1 open window (sill + lintel)",
+      cells: hollowRoom({ doorway: "window_1x1" }),
+      expectedCodes: ["missing_building_doorway"],
+    },
+    {
+      title: "hollow 5x5 house with chest blocking inside of oak_door",
+      cells: hollowRoom({
+        doorway: "oak_door",
+        extra: [{ x: 2, y: 71, z: 1, expect: "chest" }],
+      }),
+      expectedCodes: ["door_passage_blocked"],
+    },
+    {
+      title: "hollow 5x5 house with east-facing door blocked at head height",
+      cells: merge(
+        hollowRoom({ doorway: "none" }),
+        [
+          { x: 4, y: 71, z: 2, expect: "oak_door", properties: { facing: "east", half: "lower" } },
+          { x: 4, y: 72, z: 2, expect: "oak_door", properties: { facing: "east", half: "upper" } },
+          { x: 3, y: 72, z: 2, expect: "cobblestone" },
+        ],
+      ),
+      expectedCodes: ["door_passage_blocked", "missing_building_doorway"],
+    },
+    {
+      title: "unspecified-facing door blocked on both horizontal axes",
+      cells: [
+        { x: 2, y: 71, z: 2, expect: "oak_door" },
+        { x: 1, y: 71, z: 2, expect: "cobblestone" },
+        { x: 2, y: 71, z: 1, expect: "cobblestone" },
+      ],
+      expectedCodes: ["door_passage_blocked"],
+    },
+    {
+      title: "tapered pitched gable roof cap is not flagged as solid house",
+      cells: merge(
+        box(0, 68, 0, 6, 68, 6, "sandstone"),
+        box(1, 69, 0, 5, 69, 6, "sandstone"),
+        box(2, 70, 0, 4, 70, 6, "sandstone"),
+        box(3, 71, 0, 3, 71, 6, "orange_terracotta"),
+      ),
+      expectedCodes: [],
+    },
+    {
+      title: "4-wide solid staircase monolith without building signals is not flagged",
+      cells: merge(
+        box(0, 71, 0, 3, 73, 4, "cobblestone"),
+        box(0, 74, 1, 3, 74, 4, "cobblestone"),
+        box(0, 75, 2, 3, 75, 4, "cobblestone"),
+      ),
+      expectedCodes: [],
+    },
+    {
+      title: "2-layer solid earth beneath farmland is not flagged",
+      cells: merge(
+        box(0, 68, 0, 4, 69, 4, "dirt"),
+        box(1, 70, 1, 3, 70, 3, "farmland"),
+        [{ x: 2, y: 70, z: 2, expect: "water" }],
+      ),
+      expectedCodes: [],
+    },
+    {
+      title: "1-block-tall fence enclosure is not flagged",
+      cells: merge(
+        box(0, 71, 0, 5, 71, 0, "oak_fence"),
+        box(0, 71, 5, 5, 71, 5, "oak_fence"),
+        box(0, 71, 1, 0, 71, 4, "oak_fence"),
+        box(5, 71, 1, 5, 71, 4, "oak_fence"),
+      ),
+      expectedCodes: [],
+    },
+  ];
+
+  for (const { title, cells, expectedCodes } of cases) {
+    const issues = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!({ title, cells });
+    assert.deepEqual(
+      issues.filter(({ code }) => ENVELOPE_CODES.has(code)).map(({ code }) => code),
+      expectedCodes,
+      title,
+    );
+  }
+
+  const dyedCases = [
+    ["wood-prefixed carpet rejected", "spruce_carpet", ["invalid_dyed_block_prefix"]],
+    ["wood-prefixed bed rejected", "oak_bed", ["invalid_dyed_block_prefix"]],
+    ["wood-prefixed wool rejected", "birch_wool", ["invalid_dyed_block_prefix"]],
+    ["valid dyed carpet allowed", "brown_carpet", []],
+    ["moss_carpet exemption allowed", "moss_carpet", []],
+    ["valid dyed bed allowed", "red_bed", []],
+    ["undyed shulker_box allowed", "shulker_box", []],
+  ] as const;
+  for (const [title, expect, expectedCodes] of dyedCases) {
+    const issues = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!({
+      title,
+      cells: [{ x: 0, y: 71, z: 0, expect }],
+    });
+    assert.deepEqual(
+      issues.filter(({ code }) => code === "invalid_dyed_block_prefix").map(({ code }) => code),
+      expectedCodes,
+      title,
+    );
+  }
+});
+
+test("nether portal geometry and unplaceable fire blocks are validated accurately", () => {
+  const { designPrompt, validateDesign } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
+  assert.match(designPrompt, /Nether Portal Geometry.*2 wide x 3 tall.*10 `obsidian`/i);
+  assert.match(designPrompt, /Never declare `fire` or `soul_fire`/i);
+  assert.match(designPrompt, /NEVER copy a malformed\/too-narrow observed obsidian frame/i);
+  assert.match(designPrompt, /Material budget fit.*prioritize the abundant bulk materials reported in `availableMaterials`/i);
+
+  const PORTAL_CODES = new Set(["invalid_nether_portal_frame", "unplaceable_transient_block"]);
+  const ob = (x: number, y: number, z: number): SpatialBlueprintCell => ({ x, y, z, expect: "obsidian" });
+  const em = (x: number, y: number, z: number): SpatialBlueprintCell => ({ x, y, z, expect: "empty" });
+
+  // Minimal 10-obsidian 4x5 portal (corners omitted), X-axis at z=21, interior x=148..149, y=72..74.
+  const valid10X: SpatialBlueprintCell[] = [
+    ob(148, 71, 21), ob(149, 71, 21),
+    ob(148, 75, 21), ob(149, 75, 21),
+    ...[72, 73, 74].flatMap((y) => [ob(147, y, 21), ob(150, y, 21), em(148, y, 21), em(149, y, 21)]),
+  ];
+  // Full 14-obsidian 4x5 portal (corners included), Z-axis at x=10, interior z=11..12, y=72..74.
+  const valid14Z: SpatialBlueprintCell[] = [
+    ...[10, 11, 12, 13].flatMap((z) => [ob(10, 71, z), ob(10, 75, z)]),
+    ...[72, 73, 74].flatMap((y) => [ob(10, y, 10), ob(10, y, 13), em(10, y, 11), em(10, y, 12)]),
+  ];
+  // Exact malformed frame from curio-test-1210 nether_portal_hut3 (1-wide opening, missing lintel, stray obsidian, fire).
+  const brokenHut3: SpatialBlueprintCell[] = [
+    ob(147, 71, 21), ob(148, 71, 21), ob(149, 71, 21),
+    ob(147, 72, 21), { x: 148, y: 72, z: 21, expect: "fire" }, ob(149, 72, 21),
+    ob(147, 73, 21), em(148, 73, 21), ob(149, 73, 21),
+    ob(147, 74, 21), em(148, 74, 21), ob(149, 74, 21), ob(150, 74, 21),
+  ];
+
+  const cases: readonly {
+    name: string;
+    title?: string;
+    cells: readonly SpatialBlueprintCell[];
+    observedCells?: ReturnType<typeof survey>[];
+    expectedCodes: readonly string[];
+  }[] = [
+    { name: "valid 10-obsidian cornerless X-axis portal", cells: valid10X, expectedCodes: [] },
+    { name: "valid 14-obsidian Z-axis portal", cells: valid14Z, expectedCodes: [] },
+    {
+      name: "valid larger 3x4 opening portal",
+      cells: [
+        ...[1, 2, 3].flatMap((x) => [ob(x, 70, 0), ob(x, 75, 0)]),
+        ...[71, 72, 73, 74].flatMap((y) => [ob(0, y, 0), ob(4, y, 0), em(1, y, 0), em(2, y, 0), em(3, y, 0)]),
+      ],
+      expectedCodes: [],
+    },
+    {
+      name: "malformed 1-wide frame with fire (nether_portal_hut3 regression)",
+      title: "Compact nether portal hut with east entry",
+      cells: brokenHut3,
+      expectedCodes: ["unplaceable_transient_block", "invalid_nether_portal_frame"],
+    },
+    {
+      name: "too-short 2x2 obsidian frame",
+      title: "Compact shelter",
+      cells: [
+        ob(1, 70, 0), ob(2, 70, 0),
+        ob(1, 73, 0), ob(2, 73, 0),
+        ...[71, 72].flatMap((y) => [ob(0, y, 0), ob(3, y, 0), em(1, y, 0), em(2, y, 0)]),
+      ],
+      expectedCodes: ["invalid_nether_portal_frame"],
+    },
+    {
+      name: "missing lintel obsidian cell",
+      cells: valid10X.filter((c) => !(c.x === 149 && c.y === 75 && c.z === 21)),
+      expectedCodes: ["invalid_nether_portal_frame"],
+    },
+    {
+      name: "solid block obstructing portal opening",
+      cells: valid10X.map((c) => (c.x === 148 && c.y === 73 && c.z === 21 ? { ...c, expect: "cobblestone" } : c)),
+      expectedCodes: ["invalid_nether_portal_frame"],
+    },
+    {
+      name: "observed solid block inside un-cleared portal opening",
+      cells: valid10X.filter((c) => !(c.x === 148 && c.y === 73 && c.z === 21)),
+      observedCells: [survey({ x: 148, y: 73, z: 21 }, "dirt")],
+      expectedCodes: ["invalid_nether_portal_frame"],
+    },
+    {
+      name: "partial portal repair reusing observed obsidian sill passes",
+      cells: valid10X.filter((c) => c.y > 71),
+      observedCells: [survey({ x: 148, y: 71, z: 21 }, "obsidian"), survey({ x: 149, y: 71, z: 21 }, "obsidian")],
+      expectedCodes: [],
+    },
+    {
+      name: "pillar-only portal repair reusing observed sill and lintel passes",
+      cells: valid10X.filter((c) => c.y >= 72 && c.y <= 74),
+      observedCells: [
+        survey({ x: 148, y: 71, z: 21 }, "obsidian"),
+        survey({ x: 149, y: 71, z: 21 }, "obsidian"),
+        survey({ x: 148, y: 75, z: 21 }, "obsidian"),
+        survey({ x: 149, y: 75, z: 21 }, "obsidian"),
+      ],
+      expectedCodes: [],
+    },
+    {
+      name: "soul_fire is rejected as unplaceable transient block",
+      cells: [{ x: 0, y: 71, z: 0, expect: "soul_fire" }],
+      expectedCodes: ["unplaceable_transient_block"],
+    },
+    {
+      name: "campfire and soul_campfire are allowed",
+      cells: [
+        { x: 0, y: 71, z: 0, expect: "campfire" },
+        { x: 1, y: 71, z: 0, expect: "soul_campfire" },
+      ],
+      expectedCodes: [],
+    },
+    {
+      name: "snake_case portal title catches non-planar malformed obsidian",
+      title: "nether_portal_hut_v2",
+      cells: [ob(0, 71, 0), ob(1, 71, 0), ob(0, 72, 1), ob(1, 72, 1)],
+      expectedCodes: ["invalid_nether_portal_frame"],
+    },
+    {
+      name: "flat obsidian floor pad is not flagged",
+      title: "Obsidian floor pad",
+      cells: [0, 1, 2].flatMap((x) => [0, 1].map((z) => ob(x, 71, z))),
+      expectedCodes: [],
+    },
+    {
+      name: "1x1x4 obsidian decorative corner post is not flagged",
+      title: "Corner trim",
+      cells: [71, 72, 73, 74].map((y) => ob(0, y, 0)),
+      expectedCodes: [],
+    },
+    {
+      name: "2x4 solid planar obsidian wall is not flagged",
+      title: "Blast shield",
+      cells: [71, 72, 73, 74].flatMap((y) => [ob(0, y, 0), ob(1, y, 0)]),
+      expectedCodes: [],
+    },
+    {
+      name: "3x4 solid planar obsidian blast wall is not flagged",
+      title: "Blast wall",
+      cells: [71, 72, 73, 74].flatMap((y) => [ob(0, y, 0), ob(1, y, 0), ob(2, y, 0)]),
+      expectedCodes: [],
+    },
+    {
+      name: "3D obsidian bunker walls without portal title are not flagged",
+      title: "Obsidian blast bunker",
+      cells: [71, 72, 73].flatMap((y) => [
+        ob(0, y, 0), ob(1, y, 0), ob(2, y, 0),
+        ob(0, y, 2), ob(1, y, 2), ob(2, y, 2),
+      ]),
+      expectedCodes: [],
+    },
+  ];
+
+  for (const { name, title = name, cells, observedCells, expectedCodes } of cases) {
+    const issues = validateDesign!({ title, cells, observedCells });
+    assert.deepEqual(
+      issues.filter(({ code }) => PORTAL_CODES.has(code)).map(({ code }) => code),
+      expectedCodes,
+      name,
+    );
   }
 });

@@ -19,6 +19,7 @@ import type {
   MinecraftInspectBoxRequest,
   MinecraftInspectBoxResult,
   MinecraftReadDropsRequest,
+  MinecraftSpatialCorridorEntry,
   MinecraftSpatialDeepestReachable,
   MinecraftSpatialMarkPlaceRequest,
   MinecraftSpatialMarkPlaceResult,
@@ -63,10 +64,19 @@ import {
   type MinecraftSpatialAnchorCount,
 } from "../spatial/anchor-counts.ts";
 import {
+  formatUndergroundVisitedSummary,
   queryDeepestFootprints,
   queryFarthestFootprints,
   type MinecraftFootprintDirection,
 } from "../spatial/footprints.ts";
+import {
+  DEFAULT_COVERAGE_CELL_SIZE,
+  DEFAULT_COVERAGE_RADIUS_BLOCKS,
+  MAX_COVERAGE_SPAN_BLOCKS,
+  formatObservedCoverageSummary,
+  queryObservedCoverage,
+  type MinecraftSpatialCoverageBounds,
+} from "../spatial/coverage.ts";
 import { createMinecraftNavigationRules, minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import {
   AIR_BLOCKS,
@@ -698,8 +708,18 @@ export async function findItem(
     const containerList = shownContainers
       .slice(0, summaryContainerLimit)
       .map((entry) => {
+        const offset =
+          feet === null || entry.distance === null
+            ? ""
+            : formatRelativeBlockOffset(
+                entry.position.x + 0.5 - feet.x,
+                entry.position.z + 0.5 - feet.z,
+                entry.position.y - Math.floor(feet.y),
+              );
         const distText =
-          entry.distance === null ? ` [${entry.dimension}]` : ` ${entry.distance}m`;
+          entry.distance === null
+            ? ` [${entry.dimension}]`
+            : ` ${entry.distance}m${offset ? ` ${offset}` : ""}`;
         const freshnessTag =
           entry.fromPriorSession === true
             ? " (prior_session)"
@@ -806,7 +826,18 @@ export async function findItem(
       const unopenedList = unopenedContainers
         .slice(0, 4)
         .map((entry) => {
-          const distText = entry.distance === null ? "" : ` ${entry.distance}m`;
+          const offset =
+            feet === null || entry.distance === null
+              ? ""
+              : formatRelativeBlockOffset(
+                  entry.position.x + 0.5 - feet.x,
+                  entry.position.z + 0.5 - feet.z,
+                  entry.position.y - Math.floor(feet.y),
+                );
+          const distText =
+            entry.distance === null
+              ? ""
+              : ` ${entry.distance}m${offset ? ` ${offset}` : ""}`;
           const staleText = entry.stale ? " (stale)" : "";
           return `${entry.label}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText}${staleText}`;
         })
@@ -880,7 +911,14 @@ export async function findItem(
   }
 }
 
-const SPATIAL_QUERY_MODES = new Set(["anchors", "deepest", "farthest"]);
+const SPATIAL_QUERY_MODES = new Set(["anchors", "deepest", "farthest", "coverage"]);
+/**
+ * Terms that mean the caller is asking about a worked shaft or tunnel. Covers
+ * both English and Chinese wording so a purely Chinese query still triggers
+ * read-only corridor recall and the missing-anchor hint.
+ */
+const CORRIDOR_QUERY_KEYWORDS =
+  /shaft|stair|tunnel|mine|cave|pit|deep|underground|corridor|矿道|竖井|矿井|阶梯|台阶|地道|矿坑|地下|通道|入口/i;
 const ANCHOR_CLUSTER_RADIUS = 8;
 const MIN_DENSE_ANCHORS = 5;
 const FOOTPRINT_DIRECTIONS = new Set<MinecraftFootprintDirection>([
@@ -895,6 +933,52 @@ const FOOTPRINT_DIRECTIONS = new Set<MinecraftFootprintDirection>([
   "any",
 ]);
 
+/** Reads nearby measured corridor/shaft entries; a pure read-only fact query. */
+function corridorEntriesNear(
+  deps: MinecraftCapabilityDependencies,
+  dim: string,
+  reference: { readonly x: number; readonly y: number; readonly z: number }
+): readonly MinecraftSpatialCorridorEntry[] {
+  if (typeof deps.spatial?.queryCorridorEntries !== "function") return [];
+  return deps.spatial.queryCorridorEntries({
+    dim,
+    reference: {
+      x: Math.floor(reference.x),
+      y: Math.floor(reference.y),
+      z: Math.floor(reference.z),
+    },
+    limit: 5,
+  }).slice(0, 5).map((fact) => Object.freeze({
+    entry: Object.freeze({
+      x: fact.entry.x,
+      y: fact.entry.y,
+      z: fact.entry.z,
+    }),
+    ...(fact.bottom === undefined
+      ? {}
+      : {
+          bottom: Object.freeze({
+            x: fact.bottom.x,
+            y: fact.bottom.y,
+            z: fact.bottom.z,
+          }),
+        }),
+    distance: roundDistance(fact.distance),
+    minY: fact.minY,
+    maxY: fact.maxY,
+    hits: fact.hits,
+  }));
+}
+
+function formatCorridorEntries(
+  entries: readonly MinecraftSpatialCorridorEntry[]
+): string {
+  if (entries.length === 0) return "";
+  return `; corridor_entries=[${entries.map(({ entry, distance, minY, maxY, hits, bottom }) =>
+    `entry@(${entry.x},${entry.y},${entry.z}) dist=${distance}m -> reaches y=${minY}..${maxY} (hits=${hits})${bottom === undefined ? "" : ` bottom@(${bottom.x},${bottom.y},${bottom.z})`}`
+  ).join(", ")}]`;
+}
+
 export async function querySpatial(
   deps: MinecraftCapabilityDependencies,
   request: MinecraftSpatialQueryRequest = {}
@@ -904,7 +988,7 @@ export async function querySpatial(
   try {
     const mode = request.mode === undefined ? "anchors" : request.mode;
     if (!SPATIAL_QUERY_MODES.has(mode)) {
-      throw new TypeError("mode must be anchors, deepest or farthest");
+      throw new TypeError("mode must be anchors, deepest, farthest or coverage");
     }
     const category: MinecraftSpatialQueryCategory =
       request.category === undefined ? "all" : request.category;
@@ -940,6 +1024,121 @@ export async function querySpatial(
     snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
     const currentDim = snapshot.dimension;
     const feet = feetOf(snapshot);
+
+    if (mode === "coverage") {
+      if (typeof deps.spatial?.hasObservedChunk !== "function") {
+        return Object.freeze({
+          ...capabilityResultBase(context, {
+            status: "unavailable",
+            stopReason: "spatial_unavailable",
+            summary: "spatial coverage query is unavailable in this adapter configuration",
+            beforeCaptureId: snapshot.captureId,
+            afterCaptureId: snapshot.captureId,
+            actions: [],
+          }),
+          mode,
+          category,
+          query,
+          dimension: currentDim,
+          truncated: false,
+          anchors: Object.freeze([]),
+        });
+      }
+      const cellSize =
+        request.cellSize === undefined
+          ? DEFAULT_COVERAGE_CELL_SIZE
+          : boundedInteger(request.cellSize, "cellSize", 16, 256, DEFAULT_COVERAGE_CELL_SIZE);
+      const coverageLimit = Math.min(limit, 16);
+      let bounds: MinecraftSpatialCoverageBounds;
+      if (request.bounds !== undefined) {
+        if (typeof request.bounds !== "object" || request.bounds === null) {
+          throw new TypeError("bounds must be an object with minX, maxX, minZ, maxZ");
+        }
+        const { minX, maxX, minZ, maxZ } = request.bounds;
+        if (
+          typeof minX !== "number" || !Number.isFinite(minX) ||
+          typeof maxX !== "number" || !Number.isFinite(maxX) ||
+          typeof minZ !== "number" || !Number.isFinite(minZ) ||
+          typeof maxZ !== "number" || !Number.isFinite(maxZ)
+        ) {
+          throw new TypeError("bounds coordinates must be finite numbers");
+        }
+        if (minX > maxX || minZ > maxZ) {
+          throw new TypeError("bounds must satisfy minX <= maxX and minZ <= maxZ");
+        }
+        if (maxX - minX > MAX_COVERAGE_SPAN_BLOCKS || maxZ - minZ > MAX_COVERAGE_SPAN_BLOCKS) {
+          throw new TypeError(
+            `bounds span must not exceed ${MAX_COVERAGE_SPAN_BLOCKS} blocks per axis`
+          );
+        }
+        bounds = { minX, maxX, minZ, maxZ };
+      } else {
+        const refPoint = explicitCenter ?? feet;
+        if (refPoint === null) {
+          return Object.freeze({
+            ...capabilityResultBase(context, {
+              status: "blocked",
+              stopReason: "position_unreadable",
+              summary:
+                "spatial.query (coverage): player position is unreadable and neither bounds nor center was provided",
+              beforeCaptureId: snapshot.captureId,
+              afterCaptureId: snapshot.captureId,
+              actions: [],
+            }),
+            mode,
+            category,
+            query,
+            dimension: currentDim,
+            truncated: false,
+            anchors: Object.freeze([]),
+          });
+        }
+        const halfSpan = boundedNumber(
+          request.maxHorizontalDistance,
+          "maxHorizontalDistance",
+          1,
+          MAX_COVERAGE_SPAN_BLOCKS / 2,
+          DEFAULT_COVERAGE_RADIUS_BLOCKS
+        );
+        bounds = {
+          minX: Math.floor(refPoint.x - halfSpan),
+          maxX: Math.floor(refPoint.x + halfSpan),
+          minZ: Math.floor(refPoint.z - halfSpan),
+          maxZ: Math.floor(refPoint.z + halfSpan),
+        };
+      }
+      const footprints =
+        typeof deps.body.readFootprints === "function"
+          ? deps.body.readFootprints()
+          : [];
+      const spatialPort = deps.spatial;
+      const coverage = queryObservedCoverage({
+        dimension: currentDim,
+        bounds,
+        hasObservedChunk: (cx, cz) => spatialPort.hasObservedChunk!(currentDim, cx, cz),
+        footprints,
+        referencePosition: feet,
+        cellSize,
+        limit: coverageLimit,
+      });
+      return Object.freeze({
+        ...capabilityResultBase(context, {
+          status: "completed",
+          stopReason: null,
+          summary: formatObservedCoverageSummary(coverage, currentDim),
+          beforeCaptureId: snapshot.captureId,
+          afterCaptureId: snapshot.captureId,
+          actions: [],
+        }),
+        mode,
+        category,
+        query,
+        dimension: currentDim,
+        truncated: coverage.truncated,
+        anchors: Object.freeze([]),
+        coverage,
+      });
+    }
 
     if (mode === "deepest" || mode === "farthest") {
       const excludeFluids = request.excludeFluids ?? true;
@@ -994,6 +1193,7 @@ export async function querySpatial(
           limit,
           readBlocks: (positions) => deps.body.readBlocks(positions),
         });
+        const corridorEntries = corridorEntriesNear(deps, currentDim, refPoint);
         let deepestReachable: MinecraftSpatialDeepestReachable | null = null;
         let reachabilityPrefix = "";
         const diagnostics: string[] = [];
@@ -1214,12 +1414,17 @@ export async function querySpatial(
             return `(${pt.position.x},${pt.position.y},${pt.position.z}) y=${pt.y} h=${pt.horizontalDistance}m${entryTag}${via} [${pt.surfaceState}]${staleTag}`;
           })
           .join(", ");
+        const corridorText = formatCorridorEntries(corridorEntries);
+        const undergroundSummary = formatUndergroundVisitedSummary(footprints, {
+          dimension: currentDim,
+        });
+        const undergroundText = undergroundSummary === null ? "" : `; ${undergroundSummary}`;
         const summary =
           res.points.length > 0
-            ? `spatial.query (deepest, radius=${maxHorizontalDistance}m${maxY === undefined ? "" : `, maxY=${maxY}`}): ${reachabilityPrefix}${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]`
+            ? `spatial.query (deepest, radius=${maxHorizontalDistance}m${maxY === undefined ? "" : `, maxY=${maxY}`}): ${reachabilityPrefix}${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]${corridorText}${undergroundText}`
             : reachabilityPrefix.length > 0
-              ? `spatial.query (deepest, radius=${maxHorizontalDistance}m): ${reachabilityPrefix}no visited grounded points found in ${currentDim}`
-              : `spatial.query (deepest, radius=${maxHorizontalDistance}m): no visited grounded points found in ${currentDim}`;
+              ? `spatial.query (deepest, radius=${maxHorizontalDistance}m): ${reachabilityPrefix}no visited grounded points found in ${currentDim}${corridorText}${undergroundText}`
+              : `spatial.query (deepest, radius=${maxHorizontalDistance}m): no visited grounded points found in ${currentDim}${corridorText}${undergroundText}`;
         return Object.freeze({
           ...capabilityResultBase(context, {
             status: "completed",
@@ -1238,6 +1443,9 @@ export async function querySpatial(
           anchors: Object.freeze([]),
           points: res.points,
           deepestReachable,
+          ...(corridorEntries.length === 0
+            ? {}
+            : { corridorEntries: Object.freeze([...corridorEntries]) }),
         });
       }
 
@@ -1575,6 +1783,133 @@ export async function querySpatial(
     }
     const summaryLimit = request.limit === undefined ? 8 : limit;
     const shownAnchors = anchors.slice(0, summaryLimit);
+    // Objective, read-only corridor proximity for underground/resource anchors.
+    const corridorNotes = new Map<string, string>();
+    const corridorProximityByKey = new Map<
+      string,
+      NonNullable<MinecraftSpatialQueryAnchor["nearestCorridor"]>
+    >();
+    if (typeof deps.spatial?.queryNearestCorridor === "function") {
+      const reference = feet === null
+        ? undefined
+        : { x: Math.floor(feet.x), y: Math.floor(feet.y), z: Math.floor(feet.z) };
+      for (const anchor of shownAnchors) {
+        const position = anchor.position ?? anchor.samplePosition ?? anchor.approximateCenter;
+        if (position === undefined) continue;
+        if (anchor.category !== "resource" && (feet === null || position.y >= feet.y - 4)) {
+          continue;
+        }
+        const proximity = deps.spatial.queryNearestCorridor({
+          dim: currentDim,
+          target: position,
+          ...(reference === undefined ? {} : { reference }),
+          maxRadius: 16,
+        });
+        if (proximity === null) continue;
+        const connected: "yes" | "no" | "unknown" = proximity.connectedFromReference === true
+          ? "yes"
+          : proximity.connectedFromReference === false
+            ? "no"
+            : "unknown";
+        const key = `${position.x},${position.y},${position.z}`;
+        const roundedDist = roundDistance(proximity.distance);
+        corridorProximityByKey.set(
+          key,
+          Object.freeze({
+            nearestPoint: Object.freeze({
+              x: proximity.nearestPoint.x,
+              y: proximity.nearestPoint.y,
+              z: proximity.nearestPoint.z,
+            }),
+            distance: roundedDist,
+            connectedFromReference: connected,
+          })
+        );
+        corridorNotes.set(
+          key,
+          ` nearestCorridor=@(${proximity.nearestPoint.x},${proximity.nearestPoint.y},${proximity.nearestPoint.z}) ${roundedDist}m (connected_from_self=${connected})`
+        );
+      }
+    }
+    const enrichedAnchors = corridorProximityByKey.size === 0
+      ? anchors
+      : anchors.map((anchor) => {
+          const pos = anchor.position ?? anchor.samplePosition ?? anchor.approximateCenter;
+          if (pos === undefined) return anchor;
+          const nearestCorridor = corridorProximityByKey.get(`${pos.x},${pos.y},${pos.z}`);
+          return nearestCorridor === undefined
+            ? anchor
+            : Object.freeze({ ...anchor, nearestCorridor });
+        });
+    const containerLedgerNotes = new Map<string, string>();
+    if (typeof deps.body.readContainerFacts === "function") {
+      const shownContainerKeys = new Set(
+        shownAnchors
+          .filter((anchor) => anchor.category === "container" && anchor.position !== undefined)
+          .map((anchor) => `${anchor.position!.x},${anchor.position!.y},${anchor.position!.z}`)
+      );
+      if (shownContainerKeys.size > 0) {
+        const matchingFacts = deps.body
+          .readContainerFacts()
+          .filter(
+            (fact) =>
+              fact.dimension === currentDim &&
+              shownContainerKeys.has(`${fact.position.x},${fact.position.y},${fact.position.z}`)
+          );
+        const removedKeys = new Set<string>();
+        if (matchingFacts.length > 0 && typeof deps.body.readBlocks === "function") {
+          const read = deps.body.readBlocks(matchingFacts.map((fact) => fact.position)).facts;
+          for (let index = 0; index < matchingFacts.length; index += 1) {
+            const observed = read[index];
+            if (
+              observed?.status === "observed" &&
+              observed.block !== null &&
+              !isRememberedContainerStillPresent(matchingFacts[index]!.blockName, observed.block)
+            ) {
+              const p = matchingFacts[index]!.position;
+              removedKeys.add(`${p.x},${p.y},${p.z}`);
+            }
+          }
+        }
+        for (const fact of matchingFacts) {
+          const key = `${fact.position.x},${fact.position.y},${fact.position.z}`;
+          if (removedKeys.has(key)) continue;
+          const totals = new Map<string, number>();
+          for (const slot of fact.slots) {
+            if (slot.namespace !== "window" || slot.item === null || slot.item.count <= 0) continue;
+            totals.set(slot.item.name, (totals.get(slot.item.name) ?? 0) + slot.item.count);
+          }
+          const ranked = [...totals.entries()].sort(
+            (left, right) => right[1] - left[1] || left[0].localeCompare(right[0])
+          );
+          const unverified = fact.fromPriorSession === true || fact.stale;
+          const provenance = fact.fromPriorSession === true
+            ? " (prior_session)"
+            : fact.stale
+              ? " (stale)"
+              : "";
+          const prefix = unverified ? "remembered" : "stored";
+          if (ranked.length > 0) {
+            const previewItems = ranked
+              .slice(0, 3)
+              .map(([name, count]) => `${name} x${count}`)
+              .join(", ");
+            const more = ranked.length > 3 ? `, +${ranked.length - 3}` : "";
+            containerLedgerNotes.set(key, ` [${prefix}: ${previewItems}${more}${provenance}]`);
+          } else if (fact.confirmedEmpty) {
+            containerLedgerNotes.set(key, ` [${prefix}: empty${provenance}]`);
+          }
+        }
+      }
+    }
+    const corridorKeywords =
+      query !== null && CORRIDOR_QUERY_KEYWORDS.test(query);
+    const anchorCorridorEntries =
+      corridorKeywords && feet !== null
+        ? corridorEntriesNear(deps, currentDim, feet)
+        : [];
+    const corridorRecallText = formatCorridorEntries(anchorCorridorEntries);
+    const snapshotCapturedAt = snapshot.capturedAt;
     const shown = shownAnchors
       .map((anchor) => {
         const { x, y, z } = anchor.position ?? anchor.samplePosition ?? anchor.approximateCenter!;
@@ -1589,9 +1924,30 @@ export async function querySpatial(
           ? ` [reachable @(${nf.position.x},${nf.position.y},${nf.position.z})]`
           : ` [frontier=@(${nf.position.x},${nf.position.y},${nf.position.z}) rem=${nf.remainingDistance}m]`;
         const originText = anchor.origin === "self_placed" ? " [self-placed]" : "";
+        const ledgerText = anchor.position !== undefined && anchor.category === "container"
+          ? (containerLedgerNotes.get(`${x},${y},${z}`) ?? "")
+          : "";
         const staleText = anchor.stale ? " (stale)" : "";
+        const corridorText = corridorNotes.get(`${x},${y},${z}`) ?? "";
+        const isTrackedMob = anchor.note?.includes("last-seen mobile entity") === true;
+        const mobAgeText = isTrackedMob
+          ? (() => {
+              const ageSec = Math.max(0, Math.round((snapshotCapturedAt - anchor.observedAt) / 1000));
+              const ageLabel =
+                ageSec < 60
+                  ? `${ageSec}s ago`
+                  : ageSec < 3600
+                    ? `${Math.round(ageSec / 60)}m ago`
+                    : `${Math.round(ageSec / 3600)}h ago`;
+              const countPrefix =
+                anchor.observedCount !== undefined && anchor.observedCount > 1
+                  ? `x${anchor.observedCount}, `
+                  : "";
+              return ` [${countPrefix}seen ${ageLabel}]`;
+            })()
+          : "";
         if (anchor.position !== undefined) {
-          return `${anchor.label}@(${x},${y},${z})${distText}${frontierText}${originText}${staleText}`;
+          return `${anchor.label}@(${x},${y},${z})${distText}${mobAgeText}${frontierText}${originText}${ledgerText}${staleText}${corridorText}`;
         }
         const radius = anchor.approximateRadius!;
         const count = anchor.observedCount ?? anchor.patchCount ?? 1;
@@ -1599,7 +1955,7 @@ export async function querySpatial(
         const kind = radius >= 16 ? "patch" : "vein";
         const spanText = span === undefined ? "" : `, span ${span.x}x${span.y}x${span.z}m`;
         const scaleTag = count === 1 ? "[single=1, 1x1x1m]" : `[${kind}=${count}${spanText}]`;
-        return `${anchor.label}~near(${x},${y},${z})±${radius}m${scaleTag}${distText}${frontierText}${originText}${staleText}`;
+        return `${anchor.label}~near(${x},${y},${z})±${radius}m${scaleTag}${distText}${frontierText}${originText}${staleText}${corridorText}`;
       })
       .join(", ");
     const moreAnchors = anchors.length > shownAnchors.length
@@ -1609,7 +1965,7 @@ export async function querySpatial(
     const shaftHint =
       anchors.length === 0 &&
       query !== null &&
-      /shaft|stair|tunnel|mine|cave|pit|deep|underground|corridor/i.test(query)
+      CORRIDOR_QUERY_KEYWORDS.test(query)
         ? ' (anchors index observed stations/beds/containers/ores only; use mode: "deepest" for lowest visited shaft/cave points or mode: "farthest" with direction for tunnel endpoints)'
         : "";
     const unmatchedTargets =
@@ -1629,7 +1985,21 @@ export async function querySpatial(
     const approximateHint = anchors.some((anchor) => anchor.precision === "approximate")
       ? "; note: ~near(x,y,z)±Rm shows samplePosition=(x,y,z) (closest remembered member block in that area — do NOT pass approximateCenter to block.mine/container.open without live verification; target samplePosition with move.travel_to using reach-block or arrival.allowFrontier: true, then verify live; [single=1] = isolated single block, [patch=N]/[vein=N] = multi-block cluster)"
       : "";
-    const summary = `spatial.query (${filterLabel}): ${preview}${countsText === "" ? "" : `, counts: ${countsText}`}${approximateHint}`;
+    const trackedMobOverview =
+      query === null && category === "all" && typeof deps.spatial?.summarizeTrackedMobs === "function"
+        ? deps.spatial.summarizeTrackedMobs(currentDim)
+        : [];
+    const trackedMobHint =
+      trackedMobOverview.length > 0
+        ? `; remembered mobs (query by species): ${trackedMobOverview
+            .slice(0, 6)
+            .map(({ label, count }) => `${label}=${count}`)
+            .join(", ")}${trackedMobOverview.length > 6 ? `, +${trackedMobOverview.length - 6} more` : ""}`
+        : "";
+    // Lead with corridor recall so downstream summary truncation cannot clip the
+    // measured shaft bottoms behind a long anchor list.
+    const corridorLead = corridorRecallText === "" ? "" : `${corridorRecallText.slice(2)}; `;
+    const summary = `spatial.query (${filterLabel}): ${corridorLead}${preview}${countsText === "" ? "" : `, counts: ${countsText}`}${trackedMobHint}${approximateHint}`;
 
     return Object.freeze({
       ...capabilityResultBase(context, {
@@ -1645,7 +2015,10 @@ export async function querySpatial(
       query,
       dimension: currentDim,
       truncated,
-      anchors: Object.freeze(anchors),
+      anchors: Object.freeze(enrichedAnchors),
+      ...(anchorCorridorEntries.length === 0
+        ? {}
+        : { corridorEntries: Object.freeze([...anchorCorridorEntries]) }),
     });
   } catch (error) {
     return Object.freeze({

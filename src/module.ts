@@ -34,6 +34,7 @@ import type {
 import type { SpatialFactsPort } from "@ludensagent/cognitive-resources/spatial";
 import type { AdapterSpatialOptions } from "@ludensagent/composition/adapter-module";
 import type {
+  AdapterInitialContext,
   GameAdapterPort,
   SpatialBlueprintBounds,
   SpatialBlueprintObservedCell,
@@ -64,6 +65,10 @@ import {
   type DamageDirectionSource,
 } from "./events/source.ts";
 import {
+  formatEquipmentSummaryFromSnapshot,
+  MINECRAFT_REFLEX_DOMAIN_SPEC,
+} from "./events/reflex-domain.ts";
+import {
   createMinecraftBaseTemplates,
   type MinecraftBaseTemplate,
 } from "./base/templates.ts";
@@ -82,6 +87,7 @@ import {
 import { formatRememberedStorageObservation } from "./inventory/ledger.ts";
 import {
   formatSpatialMemoryFreshnessNote,
+  formatUndergroundVisitedSummary,
   formatVisitedBiomesSummary,
   formatVisitedCoverageGaps,
   formatVisitedExtentSummary,
@@ -90,10 +96,15 @@ import {
   type BlockReadSeam,
 } from "./spatial/footprints.ts";
 import {
+  formatRecentlyQueriedResourcesObservation,
+  MAX_RECENT_QUERIED_RESOURCES,
+} from "./spatial/recent-queried-resources.ts";
+import {
   createMinecraftSpatialMemory,
   MINECRAFT_SPATIAL_FRAME_ID,
   MINECRAFT_SPATIAL_FRAME_REVISION,
   MINECRAFT_SPATIAL_PROVIDER_ID,
+  summarizeObservedBoxCoverage,
   type MinecraftSpatialMemory,
 } from "./spatial/index.ts";
 import { createMinecraftNavigation } from "./navigation/index.ts";
@@ -104,6 +115,14 @@ import { finiteVec3 } from "./capabilities/common.ts";
 import { createMinecraftCapabilities } from "./capabilities/index.ts";
 import { AIR_BLOCKS, feetOf, jsonValue } from "./capabilities/observe.ts";
 import type { MinecraftCapabilities } from "./capabilities/types.ts";
+import {
+  formatHorizonObservation,
+  resolveHorizonScanConfig,
+  scanMinecraftHorizon,
+  type MinecraftHorizonScanConfig,
+  type MinecraftHorizonScanResult,
+} from "./perception/horizon.ts";
+import { PerceptionWorkerHost } from "./perception/perception-worker-host.ts";
 import {
   resolveVisibilityLimits,
   scanMinecraftVisibility,
@@ -490,7 +509,11 @@ export interface MinecraftHostBotLifecycleEvent
 }
 
 const GLOBAL_VISIBILITY_TIMERS: MinecraftVisibilitySchedulerTimers = {
-  setTimeout: (run, delayMs) => setTimeout(run, delayMs),
+  setTimeout: (run, delayMs) => {
+    const timer = setTimeout(run, delayMs);
+    timer.unref?.();
+    return timer;
+  },
   clearTimeout: (handle) => {
     clearTimeout(handle as ReturnType<typeof setTimeout>);
   },
@@ -1127,7 +1150,10 @@ class Host implements MinecraftAdapterHost {
   private lastImmediateHurtSnapshotAt = -Infinity;
   private currentEpoch = 0;
   private visibilityScheduler: MinecraftVisibilityScheduler | null = null;
+  private horizonScheduler: MinecraftVisibilityScheduler | null = null;
+  private readonly horizonConfig: MinecraftHorizonScanConfig = resolveHorizonScanConfig();
   private entityScheduler: MinecraftVisibilityScheduler | null = null;
+  private perceptionWorker: PerceptionWorkerHost | null = null;
   private soundBuffer: MinecraftSoundBuffer | null = null;
   private readonly perceptionUnsubscribers: (() => void)[] = [];
   private visibilityTask: Promise<void> = Promise.resolve();
@@ -1150,6 +1176,13 @@ class Host implements MinecraftAdapterHost {
   private latestEntities:
     | {
         readonly result: MinecraftEntityVisibilityResult;
+        readonly scope: MinecraftVisibilityScope;
+        readonly capturedAt: number;
+      }
+    | null = null;
+  private latestHorizon:
+    | {
+        readonly result: MinecraftHorizonScanResult;
         readonly scope: MinecraftVisibilityScope;
         readonly capturedAt: number;
       }
@@ -1271,6 +1304,23 @@ class Host implements MinecraftAdapterHost {
           this.lastVisibilityError = describeVisibilityError(error);
         },
       });
+      this.horizonScheduler = new MinecraftVisibilityScheduler({
+        config: resolveVisibilitySchedule({
+          translationThreshold: 20,
+          angleThresholdDegrees: 180,
+          coalesceWindowMs: 500,
+          minScanIntervalMs: 15_000,
+          idleRescanMs: 120_000,
+        }),
+        now: () => performance.now(),
+        timers: visibility.timers,
+        readPose: () =>
+          readMinecraftVisibilitySeam(this.owner)?.readPose() ?? null,
+        scan: (trigger, signal) => this.runHorizonScan(trigger, signal),
+        onError: () => {
+          // Best-effort far-sight horizon scan; must never disrupt primary visibility.
+        },
+      });
     }
     if (entities !== undefined) {
       this.entityScheduler = new MinecraftVisibilityScheduler({
@@ -1308,6 +1358,11 @@ class Host implements MinecraftAdapterHost {
     if (this.visibilityScheduler !== null) {
       this.perceptionUnsubscribers.push(
         seam.subscribePose(() => this.visibilityScheduler?.notifyPose())
+      );
+    }
+    if (this.horizonScheduler !== null) {
+      this.perceptionUnsubscribers.push(
+        seam.subscribePose(() => this.horizonScheduler?.notifyPose())
       );
     }
     if (this.entityScheduler !== null) {
@@ -1648,6 +1703,16 @@ class Host implements MinecraftAdapterHost {
         baseImplementations: implementations,
         containerLedgerPath: join(this.input.dataDir, "container-ledger.json"),
         footprintLedgerPath: join(this.input.dataDir, "visited-footprints.json"),
+        onMeasuredFootprint: (event) => {
+          if (navigationValue?.readDiagnostics().active === true) return;
+          this.spatial?.recordCorridorTransition?.({
+            dim: event.dimension,
+            position: event.position,
+            observedAt: event.capturedAt,
+            bidirectional: true,
+            ...(event.isDoorway === undefined ? {} : { isDoorway: event.isDoorway }),
+          });
+        },
         ...(this.options.containerFactStaleMs === undefined
           ? {}
           : { containerFactStaleMs: this.options.containerFactStaleMs }),
@@ -2323,6 +2388,7 @@ class Host implements MinecraftAdapterHost {
         });
         if (!this.closed) {
           this.visibilityScheduler?.start();
+          this.horizonScheduler?.start();
           this.entityScheduler?.start();
           this.startIdleStatusRefreshTimer();
         }
@@ -2404,6 +2470,11 @@ class Host implements MinecraftAdapterHost {
     }
     this.perceptionUnsubscribers.length = 0;
     await this.stopVisibility();
+    const worker = this.perceptionWorker;
+    this.perceptionWorker = null;
+    if (worker !== null) {
+      await worker.dispose();
+    }
     try {
       await this.owner.shutdown();
     } finally {
@@ -2422,6 +2493,19 @@ class Host implements MinecraftAdapterHost {
         this.markHealth("disconnected");
       }
     }
+  }
+
+  private resolvePerceptionWorker(
+    seam: NonNullable<ReturnType<typeof readMinecraftVisibilitySeam>>
+  ): PerceptionWorkerHost | null {
+    const source = seam.readWorldSource?.() ?? null;
+    if (source === null) return null;
+    if (this.perceptionWorker === null) {
+      this.perceptionWorker = new PerceptionWorkerHost();
+    }
+    return this.perceptionWorker.attachSource(source)
+      ? this.perceptionWorker
+      : null;
   }
 
   private async runVisibilityScan(
@@ -2457,18 +2541,51 @@ class Host implements MinecraftAdapterHost {
       environmentRevision: pose.scope.environmentRevision,
     });
     this.lastVisibilitySkip = null;
-    const result = await scanMinecraftVisibility({
-      pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
-      bounds: pose.bounds,
-      scope: pose.scope,
-      config: options.limits,
-      readBlock: (position) => seam.readBlock(position),
-      now: this.clock,
-      yieldControl: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
-      isScopeCurrent: () =>
-        this.perceptionScopeCurrent(owner, pose.scope, signal),
-      signal,
-    });
+    // Adaptive resolution: while moving/turning ("pose"), use a lighter 32x16
+    // ray grid across the same 105x68 FOV; initial spawn and settled idle
+    // passes run at full configured detail (48x24).
+    const effectiveLimits: MinecraftVisibilityLimits =
+      trigger === "pose" &&
+      options.limits.gridColumns >= 48 &&
+      options.limits.gridRows >= 24
+        ? {
+            ...options.limits,
+            gridColumns: 32,
+            gridRows: 16,
+            maxPlannedRays: Math.min(options.limits.maxPlannedRays, 512),
+          }
+        : options.limits;
+    const worker = this.resolvePerceptionWorker(seam);
+    let result: MinecraftVisibilityScanResult | null = null;
+    if (worker !== null) {
+      try {
+        result = await worker.scanVisibility({
+          pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
+          bounds: pose.bounds,
+          scope: pose.scope,
+          config: effectiveLimits,
+          observedAt: this.clock(),
+          signal,
+        });
+      } catch {
+        if (!this.perceptionScopeCurrent(owner, pose.scope, signal)) return;
+        result = null;
+      }
+    }
+    if (result === null) {
+      result = await scanMinecraftVisibility({
+        pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
+        bounds: pose.bounds,
+        scope: pose.scope,
+        config: effectiveLimits,
+        readBlock: (position) => seam.readBlock(position),
+        now: this.clock,
+        yieldControl: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+        isScopeCurrent: () =>
+          this.perceptionScopeCurrent(owner, pose.scope, signal),
+        signal,
+      });
+    }
     this.lastVisibilityScan = Object.freeze({
       trigger,
       status: result.status,
@@ -2518,6 +2635,88 @@ class Host implements MinecraftAdapterHost {
     if (this.lastVisibilityIngest.ok) this.lastVisibilityError = null;
   }
 
+  private async runHorizonScan(
+    _trigger: MinecraftVisibilityScanTrigger,
+    signal: AbortSignal
+  ): Promise<void> {
+    if (Date.now() < this.hurtPhysicsUntil) return;
+    const owner = this.owner;
+    const seam = readMinecraftVisibilitySeam(owner);
+    if (seam === undefined) return;
+    const pose = seam.readPose();
+    if (pose === null || pose.bounds === null) return;
+    const worker = this.resolvePerceptionWorker(seam);
+    let result: MinecraftHorizonScanResult | null = null;
+    if (worker !== null) {
+      try {
+        result = await worker.scanHorizon({
+          pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
+          bounds: pose.bounds,
+          scope: pose.scope,
+          config: this.horizonConfig,
+          observedAt: this.clock(),
+          signal,
+        });
+      } catch {
+        if (!this.perceptionScopeCurrent(owner, pose.scope, signal)) return;
+        result = null;
+      }
+    }
+    if (result === null) {
+      result = await scanMinecraftHorizon({
+        pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
+        bounds: pose.bounds,
+        scope: pose.scope,
+        config: this.horizonConfig,
+        readBlock: (position) => seam.readBlock(position),
+        now: () => performance.now(),
+        yieldControl: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+        isScopeCurrent: () =>
+          this.perceptionScopeCurrent(owner, pose.scope, signal),
+        signal,
+      });
+    }
+    if (result.status === "discarded") return;
+    if (!this.perceptionScopeCurrent(owner, pose.scope, signal)) return;
+    this.latestHorizon = {
+      result,
+      scope: pose.scope,
+      capturedAt: this.clock(),
+    };
+    const spatial = this.spatial;
+    if (
+      spatial !== undefined &&
+      this.spatialReady &&
+      result.anchorSurfaces.length > 0
+    ) {
+      bindSpatialSourceContext(
+        spatial,
+        pose.scope.sourceEpoch,
+        pose.scope.environmentRevision,
+        pose.scope.dimension
+      );
+      await ingestVisionBatch(spatial, {
+        online: true,
+        worldIdentity: pose.scope.worldIdentity,
+        worldGeneration: pose.scope.worldGeneration,
+        ownerId: pose.scope.ownerId,
+        dimension: pose.scope.dimension,
+        sourceEpoch: pose.scope.sourceEpoch,
+        environmentRevision: pose.scope.environmentRevision,
+        surfaces: result.anchorSurfaces.map((surface) => ({
+          position: surface.position,
+          name: surface.name,
+          properties: surface.properties,
+          observedAt: surface.observedAt,
+        })),
+        air: [],
+        gaps: 0,
+        maxWrites: this.horizonConfig.maxAnchorSurfaces,
+        maxAirUpdates: 0,
+      });
+    }
+  }
+
   private skipVisibility(reason: string): void {
     this.visibilitySkipped += 1;
     this.lastVisibilitySkip = reason;
@@ -2543,12 +2742,20 @@ class Host implements MinecraftAdapterHost {
     );
   }
 
-  private pauseVisibility(): void {
-    this.clearPerceptionState();
-    const schedulers = [this.visibilityScheduler, this.entityScheduler].filter(
+  private activePerceptionSchedulers(): MinecraftVisibilityScheduler[] {
+    return [
+      this.visibilityScheduler,
+      this.horizonScheduler,
+      this.entityScheduler,
+    ].filter(
       (scheduler): scheduler is MinecraftVisibilityScheduler =>
         scheduler !== null
     );
+  }
+
+  private pauseVisibility(): void {
+    this.clearPerceptionState();
+    const schedulers = this.activePerceptionSchedulers();
     if (schedulers.length === 0) return;
     this.visibilityTask = this.visibilityTask
       .then(async () => {
@@ -2561,16 +2768,15 @@ class Host implements MinecraftAdapterHost {
 
   private clearPerceptionState(): void {
     this.latestEntities = null;
+    this.latestHorizon = null;
     this.soundBuffer?.clear();
     this.soundScopeKey = null;
+    this.perceptionWorker?.resetWorldMirror();
   }
 
   private scheduleVisibilityRestart(): void {
     this.clearPerceptionState();
-    const schedulers = [this.visibilityScheduler, this.entityScheduler].filter(
-      (scheduler): scheduler is MinecraftVisibilityScheduler =>
-        scheduler !== null
-    );
+    const schedulers = this.activePerceptionSchedulers();
     if (schedulers.length === 0) return;
     this.visibilityTask = this.visibilityTask
       .then(async () => {
@@ -2603,10 +2809,7 @@ class Host implements MinecraftAdapterHost {
   }
 
   private async stopVisibility(): Promise<void> {
-    const schedulers = [this.visibilityScheduler, this.entityScheduler].filter(
-      (scheduler): scheduler is MinecraftVisibilityScheduler =>
-        scheduler !== null
-    );
+    const schedulers = this.activePerceptionSchedulers();
     this.clearPerceptionState();
     await this.visibilityTask.catch(() => undefined);
     for (const scheduler of schedulers) await scheduler.stop();
@@ -2888,27 +3091,48 @@ class Host implements MinecraftAdapterHost {
     }
     const bounds = pose.bounds;
     const entities = seam.readEntities();
-    const result = await scanMinecraftEntities({
-      pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
-      scope: pose.scope,
-      config: options.scan,
-      candidates: entities.candidates,
-      candidatesTruncated: entities.truncated,
-      castRay: (direction, maxDistance, maxSteps) =>
-        castVisibilityRay({
+    const worker = this.resolvePerceptionWorker(seam);
+    let result: MinecraftEntityVisibilityResult | null = null;
+    if (worker !== null) {
+      try {
+        result = await worker.scanEntities({
           pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
           bounds,
-          direction,
-          maxDistance,
-          maxSteps,
-          readBlock: (position) => seam.readBlock(position),
-        }),
-      now: () => performance.now(),
-      yieldControl: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
-      isScopeCurrent: () =>
-        this.perceptionScopeCurrent(owner, pose.scope, signal),
-      signal,
-    });
+          scope: pose.scope,
+          config: options.scan,
+          candidates: entities.candidates,
+          candidatesTruncated: entities.truncated,
+          observedAt: this.clock(),
+          signal,
+        });
+      } catch {
+        if (!this.perceptionScopeCurrent(owner, pose.scope, signal)) return;
+        result = null;
+      }
+    }
+    if (result === null) {
+      result = await scanMinecraftEntities({
+        pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
+        scope: pose.scope,
+        config: options.scan,
+        candidates: entities.candidates,
+        candidatesTruncated: entities.truncated,
+        castRay: (direction, maxDistance, maxSteps) =>
+          castVisibilityRay({
+            pose: { eye: pose.eye, yaw: pose.yaw, pitch: pose.pitch },
+            bounds,
+            direction,
+            maxDistance,
+            maxSteps,
+            readBlock: (position) => seam.readBlock(position),
+          }),
+        now: () => performance.now(),
+        yieldControl: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+        isScopeCurrent: () =>
+          this.perceptionScopeCurrent(owner, pose.scope, signal),
+        signal,
+      });
+    }
     this.lastEntityScan = Object.freeze({
       status: result.status,
       partialReason: result.partialReason,
@@ -3119,6 +3343,17 @@ class Host implements MinecraftAdapterHost {
     );
   }
 
+  readEquipmentSummary(): string | undefined {
+    if (this.readHealth().state !== "ready") return undefined;
+    try {
+      return formatEquipmentSummaryFromSnapshot(
+        this.owner.captureSnapshot({ includeNotableBlocks: false })
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Reads bounded entity and sound evidence and the current online peer
    * roster once per Run. It never scans, waits for disk, or mutates the
@@ -3188,6 +3423,22 @@ class Host implements MinecraftAdapterHost {
         }
       }
     }
+    if (
+      this.latestHorizon !== null &&
+      this.scopeMatches(this.latestHorizon.scope)
+    ) {
+      const horizonSummary = formatHorizonObservation(this.latestHorizon.result);
+      if (horizonSummary !== null) {
+        observations.push(
+          Object.freeze({
+            id: `minecraft:horizon:${this.latestHorizon.scope.dimension}`,
+            summary: horizonSummary,
+            observedAt: this.latestHorizon.capturedAt,
+            source: MINECRAFT_ADAPTER_ID,
+          })
+        );
+      }
+    }
     const spatial = this.spatial;
     if (spatial !== undefined && this.spatialReady && this.connected) {
       const dim = this.owner.readEnvironmentIdentity().dimension;
@@ -3241,11 +3492,54 @@ class Host implements MinecraftAdapterHost {
           }
           if (visitedExtent !== null) {
             parts.push(formatVisitedExtentSummary(visitedExtent));
+            if (typeof this.spatial?.hasObservedChunk === "function") {
+              const spatial = this.spatial;
+              const boxCoverage = summarizeObservedBoxCoverage(
+                {
+                  minX: visitedExtent.minX,
+                  maxX: visitedExtent.maxX,
+                  minZ: visitedExtent.minZ,
+                  maxZ: visitedExtent.maxZ,
+                },
+                (cx, cz) => spatial.hasObservedChunk(dim, cx, cz)
+              );
+              if (boxCoverage !== null && boxCoverage.observedChunks > 0) {
+                parts.push(`box coverage ~${boxCoverage.bucketedPct}%`);
+              }
+            }
             const coverageGaps = formatVisitedCoverageGaps(footprints, {
               dimension: dim,
               reference: visitedExtent.reference,
             });
             if (coverageGaps !== null) parts.push(coverageGaps);
+            const measuredShafts = (() => {
+              if (typeof this.spatial?.queryCorridorEntries !== "function") return [];
+              try {
+                return this.spatial.queryCorridorEntries({
+                  dim,
+                  reference: visitedExtent.reference,
+                  minVerticalSpan: 10,
+                  limit: 3,
+                });
+              } catch {
+                return [];
+              }
+            })();
+            if (measuredShafts.length > 0) {
+              const formattedShafts = measuredShafts.map(({ entry, bottom, minY, maxY }) => {
+                if (bottom === undefined) {
+                  return `(${entry.x},${entry.y},${entry.z})->y=${minY}..${maxY}`;
+                }
+                const kind =
+                  Math.hypot(entry.x - bottom.x, entry.z - bottom.z) <= 2 ? "vertical" : "stair";
+                return `(${entry.x},${entry.y},${entry.z})->(${bottom.x},${bottom.y},${bottom.z}) [${kind}]`;
+              });
+              parts.push(`measured shafts: ${formattedShafts.join(", ")}`);
+            }
+            const undergroundVisited = formatUndergroundVisitedSummary(footprints, {
+              dimension: dim,
+            });
+            if (undergroundVisited !== null) parts.push(undergroundVisited);
             const observedBiomes = formatVisitedBiomesSummary(footprints, { dimension: dim });
             if (observedBiomes !== null) parts.push(observedBiomes);
           }
@@ -3253,7 +3547,7 @@ class Host implements MinecraftAdapterHost {
           observations.push(
             Object.freeze({
               id: `minecraft:spatial_memory:${dim}`,
-              summary: `Spatial memory (${dim}): ${parts.join(", ")} (${freshnessNote}query landmarks/voxels via resource__query source="spatial" or spatial.query mode="anchors"|"deepest"|"farthest")`,
+              summary: `Spatial memory (${dim}): ${parts.join(", ")} (${freshnessNote}query landmarks/voxels via resource__query source="spatial" or spatial.query mode="anchors"|"deepest"|"farthest"|"coverage" (2D blank gaps by bounds))`,
               observedAt: this.clock(),
               source: MINECRAFT_ADAPTER_ID,
             })
@@ -3274,6 +3568,22 @@ class Host implements MinecraftAdapterHost {
               }));
             }
           }
+        }
+        const recentResources =
+          typeof spatial.readRecentlyQueriedResources === "function"
+            ? spatial.readRecentlyQueriedResources(MAX_RECENT_QUERIED_RESOURCES)
+            : [];
+        const recentResourcesSummary =
+          formatRecentlyQueriedResourcesObservation(recentResources);
+        if (recentResourcesSummary !== null) {
+          observations.push(
+            Object.freeze({
+              id: "minecraft:recent_queried_resources",
+              summary: recentResourcesSummary,
+              observedAt: Math.max(...recentResources.map((entry) => entry.queriedAt)),
+              source: MINECRAFT_ADAPTER_ID,
+            })
+          );
         }
       }
     }
@@ -3350,6 +3660,9 @@ class Host implements MinecraftAdapterHost {
       manifest: minecraftAdapterManifest,
       initialize() {
         return host.initialize();
+      },
+      async getInitialContext() {
+        return host.readInitialContext();
       },
       async shutdown() {
         if (released) return;
@@ -3481,6 +3794,7 @@ class Host implements MinecraftAdapterHost {
     "entity.position",
     "entity.type",
     "entity.name",
+    "entity.uuid",
     "entity.item",
     "entity.category",
     "view.target_entity",
@@ -3658,6 +3972,14 @@ class Host implements MinecraftAdapterHost {
     }
   }
 
+  readInitialContext(): AdapterInitialContext {
+    const version = this.owner.readEnvironmentIdentity().gameVersion.value;
+    return {
+      summary: `Minecraft Java Edition ${version} (Overworld Y=-64..319, deepslate below Y=0; authoritative game mechanics and operation manuals are queryable via resource__query(source="knowledge")).`,
+      gameVersion: version,
+    };
+  }
+
   async readEnvironmentIdentity(): Promise<AdapterEnvironmentFacts> {
     const identity = this.owner.readEnvironmentIdentity();
     const sourceEpoch =
@@ -3829,6 +4151,11 @@ export function createMinecraftAdapterModule(
         severity: "severe",
       },
     ],
+    reflexDomain: {
+      ...MINECRAFT_REFLEX_DOMAIN_SPEC,
+      readEquipmentSummary: (host) =>
+        host instanceof Host ? host.readEquipmentSummary() : undefined,
+    },
     ...(spatial
       ? {
           blueprintDesign: MINECRAFT_BLUEPRINT_DESIGN_SPEC,

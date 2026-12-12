@@ -23,6 +23,7 @@ const neighborOffsets = [
 async function createBridgeHarness(t: TestContext, options: {
   start: MinecraftBlockPosition;
   item: string;
+  itemCount?: number;
   omitSearchBoundaries?: boolean;
   interruptedWalk?: "advance" | "stall";
   floorAt?: (x: number, z: number) => string;
@@ -33,7 +34,7 @@ async function createBridgeHarness(t: TestContext, options: {
     y !== pillar.y ? "air" :
       x === pillar.x && z === pillar.z ? "basalt" : options.floorAt?.(x, z) ?? "air";
   const live = createCapabilityBody({
-    position: options.start, blockAt, slots: [{ slot: 36, name: options.item, count: 24 }],
+    position: options.start, blockAt, slots: [{ slot: 36, name: options.item, count: options.itemCount ?? 24 }],
   });
   const solid = (x: number, y: number, z: number) => {
     const block = live.readBlocks([{ x, y, z }]).facts[0]?.block;
@@ -57,7 +58,10 @@ async function createBridgeHarness(t: TestContext, options: {
   const navigation = createMinecraftNavigation({
     body: {
       ...walker,
-      readBlocks: live.readBlocks,
+      readBlocks(positions) {
+        assert.ok(positions.length <= 32, `readBlocks exceeded 32 cells: ${positions.length}`);
+        return live.readBlocks(positions);
+      },
       captureSnapshot(request) {
         const snapshot = walker.captureSnapshot(request);
         observedAt += 1;
@@ -303,4 +307,206 @@ test("execution replans renew after progress and stop when repeated at one stanc
       assert.deepEqual(bridge.placements, []);
     });
   }
+});
+
+test("E-EXP-03: wide water stops on the bank before exhausting the edit budget and never mines fluid", async (t) => {
+  for (const maxEdits of [6, 12] as const) {
+    await t.test(`maxEdits=${maxEdits}`, async () => {
+      const bridge = await createBridgeHarness(t, {
+        start: centeredFeet,
+        item: "cobblestone",
+        // 14 water cells ahead of the pillar, then a basalt bank.
+        floorAt: (x) => x >= -145 ? "basalt" : x > -160 ? "water" : "air",
+      });
+      const result = await bridge.navigation.exploreToward({
+        delegationId: `e-exp-03-water-${maxEdits}`,
+        direction: "E",
+        distance: 20,
+        maxLateral: 1,
+        editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits },
+      });
+      assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+      assert.equal(result.stopReason, "edit_budget_exhausted", result.summary);
+      assert.ok(bridge.placements.length <= maxEdits, `${bridge.placements.length} placements`);
+      assert.deepEqual(bridge.rejectedPlacements, []);
+      assert.ok(
+        !result.diagnostics.some((line) => line.includes("refused to mine fluid")),
+        result.diagnostics.join("\n")
+      );
+      assert.ok(
+        result.diagnostics.some((line) => line.includes("water_or_gap_exceeds_edit_budget")),
+        result.diagnostics.join("\n")
+      );
+      assert.equal(result.lastPosition?.y, centeredFeet.y, "stays on solid ground");
+      assert.ok((result.lastPosition?.x ?? -Infinity) > -161, "does not leave the near bank");
+    });
+  }
+
+  await t.test("dry open-air wide chasm stops early once >=3 edits spent and gap exceeds remaining edits", async () => {
+    const bridge = await createBridgeHarness(t, {
+      start: centeredFeet,
+      item: "cobblestone",
+      // 14-block wide dry chasm ahead of the pillar.
+      floorAt: (x) => x >= -145 ? "basalt" : "air",
+    });
+    const result = await bridge.navigation.exploreToward({
+      delegationId: "e-exp-03-dry-chasm",
+      direction: "E",
+      distance: 20,
+      maxLateral: 1,
+      editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 6 },
+    });
+    assert.equal(result.status, "BUDGET_EXHAUSTED", result.summary);
+    assert.equal(result.stopReason, "edit_budget_exhausted", result.summary);
+    assert.equal(bridge.placements.length, 3, "stops after 3 bridge steps once remaining 3 edits cannot cross");
+    assert.ok(
+      result.diagnostics.some((line) => line.includes("water_or_gap_exceeds_edit_budget")),
+      result.diagnostics.join("\n")
+    );
+    assert.equal(result.lastPosition?.y, centeredFeet.y, "stops on solid bridge footing");
+  });
+});
+
+test("wide open water stops on the bank even when maxEdits > 32, while narrow streams still bridge", async (t) => {
+  for (const row of [
+    {
+      label: "explore_toward maxEdits=48 stops on bank for 14-block river with open_water_ahead",
+      mode: "explore" as const,
+      waterSpan: 14,
+      distance: 20,
+      maxEdits: 48,
+      place: true,
+      expectedStatus: "BLOCKED",
+      expectedStopReason: "open_water_ahead",
+      expectedBlocker: "water_barrier",
+      expectedPlacements: 0,
+      expectedSummaryPattern: /detail=edit_assist: open_water_ahead: observed 14 continuous water cell\(s\)/,
+    },
+    {
+      label: "explore_toward maxEdits=48 stops on bank for 52-block ocean via chunked >32 readBlocks",
+      mode: "explore" as const,
+      waterSpan: 52,
+      distance: 60,
+      maxEdits: 48,
+      place: true,
+      expectedStatus: "BUDGET_EXHAUSTED",
+      expectedStopReason: "edit_budget_exhausted",
+      expectedBlocker: "water_barrier",
+      expectedPlacements: 0,
+      expectedSummaryPattern: /detail=edit_assist: water_or_gap_exceeds_edit_budget: observed 49 water\/unsupported/,
+    },
+    {
+      label: "travel_to maxEdits=48 stops on bank for 14-block river with NO_PATH open_water_ahead",
+      mode: "travel" as const,
+      waterSpan: 14,
+      distance: 16,
+      maxEdits: 48,
+      place: true,
+      expectedStatus: "NO_PATH",
+      expectedStopReason: "open_water_ahead",
+      expectedBlocker: "water_barrier",
+      expectedPlacements: 0,
+      expectedSummaryPattern: /detail=edit_assist: open_water_ahead: observed 14 continuous water cell\(s\)/,
+    },
+    {
+      label: "explore_toward maxEdits=48 bridges narrow 4-block creek cleanly",
+      mode: "explore" as const,
+      waterSpan: 4,
+      distance: 6,
+      maxEdits: 48,
+      place: true,
+      allowedModes: ["walk"] as const,
+      expectedStatus: "STOPPED",
+      expectedStopReason: "distance_met",
+      expectedBlocker: undefined,
+      expectedPlacements: 4,
+      expectedSummaryPattern: /distance_met/,
+    },
+    {
+      label: "negative autonomy: explore_toward with place=false never places blocks on narrow water",
+      mode: "explore" as const,
+      waterSpan: 4,
+      distance: 6,
+      maxEdits: 48,
+      place: false,
+      expectedStatus: "BLOCKED",
+      expectedStopReason: "no_path_geometry",
+      expectedBlocker: "cliff_or_void",
+      expectedPlacements: 0,
+      expectedSummaryPattern: /BLOCKED/,
+    },
+  ] as const) {
+    await t.test(row.label, async () => {
+      const bridge = await createBridgeHarness(t, {
+        start: centeredFeet,
+        item: "cobblestone",
+        itemCount: 64,
+        floorAt: (x) =>
+          x > pillar.x && x <= pillar.x + row.waterSpan
+            ? "water"
+            : x > pillar.x + row.waterSpan
+              ? "basalt"
+              : "air",
+      });
+      const editAuthorization = row.place
+        ? { place: true, bridgeItems: ["cobblestone"], maxEdits: row.maxEdits }
+        : { dig: true, place: false, maxEdits: row.maxEdits };
+      const allowedModes =
+        "allowedModes" in row && row.allowedModes !== undefined
+          ? [...row.allowedModes]
+          : undefined;
+      const result =
+        row.mode === "explore"
+          ? await bridge.navigation.exploreToward({
+              delegationId: `wide-water-${row.label}`,
+              direction: "E",
+              distance: row.distance,
+              maxLateral: 1,
+              ...(allowedModes === undefined ? {} : { allowedModes }),
+              editAuthorization,
+            })
+          : await bridge.navigation.travelTo({
+              delegationId: `wide-water-${row.label}`,
+              target: {
+                kind: "feet",
+                position: { x: pillar.x + row.waterSpan + 1, y: centeredFeet.y, z: pillar.z },
+              },
+              arrival: { kind: "near", radius: 1 },
+              ...(allowedModes === undefined ? {} : { allowedModes }),
+              editAuthorization,
+            });
+      assert.equal(result.status, row.expectedStatus, result.summary);
+      assert.equal(result.stopReason, row.expectedStopReason, result.summary);
+      assert.equal(result.blockerKind, row.expectedBlocker, result.summary);
+      assert.equal(bridge.placements.length, row.expectedPlacements, result.summary);
+      assert.match(result.summary, row.expectedSummaryPattern, result.summary);
+      assert.equal(result.lastPosition?.y, centeredFeet.y, "stays on solid ground");
+    });
+  }
+
+  await t.test("shoal water interrupted by a 1-block sandbar still triggers open_water_ahead with vehicle crossing facts", async () => {
+    const bridge = await createBridgeHarness(t, {
+      start: centeredFeet,
+      item: "cobblestone",
+      itemCount: 64,
+      floorAt: (x) => {
+        if (x === pillar.x + 5) return "sand";
+        if (x > pillar.x && x <= pillar.x + 15) return "water";
+        return x > pillar.x + 15 ? "basalt" : "air";
+      },
+    });
+    const result = await bridge.navigation.exploreToward({
+      delegationId: "wide-water-shoal",
+      direction: "E",
+      distance: 20,
+      maxLateral: 1,
+      editAuthorization: { place: true, bridgeItems: ["cobblestone"], maxEdits: 48 },
+    });
+    assert.equal(result.status, "BLOCKED", result.summary);
+    assert.equal(result.stopReason, "open_water_ahead", result.summary);
+    assert.equal(result.blockerKind, "water_barrier", result.summary);
+    assert.equal(bridge.placements.length, 0, result.summary);
+    assert.match(result.summary, /vehicle\.place\/mount\/drive/, result.summary);
+    assert.doesNotMatch(result.summary, /authorize bridging gaps/, result.summary);
+  });
 });

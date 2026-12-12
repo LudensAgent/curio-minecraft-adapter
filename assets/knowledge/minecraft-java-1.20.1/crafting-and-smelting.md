@@ -10,11 +10,11 @@
 | Reviewed | 2026-10-28 |
 
 ## Search terms
-合成、冶炼与燃料 · 合成 · 工作台 · 配方 · 冶炼 · 烧炼 · 熔炉 · 高炉 · 烟熏炉 · 燃料 · 木炭 · crafting · smelting · crafting_table · furnace · blast_furnace · smoker · charcoal · 炼与 · 与燃 · 工作 · 作台 · 烟熏 · 熏炉
+合成、冶炼与燃料 · 合成 · 工作台 · 配方 · 冶炼 · 烧炼 · 熔炉 · 高炉 · 烟熏炉 · 燃料 · 木炭 · 深板岩圆石 · 黑石 · crafting · smelting · crafting_table · furnace · blast_furnace · smoker · charcoal · cobbled_deepslate · blackstone · 炼与 · 与燃 · 工作 · 作台 · 烟熏 · 熏炉
 
 ## crafting-grid | 合成网格与配方条件
 
-随身物品栏提供 2×2 合成网格，工作台提供 3×3 网格；较大的配方无法放进随身网格。有序配方需要匹配形状，无序配方不依赖摆放顺序。一次配方可能产出多个物品，合成次数不一定等于成品数量。配方书是否显示一种配方，与物理上能否按正确材料合成并不完全相同；服务器可改变配方或限制未解锁配方。材料是否允许混用由具体配方决定，木材、石材或颜色并非在所有配方中都可互换。[随身网格](https://minecraft.wiki/w/2%C3%972_grid)、[Java 配方](https://minecraft.wiki/w/Recipe_%28Java_Edition%29)。
+随身物品栏提供 2×2 合成网格，工作台提供 3×3 网格；较大的配方无法放进随身网格。有序配方需要匹配形状，无序配方不依赖摆放顺序。一次配方可能产出多个物品，合成次数不一定等于成品数量。配方书是否显示一种配方，与物理上能否按正确材料合成并不完全相同；服务器可改变配方或限制未解锁配方。材料是否允许混用由具体配方决定，木材、石材或颜色并非在所有配方中都可互换：例如 Java 1.20.1 中 `cobblestone`、`cobbled_deepslate` 与 `blackstone` 同属石质工具与基础石材标签，可互换或混用于合成石质工具（镐/斧/锹/锄/剑）、熔炉（`furnace`）与酿造台（`brewing_stand`）；但发射器、投掷器、活塞、拉杆、观察者等红石方块配方仅接受 `cobblestone`。[随身网格](https://minecraft.wiki/w/2%C3%972_grid)、[Java 配方](https://minecraft.wiki/w/Recipe_%28Java_Edition%29)。
 
 ## furnaces | 熔炉、高炉与烟熏炉
 

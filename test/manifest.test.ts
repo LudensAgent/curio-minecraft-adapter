@@ -131,8 +131,8 @@ test("manifest matches the frozen schema and the Core view", async () => {
       authority: "community",
     },
   ]);
-  assert.equal(manifest.assets.contracts.length, 108);
-  assert.equal(manifest.assets.skills.base.length, 54);
+  assert.equal(manifest.assets.contracts.length, 110);
+  assert.equal(manifest.assets.skills.base.length, 55);
   assert.deepEqual(manifest.assets.skills.derived, []);
   assert.deepEqual(manifest.assets.observationContracts, []);
   assert.deepEqual(manifest.assets.eventContracts, [
@@ -186,6 +186,7 @@ test("manifest matches the frozen schema and the Core view", async () => {
     "entity.approached",
     "entity.fuse",
     "world.explosion",
+    "world.hazard_exposed",
     "player.health_changed",
     "player.hurt",
     "player.equipment_broken",
@@ -202,7 +203,7 @@ test("knowledge assets are declared, present, hashed and reviewable", async () =
   const canonicalIds = new Set<string>();
   const integrity = new Map(manifest.integrity.files.map((entry) => [entry.path, entry]));
 
-  assert.equal(manifest.assets.knowledge.length, 34);
+  assert.equal(manifest.assets.knowledge.length, 44);
   assert.equal(
     manifest.integrity.files.length,
     manifest.assets.knowledge.length +

@@ -93,6 +93,48 @@
         "optional": [
           "reason"
         ]
+      },
+      "blockerKind": {
+        "type": "string",
+        "enum": [
+          "solid_wall",
+          "protected_block",
+          "closed_door",
+          "cliff_or_void",
+          "water_barrier",
+          "invalid_target",
+          "hostile",
+          "budget_long_range"
+        ]
+      },
+      "nearbyDoorway": {
+        "type": "string"
+      },
+      "nearestCorridorEntry": {
+        "type": "object",
+        "fields": {
+          "position": {
+            "type": "object",
+            "fields": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "z": { "type": "number" }
+            }
+          },
+          "distance": { "type": "number" },
+          "minY": { "type": "number" },
+          "maxY": { "type": "number" },
+          "hits": { "type": "number" }
+        },
+        "optional": ["distance", "minY", "maxY", "hits"]
+      },
+      "nearestShaftEntry": {
+        "type": "object",
+        "fields": {
+          "x": { "type": "number" },
+          "y": { "type": "number" },
+          "z": { "type": "number" }
+        }
       }
     },
     "optional": [
@@ -103,7 +145,11 @@
       "remainingDistance",
       "segmentCount",
       "arrivedAt",
-      "nearestFrontier"
+      "nearestFrontier",
+      "blockerKind",
+      "nearbyDoorway",
+      "nearestCorridorEntry",
+      "nearestShaftEntry"
     ]
   }
 }

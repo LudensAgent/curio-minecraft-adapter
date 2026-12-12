@@ -78,6 +78,47 @@
         "type": "number",
         "integer": true,
         "description": "Number of completed steps. When advancing, the player must enter the target cell."
+      },
+      "localProfile": {
+        "type": "object",
+        "fields": {
+          "origin": {
+            "type": "object",
+            "fields": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "z": { "type": "number" }
+            }
+          },
+          "ahead": {
+            "type": "object",
+            "fields": {
+              "direction": { "type": "string" },
+              "classification": { "type": "string" }
+            }
+          },
+          "behind": {
+            "type": "object",
+            "fields": {
+              "direction": { "type": "string" },
+              "classification": { "type": "string" }
+            }
+          },
+          "left": {
+            "type": "object",
+            "fields": {
+              "direction": { "type": "string" },
+              "classification": { "type": "string" }
+            }
+          },
+          "right": {
+            "type": "object",
+            "fields": {
+              "direction": { "type": "string" },
+              "classification": { "type": "string" }
+            }
+          }
+        }
       }
     },
     "optional": [
@@ -87,7 +128,8 @@
       "startCell",
       "planned",
       "residual",
-      "stepsCompleted"
+      "stepsCompleted",
+      "localProfile"
     ]
   }
 }

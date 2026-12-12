@@ -257,7 +257,8 @@ test("travel_to gives resident section reads more room than section preparation"
 test("navigation bounds route searches by the delegated descent", async (t) => {
   for (const row of [
     { name: "climbing travel", startY: 57, targetY: 64, minY: 55 },
-    { name: "descending travel", startY: 64, targetY: 50, minY: undefined },
+    { name: "descending travel inside shaft localBox (dy=-14)", startY: 64, targetY: 50, minY: 44 },
+    { name: "deep descending travel beyond shaft localBox (dy=-70)", startY: 64, targetY: -6, minY: undefined },
     { name: "exploration", startY: 57, maxDescent: 3, minY: 54 },
   ]) {
     await t.test(row.name, async () => {

@@ -726,3 +726,57 @@ test("prefers fewest-hop real staircase mouth over horizontally closer surface-l
   assert.ok(extent !== null);
   assert.deepEqual(extent.deepestEntry?.position, position(63, 63, -243));
 });
+
+test("resolveConnectedShaftWaypoints routes via open alternate staircase when closer shaft is sealed by a block", async (t) => {
+  // Old shaft: closer to camp (-28,70,182), runs along z=192 from (-18,69,192) down to (-36,51,192).
+  // Matches live 18:19 geometry: the upper stance at x=-35 stands at (-35,53,192) on top of the
+  // cobblestone seal (-35,52,192), while the tunnel ceiling at (-36,54,192) blocks any 2-block drop.
+  const oldShaft = Array.from({ length: 19 }, (_, i) => {
+    const x = -18 - i;
+    const y = 69 - i;
+    return visit(x, x === -35 ? 53 : y, 192, 10 + i);
+  });
+  // Horizontal link along x=-36, y=51 from z=192 to z=201.
+  const bottomLink = Array.from({ length: 9 }, (_, i) => visit(-36, 51, 193 + i, 30 + i));
+  // Open alternate staircase dug later (separate bucket column at z=201..220): rises south along x=-36.
+  const altStair = Array.from({ length: 19 }, (_, i) => visit(-36, 52 + i, 202 + i, 50 + i));
+  const surfaceCamp = [visit(-28, 70, 182, 1), visit(-17, 70, 192, 2), visit(-36, 70, 220, 70)];
+  const entries = [...surfaceCamp, ...oldShaft, ...bottomLink, ...altStair];
+
+  const air = new Set(entries.flatMap(({ position: { x, y, z } }) =>
+    [y, y + 1, y + 2].map((height) => `${x},${height},${z}`)
+  ));
+  air.add("-35,52,192");
+  const makeReader = (sealed: boolean): BlockReadSeam => (positions) => ({
+    facts: positions.map(({ x, y, z }) => {
+      // Agent sealed the old staircase at (-35, 52, 192) with cobblestone.
+      if (sealed && x === -35 && y === 52 && z === 192) {
+        return { status: "observed", block: "cobblestone" };
+      }
+      return {
+        status: "observed",
+        block: air.has(`${x},${y},${z}`) ? "air" : "stone",
+      };
+    }),
+  });
+
+  const cases = [
+    { name: "sealed old shaft detours via open alternate staircase at x=-36", sealed: true, expectAltShaft: true },
+    { name: "unsealed closer old shaft stays on z=192 staircase", sealed: false, expectAltShaft: false },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.name, () => {
+      const waypoints = resolveConnectedShaftWaypoints(entries, {
+        dimension: "overworld",
+        from: { x: -25.5, y: 70, z: 185.5 },
+        to: { x: -35.5, y: 51, z: 192.5 },
+        maxVerticalStep: 14,
+        readBlocks: makeReader(row.sealed),
+      });
+      assert.ok(waypoints.length >= 1, JSON.stringify(waypoints));
+      const usedAltShaft = waypoints.every((w) => Math.floor(w.x) === -36);
+      assert.equal(usedAltShaft, row.expectAltShaft, JSON.stringify(waypoints));
+    });
+  }
+});

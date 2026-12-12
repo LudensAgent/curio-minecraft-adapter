@@ -194,6 +194,11 @@ export interface MinecraftRouteSearchRequest {
   /** Maximum permitted destination feet Y for each route edge. */
   readonly maxY?: number;
   readonly corridor?: MinecraftRouteCorridor;
+  /**
+   * A* heuristic weight in [1, 4]. Defaults to 1.75 beyond 48 horizontal blocks
+   * without a corridor, or 1 otherwise.
+   */
+  readonly heuristicWeight?: number;
   readonly geometryLimits?: MinecraftRouteGeometryLimits;
   readonly budget?: MinecraftRouteSearchBudget;
   readonly signal?: AbortSignal;
@@ -322,6 +327,38 @@ export interface MinecraftRouteFrontierResult {
   readonly preparation: MinecraftRoutePreparation | null;
 }
 
+/** A thinned relay sequence over measured corridor buckets. */
+export interface MinecraftCorridorRelayPlan {
+  readonly waypoints: readonly MinecraftRouteVec3[];
+  /** Full directed path of 2×2×2 bucket keys, in traversal order. */
+  readonly bucketKeys: readonly string[];
+  readonly totalHops: number;
+  readonly source: "corridor_lattice";
+}
+
+/** A traversed vertical shaft/corridor entrance, read-only fact. */
+export interface MinecraftCorridorEntryFact {
+  readonly entry: MinecraftRouteVec3;
+  /** Lowest-Y measured anchor in the connected vertical corridor component. */
+  readonly bottom?: MinecraftRouteVec3;
+  readonly distance: number;
+  readonly minY: number;
+  readonly maxY: number;
+  readonly hits: number;
+}
+
+/** A nearest traversed corridor point, read-only fact. */
+export interface MinecraftCorridorProximityFact {
+  readonly nearestPoint: MinecraftRouteVec3;
+  readonly distance: number;
+  readonly connectedFromReference: boolean | "unknown";
+}
+
+export type MinecraftCorridorBlockedReason =
+  | "blocked_geometry"
+  | "door_closed"
+  | "budget_exhausted";
+
 /**
  * The minimal owner surface the navigation core consumes. `MinecraftSpatialMemory`
  * satisfies it structurally; tests can supply a controlled seam without a
@@ -344,11 +381,65 @@ export interface MinecraftNavigationSpatialPort {
   readonly probeRouteFrontier: (
     request: MinecraftRouteFrontierRequest
   ) => Promise<MinecraftRouteFrontierResult>;
+  /** Bounded section preparation used to warm corridor relay waypoints before validation. */
+  readonly prepareRouteSections?: (
+    sections: readonly MinecraftRouteSectionKey[],
+    signal?: AbortSignal
+  ) => Promise<MinecraftRoutePreparation>;
+  /** Read-only check whether a chunk has any persisted/resident spatial observations. */
+  readonly hasObservedChunk?: (dim: string, cx: number, cz: number) => boolean;
   /** Records one measured stance cell; never called with a route coordinate. */
   readonly recordMeasuredStance: (
     position: MinecraftRouteVec3,
     dim: string
   ) => { readonly recorded: boolean; readonly reason: string | null };
+  /**
+   * Resolves a measured corridor relay sequence between two positions. Returns
+   * `null` when either end cannot snap to a traversed bucket or no directed
+   * path exists. This is a routing hint, never an executable route.
+   */
+  readonly resolveCorridorRelays?: (request: {
+    readonly dim: string;
+    readonly from: MinecraftRouteVec3;
+    readonly to: MinecraftRouteVec3;
+    readonly maxSpacingMeters?: number;
+    readonly maxHops?: number;
+    readonly allowFluid?: boolean;
+  }) => MinecraftCorridorRelayPlan | null;
+  /** Reports a locally failed directed corridor segment for self-healing. */
+  readonly reportCorridorSegmentBlocked?: (request: {
+    readonly dim: string;
+    readonly fromBucketKey: string;
+    readonly toBucketKey: string;
+    readonly reason: MinecraftCorridorBlockedReason;
+  }) => void;
+  /**
+   * Records one measured grounded walking transition. Callers gate on live
+   * online state, grounded support and non-edit-assist execution.
+   */
+  readonly recordCorridorTransition?: (input: {
+    readonly dim: string;
+    readonly position: MinecraftRouteVec3;
+    readonly observedAt: number;
+    readonly operationId?: string;
+    readonly isDoorway?: boolean;
+    readonly bidirectional?: boolean;
+    readonly maxGapMs?: number;
+  }) => void;
+  /** Read-only traversed vertical shaft/corridor entries. */
+  readonly queryCorridorEntries?: (request: {
+    readonly dim: string;
+    readonly reference: MinecraftRouteVec3;
+    readonly minVerticalSpan?: number;
+    readonly limit?: number;
+  }) => readonly MinecraftCorridorEntryFact[];
+  /** Read-only nearest traversed corridor point. */
+  readonly queryNearestCorridor?: (request: {
+    readonly dim: string;
+    readonly target: MinecraftRouteVec3;
+    readonly reference?: MinecraftRouteVec3;
+    readonly maxRadius?: number;
+  }) => MinecraftCorridorProximityFact | null;
   readonly readDiagnostics: () => MinecraftSpatialDiagnostics;
   readonly ingestSnapshot: (
     snapshot: MinecraftObservationSnapshot

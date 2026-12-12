@@ -290,7 +290,7 @@ test("entity.engage observes exposed skeletons while respecting solid terrain", 
 test("entity.engage delegates a terrain approach to the observed entity cell", async (t) => {
   for (const [label, y, duration, wallTime] of [
     ["one block up", 65, 1_000, 1_000],
-    ["one block down", 63, 8_000, 2_500],
+    ["one block down", 63, 8_000, 1_200],
   ] as const) {
     await t.test(label, async () => {
       const body = createCapabilityBody({

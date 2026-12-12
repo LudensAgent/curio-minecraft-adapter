@@ -1337,3 +1337,117 @@ test("INC-048b: searchRouteCandidate stops section-prepare retries once budget.d
     await harness.dispose();
   }
 });
+
+test("off-center 1-wide staircase search preserves calibrated routes and prefixes instead of clobbering them with uncalibrated collisions", async (t) => {
+  // 1-wide, 3-high descending staircase along +X (x=0..6, y=64..58, z=0) walled
+  // at z=-1 and z=+1, with a solid dead-end wall at x=7.
+  const buildStaircase = (closedAtX0 = false) => {
+    const observations = [];
+    for (let x = -1; x <= 8; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        const stairFloorY = x >= 0 && x <= 6 ? 63 - x : 999;
+        for (let y = 56; y <= 69; y += 1) {
+          const isStairAir =
+            z === 0 &&
+            x >= 0 &&
+            x <= 6 &&
+            !(closedAtX0 && x >= 1) &&
+            y >= stairFloorY + 1 &&
+            y <= stairFloorY + 3;
+          observations.push(
+            blockStateObservation({ x, y, z }, isStairAir ? "air" : "stone", {}, {
+              observedAt: NAVIGATION_NOW,
+            })
+          );
+        }
+      }
+    }
+    return observations;
+  };
+
+  const cases = [
+    {
+      label: "off-center x=0.73 descending toward unreachable far target preserves 6-step calibrated stair prefix",
+      feet: { x: 0.73, y: 64, z: 0.5 },
+      target: { x: 18.5, y: 46, z: 0.5 },
+      arrival: { kind: "near" as const, radius: 1.5, coordinates: "cell" as const },
+      closedAtX0: false,
+      expectStatus: "NO_PATH_IN_MEMORY" as const,
+      expectMinPrefixSteps: 6,
+      expectEndpointX: 6.5,
+      expectEndpointY: 58,
+    },
+    {
+      label: "off-center z=0.69 at bottom of 1-wide stair finds full calibrated return route to top",
+      feet: { x: 6.5, y: 58, z: 0.69 },
+      target: { x: 0.5, y: 64, z: 0.5 },
+      arrival: { kind: "near" as const, radius: 1.5 },
+      closedAtX0: false,
+      expectStatus: "FOUND" as const,
+      expectMinTransitions: 6,
+    },
+    {
+      label: "off-center x=0.73 targeting nearby cell relay (|dy|<4, rawFirst=true) falls back to calibration and finds route",
+      feet: { x: 0.73, y: 64, z: 0.5 },
+      target: { x: 3, y: 61, z: 0 },
+      arrival: { kind: "near" as const, radius: 1, coordinates: "cell" as const },
+      closedAtX0: false,
+      expectStatus: "FOUND" as const,
+      expectMinTransitions: 4,
+    },
+    {
+      label: "negative safety: completely walled-off cell still returns NO_PATH_IN_MEMORY with no fabricated prefix",
+      feet: { x: 0.65, y: 64, z: 0.5 },
+      target: { x: 6.5, y: 58, z: 0.5 },
+      arrival: { kind: "near" as const, radius: 1.5 },
+      closedAtX0: true,
+      expectStatus: "NO_PATH_IN_MEMORY" as const,
+      expectNoPrefix: true,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const harness = await createNavigationHarness();
+      try {
+        await harness.observe(buildStaircase(row.closedAtX0));
+        const result = await harness.memory.searchRouteCandidate({
+          dim: NAVIGATION_DIM,
+          target: row.target,
+          body: { ...NAVIGATION_BODY, feet: row.feet },
+          rules: harness.rules,
+          allowed: ["walk", "step", "drop"],
+          arrival: row.arrival,
+          goalMetric: "3d",
+          calibrate: true,
+          evidenceMode: "remembered",
+          budget: { maxNodes: 2048, maxEdges: 8192, maxSurfaceReads: 8192, maxSearchMs: 2_000 },
+          clock: () => NAVIGATION_NOW,
+        });
+        assert.equal(result.status, row.expectStatus, result.reason);
+        if ("expectMinTransitions" in row) {
+          assert.ok(
+            result.transitions.length >= row.expectMinTransitions,
+            `expected >=${row.expectMinTransitions} transitions, got ${result.transitions.length}`
+          );
+          assert.equal(result.transitions[0]?.to.x, Math.floor(row.feet.x) + 0.5);
+          assert.equal(result.transitions[0]?.to.z, Math.floor(row.feet.z) + 0.5);
+        }
+        if ("expectMinPrefixSteps" in row) {
+          assert.ok(result.prefix !== null, "expected calibrated prefix to be preserved");
+          assert.ok(
+            result.prefix.transitions.length >= row.expectMinPrefixSteps,
+            `expected >=${row.expectMinPrefixSteps} prefix steps, got ${result.prefix.transitions.length}`
+          );
+          assert.equal(result.prefix.endpoint.x, row.expectEndpointX);
+          assert.equal(result.prefix.endpoint.y, row.expectEndpointY);
+        }
+        if ("expectNoPrefix" in row) {
+          assert.equal(result.prefix, null);
+        }
+      } finally {
+        await harness.dispose();
+      }
+    });
+  }
+});

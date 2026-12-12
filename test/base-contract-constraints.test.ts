@@ -80,6 +80,10 @@ const EXCLUSIONS: Readonly<Record<string, string>> = {
     "an entity target requires an entityId",
   "minecraft-mineflayer/base/build_apply_batch:steps.0.kind:enum-member":
     "each build batch step kind validates its own required fields",
+  "minecraft-mineflayer/base/engage_entity:maxSwings:maximum":
+    "single-target caps at 12 swings while multi-target caps at 32; mode-dependent bounds are reader-enforced",
+  "minecraft-mineflayer/base/engage_entity:maxDurationMs:maximum":
+    "single-target caps at 15000ms while multi-target caps at 30000ms; mode-dependent bounds are reader-enforced",
   "minecraft-mineflayer/base/explore_toward:distance:minimum":
     "distance must be greater than 0; the DSL has no exclusive bound",
   "minecraft-mineflayer/base/explore_toward:stop.maxDistance:minimum":
@@ -307,7 +311,7 @@ test("every committed contract parses under the constraint DSL", async () => {
   const manifest = await readJson<{
     assets: { contracts: Array<{ id: string; version: string; path: string }> };
   }>("assets/ludens.game.json");
-  assert.equal(manifest.assets.contracts.length, 108);
+  assert.equal(manifest.assets.contracts.length, 110);
   for (const asset of manifest.assets.contracts) {
     const value = await readJson(`assets/${asset.path}`);
     assert.doesNotThrow(
@@ -319,7 +323,7 @@ test("every committed contract parses under the constraint DSL", async () => {
       asset.path
     );
   }
-  assert.equal(assets.declarations.length, 54);
+  assert.equal(assets.declarations.length, 55);
 });
 
 test("every Base template enforces its contract constraints", async () => {
@@ -355,7 +359,19 @@ test("every Base template enforces its contract constraints", async () => {
         ? inputs.steps.map((step) => ({ ...inputs, steps: [step] }))
         : binding === "minecraft-mineflayer/base/drive_vehicle"
           ? [inputs, { direction: "E", distance: 4 }]
-          : [inputs];
+          : binding === "minecraft-mineflayer/base/look"
+            ? [inputs, { direction: "S", pitch: 0 }, { target: { x: 10, y: 64, z: 20 } }]
+            : binding === "minecraft-mineflayer/base/engage_entity"
+            ? [
+                inputs,
+                {
+                  targets: [{ entityId: "minecraft:entity:7", expectedName: "skeleton", maxSwings: 4 }],
+                  onTargetUnavailable: "skip",
+                  maxSwings: 8,
+                  maxDurationMs: 12_000,
+                },
+              ]
+            : [inputs];
     assert.deepEqual(
       constrainedPaths(contract.input, []).filter(
         (path) => !variants.some(variant => hasPath(variant, path))

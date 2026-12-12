@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { MinecraftWalkContinuationRequest } from "../src/actions/types.ts";
+import type { MinecraftActionBotView } from "../src/actions/bot.ts";
+import type {
+  MinecraftControlKey,
+  MinecraftWalkContinuationRequest,
+  MinecraftWalkWaypoint,
+} from "../src/actions/types.ts";
+import {
+  MinecraftActionRejection,
+  type MinecraftActionExecution,
+} from "../src/actions/execution.ts";
+import { executeWalkWaypoints } from "../src/actions/primitives.ts";
 import {
   block,
   createActionAdapter,
@@ -3542,6 +3552,400 @@ test("walk_waypoints skips approach sneak before 1-block curbs while preserving 
         assert.equal(sneaks, 0, `${row.label}: expected 0 sneaks on 1-block curb, got ${sneaks}`);
       }
       assert.equal(bot.controls.sneak, false);
+    });
+  }
+});
+
+test("walk_waypoints steps up into a 1-block-higher open doorway across turns, off-center starts, and residual lateral momentum", async (t) => {
+  type ShapeBox = readonly [number, number, number, number, number, number];
+  interface SimBlock {
+    readonly name: string;
+    readonly boundingBox: "block" | "empty";
+    readonly shapes: readonly ShapeBox[];
+    readonly _properties: Readonly<Record<string, unknown>>;
+    getProperties(): Readonly<Record<string, unknown>>;
+  }
+
+  function buildCabinDoorwayWorld(options: {
+    readonly closedDoor?: boolean;
+    readonly hinge?: "left" | "right";
+  }) {
+    const closedDoor = options.closedDoor === true;
+    const hinge = options.hinge ?? "left";
+    const world = new Map<string, SimBlock>();
+    const fullBox: readonly ShapeBox[] = [[0, 0, 0, 1, 1, 1]];
+    const solid = (name: string): SimBlock => ({
+      name,
+      boundingBox: "block",
+      shapes: fullBox,
+      _properties: {},
+      getProperties: () => ({}),
+    });
+    const air: SimBlock = {
+      name: "air",
+      boundingBox: "empty",
+      shapes: [],
+      _properties: {},
+      getProperties: () => ({}),
+    };
+    for (let x = 28; x <= 38; x += 1) {
+      for (let z = 126; z <= 133; z += 1) {
+        if (z >= 130) world.set(`${x},70,${z}`, solid("cobblestone"));
+        if (z <= 129) world.set(`${x},71,${z}`, solid("oak_planks"));
+      }
+    }
+    for (let x = 28; x <= 38; x += 1) {
+      for (let y = 72; y <= 74; y += 1) {
+        if (x === 32 && (y === 72 || y === 73)) {
+          const props = {
+            facing: "south",
+            hinge,
+            open: !closedDoor,
+            powered: false,
+            half: y === 72 ? "lower" : "upper",
+          };
+          const shapes: readonly ShapeBox[] = closedDoor
+            ? [[0, 0, 0.8125, 1, 1, 1]]
+            : hinge === "left"
+              ? [[0.8125, 0, 0, 1, 1, 1]]
+              : [[0, 0, 0, 0.1875, 1, 1]];
+          world.set(`${x},${y},129`, {
+            name: "oak_door",
+            boundingBox: "block",
+            shapes,
+            _properties: props,
+            getProperties: () => props,
+          });
+        } else {
+          world.set(`${x},${y},129`, solid("oak_planks"));
+        }
+      }
+    }
+    const getBlock = (x: number, y: number, z: number): SimBlock =>
+      world.get(`${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`) ?? air;
+    const collidesAt = (px: number, py: number, pz: number): boolean => {
+      const minX = px - 0.3;
+      const maxX = px + 0.3;
+      const minY = py;
+      const maxY = py + 1.8;
+      const minZ = pz - 0.3;
+      const maxZ = pz + 0.3;
+      for (let bx = Math.floor(minX); bx <= Math.floor(maxX); bx += 1) {
+        for (let by = Math.floor(minY); by <= Math.floor(maxY); by += 1) {
+          for (let bz = Math.floor(minZ); bz <= Math.floor(maxZ); bz += 1) {
+            for (const [sMinX, sMinY, sMinZ, sMaxX, sMaxY, sMaxZ] of getBlock(bx, by, bz).shapes) {
+              if (
+                maxX > bx + sMinX + 1e-6 &&
+                minX < bx + sMaxX - 1e-6 &&
+                maxY > by + sMinY + 1e-6 &&
+                minY < by + sMaxY - 1e-6 &&
+                maxZ > bz + sMinZ + 1e-6 &&
+                minZ < bz + sMaxZ - 1e-6
+              ) {
+                return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
+    };
+    return { getBlock, collidesAt };
+  }
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly start: MinecraftWalkWaypoint;
+    readonly waypoints: readonly MinecraftWalkWaypoint[];
+    readonly initVel?: { readonly x: number; readonly y: number; readonly z: number };
+    readonly closedDoor?: boolean;
+    readonly hinge?: "left" | "right";
+    readonly allowStepUp?: boolean;
+    readonly expectStatus: "completed" | "rejected";
+    readonly expectStopReason: string | null;
+    readonly expectSneak?: boolean;
+  }> = [
+    {
+      label: "90-degree turn from East into 1-block-higher open doorway brakes and enters cleanly",
+      start: { x: 33.44, y: 71, z: 130.5 },
+      waypoints: [
+        { x: 32.44, y: 71, z: 130.5 },
+        { x: 32.44, y: 72, z: 129.5 },
+        { x: 32.44, y: 72, z: 128.5 },
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectSneak: true,
+    },
+    {
+      label: "90-degree turn from East flush against wall (z=130.37) avoids jamb clip",
+      start: { x: 34.42, y: 71, z: 130.37 },
+      waypoints: [
+        { x: 33.42, y: 71, z: 130.37 },
+        { x: 32.42, y: 71, z: 130.37 },
+        { x: 32.42, y: 72, z: 129.37 },
+        { x: 32.42, y: 72, z: 128.37 },
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectSneak: true,
+    },
+    {
+      label: "90-degree turn from West into 1-block-higher open doorway clears door leaf",
+      start: { x: 31.4, y: 71, z: 130.5 },
+      waypoints: [
+        { x: 32.4, y: 71, z: 130.5 },
+        { x: 32.4, y: 72, z: 129.5 },
+        { x: 32.4, y: 72, z: 128.5 },
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+      expectSneak: true,
+    },
+    {
+      label: "off-center start (32.55) centers doorway waypoint and avoids mid-air blocked abort",
+      start: { x: 32.55, y: 71, z: 130.5 },
+      waypoints: [
+        { x: 32.55, y: 72, z: 129.5 },
+        { x: 32.55, y: 72, z: 128.5 },
+      ],
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "off-center start (32.55) with waypoint past doorway maintains mid-air lane continuity",
+      start: { x: 32.55, y: 71, z: 130.5 },
+      waypoints: [{ x: 32.55, y: 72, z: 128.5 }],
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "residual lateral velocity (vx=-0.215) damps on ground before step-up jump",
+      start: { x: 32.42, y: 71, z: 130.37 },
+      waypoints: [
+        { x: 32.42, y: 72, z: 129.37 },
+        { x: 32.42, y: 72, z: 128.37 },
+      ],
+      initVel: { x: -0.215, y: 0, z: 0 },
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "opposite hinge (hinge=right) turn from East enters cleanly",
+      start: { x: 34.42, y: 71, z: 130.37 },
+      waypoints: [
+        { x: 33.42, y: 71, z: 130.37 },
+        { x: 32.42, y: 71, z: 130.37 },
+        { x: 32.42, y: 72, z: 129.37 },
+        { x: 32.42, y: 72, z: 128.37 },
+      ],
+      hinge: "right",
+      expectStatus: "completed",
+      expectStopReason: null,
+    },
+    {
+      label: "negative safety: closed 1-block-higher door rejects blocked without interacting or digging",
+      start: { x: 32.44, y: 71, z: 130.5 },
+      waypoints: [{ x: 32.44, y: 72, z: 129.5 }],
+      closedDoor: true,
+      expectStatus: "rejected",
+      expectStopReason: "blocked",
+    },
+    {
+      label: "negative safety: step-up disabled rejects 1-block-higher doorway with invalid_input",
+      start: { x: 32.44, y: 71, z: 130.5 },
+      waypoints: [{ x: 32.44, y: 72, z: 129.5 }],
+      allowStepUp: false,
+      expectStatus: "rejected",
+      expectStopReason: "invalid_input",
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const { getBlock, collidesAt } = buildCabinDoorwayWorld({
+        closedDoor: row.closedDoor,
+        hinge: row.hinge,
+      });
+      const pos = { ...row.start };
+      const vel = { ...(row.initVel ?? { x: 0, y: 0, z: 0 }) };
+      const ctrl: Record<MinecraftControlKey, boolean> = {
+        forward: false,
+        back: false,
+        left: false,
+        right: false,
+        jump: false,
+        sprint: false,
+        sneak: false,
+      };
+      let yaw = 0;
+      let onGround = true;
+      let collidedHorizontally = false;
+      let sneakPresses = 0;
+      let simTime = 1_000_000;
+      let accumMs = 0;
+
+      const stepPhysics = () => {
+        if (ctrl.jump && onGround) {
+          vel.y = 0.42;
+          onGround = false;
+        }
+        let forward = (ctrl.forward ? 1 : 0) - (ctrl.back ? 1 : 0);
+        let strafe = (ctrl.left ? 1 : 0) - (ctrl.right ? 1 : 0);
+        if (ctrl.sneak) {
+          forward *= 0.3;
+          strafe *= 0.3;
+        }
+        const mag = Math.hypot(forward, strafe);
+        if (mag > 0) {
+          const accel = onGround ? 0.098 : 0.02;
+          const sin = Math.sin(yaw);
+          const cos = Math.cos(yaw);
+          vel.x += ((-forward * sin + strafe * cos) / mag) * accel;
+          vel.z += ((-forward * cos - strafe * sin) / mag) * accel;
+        }
+        collidedHorizontally = false;
+        const testVy = onGround && vel.y <= 0 ? -0.08 : vel.y;
+        if (!collidesAt(pos.x, pos.y + testVy, pos.z)) {
+          pos.y += vel.y;
+          onGround = false;
+        } else {
+          if (testVy < 0) {
+            pos.y = Math.floor(pos.y + testVy + 1e-6) + 1;
+            onGround = true;
+          }
+          vel.y = 0;
+        }
+        if (!collidesAt(pos.x + vel.x, pos.y, pos.z)) {
+          pos.x += vel.x;
+        } else {
+          collidedHorizontally = true;
+          vel.x = 0;
+        }
+        if (!collidesAt(pos.x, pos.y, pos.z + vel.z)) {
+          pos.z += vel.z;
+        } else {
+          collidedHorizontally = true;
+          vel.z = 0;
+        }
+        if (!onGround) vel.y = (vel.y - 0.08) * 0.98;
+        const drag = onGround ? 0.546 : 0.91;
+        vel.x *= drag;
+        vel.z *= drag;
+        if (Math.abs(vel.x) < 1e-4) vel.x = 0;
+        if (Math.abs(vel.z) < 1e-4) vel.z = 0;
+      };
+
+      const bot: MinecraftActionBotView = {
+        entity: {
+          get position() {
+            return { ...pos };
+          },
+          get velocity() {
+            return { ...vel };
+          },
+          get yaw() {
+            return yaw;
+          },
+          pitch: 0,
+          get onGround() {
+            return onGround;
+          },
+          get isCollidedHorizontally() {
+            return collidedHorizontally;
+          },
+          isInWater: false,
+        },
+        blockAt: (point) => getBlock(point.x, point.y, point.z),
+        setControlState: (key, state) => {
+          if (key === "sneak" && state) sneakPresses += 1;
+          ctrl[key] = state;
+        },
+        look: async (nextYaw) => {
+          yaw = nextYaw;
+        },
+      };
+
+      const execution: MinecraftActionExecution = {
+        actionId: "sim-doorway-stepup",
+        actionType: "walk_waypoints",
+        bot,
+        signal: new AbortController().signal,
+        deadline: simTime + 15_000,
+        now: () => simTime,
+        markStarted: () => {},
+        abortCause: () => null,
+        checkContext: () => {},
+        runSdk: (fn) => fn(),
+        runCleanup: (_packets, fn) => fn(),
+        sleep: async (ms) => {
+          simTime += ms;
+          accumMs += ms;
+          while (accumMs >= 50) {
+            accumMs -= 50;
+            stepPhysics();
+          }
+        },
+        acquireControls: (keys, previous) => {
+          const allKeys = Array.from(new Set([...(previous?.keys ?? []), ...keys]));
+          for (const key of keys) {
+            if (key === "sneak") sneakPresses += 1;
+            ctrl[key] = true;
+          }
+          return {
+            keys: allKeys,
+            release: () => {
+              for (const key of allKeys) {
+                ctrl[key] = false;
+              }
+              return {
+                keys: allKeys,
+                released: true,
+                releaseConfirmed: true,
+                unconfirmedKeys: [],
+              };
+            },
+          };
+        },
+      };
+
+      if (row.expectStatus === "rejected") {
+        await assert.rejects(
+          () =>
+            executeWalkWaypoints(execution, {
+              waypoints: row.waypoints,
+              allowStepUp: row.allowStepUp ?? true,
+              allowStepDown: true,
+              maxDurationMs: 5_000,
+            }),
+          (err: unknown) => {
+            assert.ok(err instanceof MinecraftActionRejection, `${row.label}: expected MinecraftActionRejection`);
+            assert.equal(err.stopReason, row.expectStopReason, `${row.label}: ${err.message}`);
+            return true;
+          }
+        );
+        return;
+      }
+
+      const result = await executeWalkWaypoints(execution, {
+        waypoints: row.waypoints,
+        allowStepUp: row.allowStepUp ?? true,
+        allowStepDown: true,
+        maxDurationMs: 5_000,
+      });
+      assert.equal(result.status, "completed", `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, null, `${row.label}: ${result.summary}`);
+      assert.deepEqual(result.waypointProgress, {
+        reached: row.waypoints.length,
+        total: row.waypoints.length,
+      });
+      assert.equal(pos.y, 72, `${row.label}: expected landed inside cabin at y=72, got y=${pos.y}`);
+      assert.ok(pos.z < 129, `${row.label}: expected inside cabin (z<129), got z=${pos.z}`);
+      if (row.expectSneak) {
+        assert.ok(sneakPresses >= 1, `${row.label}: expected approach sneak before turn into step-up`);
+      }
+      assert.equal(ctrl.sneak, false);
+      assert.equal(ctrl.jump, false);
     });
   }
 });

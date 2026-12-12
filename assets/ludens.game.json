@@ -77,6 +77,21 @@
         }
       },
       {
+        "assetId": "block-physics-and-building",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/block-physics-and-building.md",
+        "mediaType": "text/markdown",
+        "title": "方块物理、重力与建造边界（Java 1.20.1）",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/block-physics-and-building",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
         "assetId": "boats",
         "domainId": "minecraft-java-1.20.1",
         "path": "knowledge/minecraft-java-1.20.1/boats.md",
@@ -152,6 +167,21 @@
         }
       },
       {
+        "assetId": "day-night-and-weather",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/day-night-and-weather.md",
+        "mediaType": "text/markdown",
+        "title": "昼夜时间刻度与天气机制（Java 1.20.1）",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/day-night-and-weather",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
         "assetId": "early-survival-and-resources",
         "domainId": "minecraft-java-1.20.1",
         "path": "knowledge/minecraft-java-1.20.1/early-survival-and-resources.md",
@@ -188,6 +218,21 @@
         "mediaType": "text/markdown",
         "title": "附魔、修理与附魔移除",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/enchanting-and-repair",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
+        "assetId": "enchantments-catalog",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/enchantments-catalog.md",
+        "mediaType": "text/markdown",
+        "title": "附魔效果、最高等级与互斥关系（Java 1.20.1）",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/enchantments-catalog",
         "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
         "authority": "community",
         "verification": "unverified",
@@ -347,6 +392,36 @@
         }
       },
       {
+        "assetId": "lava-generation-and-mechanics",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/lava-generation-and-mechanics.md",
+        "mediaType": "text/markdown",
+        "title": "熔岩生成分布、含水层与流体机制（Java 1.20.1）",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/lava-generation-and-mechanics",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
+        "assetId": "lighting-and-mob-proofing",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/lighting-and-mob-proofing.md",
+        "mediaType": "text/markdown",
+        "title": "光照、防刷怪规则与细雪冻伤（Java 1.20.1）",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/lighting-and-mob-proofing",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
         "assetId": "mining-and-drops",
         "domainId": "minecraft-java-1.20.1",
         "path": "knowledge/minecraft-java-1.20.1/mining-and-drops.md",
@@ -392,6 +467,21 @@
         }
       },
       {
+        "assetId": "netherite-and-smithing",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/netherite-and-smithing.md",
+        "mediaType": "text/markdown",
+        "title": "下界合金与 1.20.1 锻造台升级机制",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/netherite-and-smithing",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
         "assetId": "obsidian-and-portal-building",
         "domainId": "minecraft-java-1.20.1",
         "path": "knowledge/minecraft-java-1.20.1/obsidian-and-portal-building.md",
@@ -413,6 +503,51 @@
         "mediaType": "text/markdown",
         "title": "铁、煤、钻石与金矿的生成分布",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/ore-distribution-and-search",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
+        "assetId": "overworld-biomes-mobs-and-food",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/overworld-biomes-mobs-and-food.md",
+        "mediaType": "text/markdown",
+        "title": "主世界群系生物分布、食物来源与线/钓鱼条件",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/overworld-biomes-mobs-and-food",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
+        "assetId": "overworld-hostile-mobs",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/overworld-hostile-mobs.md",
+        "mediaType": "text/markdown",
+        "title": "主世界常见敌对生物机制（Java 1.20.1）",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/overworld-hostile-mobs",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
+        "assetId": "overworld-structures",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/overworld-structures.md",
+        "mediaType": "text/markdown",
+        "title": "主世界常见结构与战利品特征（Java 1.20.1）",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/overworld-structures",
         "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
         "authority": "community",
         "verification": "unverified",
@@ -503,6 +638,21 @@
         "mediaType": "text/markdown",
         "title": "树苗、植树与树木生长",
         "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/tree-planting",
+        "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
+        "authority": "community",
+        "verification": "unverified",
+        "applicability": {
+          "gameVersion": "1.20.1",
+          "edition": "java"
+        }
+      },
+      {
+        "assetId": "utility-blocks-and-containers",
+        "domainId": "minecraft-java-1.20.1",
+        "path": "knowledge/minecraft-java-1.20.1/utility-blocks-and-containers.md",
+        "mediaType": "text/markdown",
+        "title": "常用功能方块、容器与工具设施（Java 1.20.1）",
+        "canonicalId": "package:ludens.minecraft.java/knowledge/minecraft-java-1.20.1/utility-blocks-and-containers",
         "sourceRevision": "1d5ded5464d6713103a57a053972053d6c58576f",
         "authority": "community",
         "verification": "unverified",
@@ -1054,6 +1204,16 @@
         "path": "contracts/minecraft-java-1.20.1/mount-vehicle.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.vehicle.place.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/place-vehicle.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.vehicle.place.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/place-vehicle.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.walk.waypoints.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/walk-waypoints.input.contract.json"
@@ -1097,7 +1257,7 @@
         {
           "path": "skills/base/excavate.skill.json",
           "skillId": "block.excavate",
-          "version": "1.0.3",
+          "version": "1.0.6",
           "bindingKey": "minecraft-mineflayer/base/excavate",
           "implementationId": "minecraft.base.excavate",
           "implementationVersion": "1.0.0"
@@ -1129,7 +1289,7 @@
         {
           "path": "skills/base/place-torch.skill.json",
           "skillId": "block.place_torch",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/place_torch",
           "implementationId": "minecraft.base.place_torch",
           "implementationVersion": "1.0.0"
@@ -1153,7 +1313,7 @@
         {
           "path": "skills/base/build-apply-batch.skill.json",
           "skillId": "build.apply_batch",
-          "version": "1.0.1",
+          "version": "1.0.3",
           "bindingKey": "minecraft-mineflayer/base/build_apply_batch",
           "implementationId": "minecraft.base.build_apply_batch",
           "implementationVersion": "1.0.0"
@@ -1185,7 +1345,7 @@
         {
           "path": "skills/base/engage-entity.skill.json",
           "skillId": "entity.engage",
-          "version": "1.0.4",
+          "version": "1.0.6",
           "bindingKey": "minecraft-mineflayer/base/engage_entity",
           "implementationId": "minecraft.base.engage_entity",
           "implementationVersion": "1.0.0"
@@ -1225,7 +1385,7 @@
         {
           "path": "skills/base/furnace.skill.json",
           "skillId": "furnace.operate",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/furnace",
           "implementationId": "minecraft.base.furnace",
           "implementationVersion": "1.0.0"
@@ -1313,7 +1473,7 @@
         {
           "path": "skills/base/use-item.skill.json",
           "skillId": "item.use",
-          "version": "1.0.2",
+          "version": "1.0.3",
           "bindingKey": "minecraft-mineflayer/base/use_item",
           "implementationId": "minecraft.base.use_item",
           "implementationVersion": "1.0.0"
@@ -1321,10 +1481,10 @@
         {
           "path": "skills/base/look.skill.json",
           "skillId": "look",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/look",
           "implementationId": "minecraft.base.look",
-          "implementationVersion": "1.0.0"
+          "implementationVersion": "1.0.1"
         },
         {
           "path": "skills/base/approach.skill.json",
@@ -1441,7 +1601,7 @@
         {
           "path": "skills/base/shield-guard.skill.json",
           "skillId": "shield.guard",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/shield_guard",
           "implementationId": "minecraft.base.shield_guard",
           "implementationVersion": "1.0.0"
@@ -1457,7 +1617,7 @@
         {
           "path": "skills/base/spatial-query.skill.json",
           "skillId": "spatial.query",
-          "version": "1.0.2",
+          "version": "1.0.4",
           "bindingKey": "minecraft-mineflayer/base/spatial_query",
           "implementationId": "minecraft.base.spatial_query",
           "implementationVersion": "1.0.0"
@@ -1473,7 +1633,7 @@
         {
           "path": "skills/base/dismount.skill.json",
           "skillId": "vehicle.dismount",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/dismount",
           "implementationId": "minecraft.base.dismount",
           "implementationVersion": "1.0.0"
@@ -1492,6 +1652,14 @@
           "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/mount_vehicle",
           "implementationId": "minecraft.base.mount_vehicle",
+          "implementationVersion": "1.0.0"
+        },
+        {
+          "path": "skills/base/place-vehicle.skill.json",
+          "skillId": "vehicle.place",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/place_vehicle",
+          "implementationId": "minecraft.base.place_vehicle",
           "implementationVersion": "1.0.0"
         },
         {
@@ -1585,8 +1753,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json",
-        "sha256": "sha256:f440c26d73b5e3e9623fe91b999358b14c2b44fa8a3bdf33ff30cba2be027145",
-        "bytes": 4149
+        "sha256": "sha256:03ab9108fa69dd76f1ca2d82a646ec9ad0e5f8f0db9e94adbfa0cf27d287075f",
+        "bytes": 4304
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.output.contract.json",
@@ -1635,13 +1803,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/dismount.input.contract.json",
-        "sha256": "sha256:0cc268f14a5b8a8bf7c6c6065c250dab2f1a05a7b1ac2eae4690a851da7a3ea3",
-        "bytes": 396
+        "sha256": "sha256:d80ccfc2625a66e8c1096c74fbb9a87871e9f1055697c86f6bcbef0305d73dcd",
+        "bytes": 850
       },
       {
         "path": "contracts/minecraft-java-1.20.1/dismount.output.contract.json",
-        "sha256": "sha256:c43d6f6b05eacc04722e2740e9895a8148057121f40b8273259b2f402759ec01",
-        "bytes": 1130
+        "sha256": "sha256:dddf7e371c3f2e81a80d6b113fd8d349180ee111b8e67369c59cfd8e05a64383",
+        "bytes": 1450
       },
       {
         "path": "contracts/minecraft-java-1.20.1/drive-vehicle.input.contract.json",
@@ -1665,13 +1833,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/engage-entity.input.contract.json",
-        "sha256": "sha256:a744f568856c73bb2310c7bc96062667254b3259c7838352454e31846a17c871",
-        "bytes": 2128
+        "sha256": "sha256:39c0a36f607bd7e310c168d3af7eaa93954799854562baf86b434a5a1dc64385",
+        "bytes": 3698
       },
       {
         "path": "contracts/minecraft-java-1.20.1/engage-entity.output.contract.json",
-        "sha256": "sha256:77e923bd96a522a3ad3f6fca21b6bbf7e4e39e4c8ee66857ca2cdec337d8f1d2",
-        "bytes": 1868
+        "sha256": "sha256:2a7961719246427eb0789898120d120c5b67270847be2fd50fccc62979b72acd",
+        "bytes": 2988
       },
       {
         "path": "contracts/minecraft-java-1.20.1/entity-observe.input.contract.json",
@@ -1695,23 +1863,23 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/excavate.input.contract.json",
-        "sha256": "sha256:112ed117e01c34498e6debc036fbee3ddc127e477ae28d85152bd26fd271780f",
-        "bytes": 3230
+        "sha256": "sha256:bb2b93ec78080f339dd29910dd93585447e05a457c534734e96e38be1cf5d1f5",
+        "bytes": 3305
       },
       {
         "path": "contracts/minecraft-java-1.20.1/excavate.output.contract.json",
-        "sha256": "sha256:69543451deae97b8a8b3d1f14108b85be29ab595ad30264d8b23fd830298eedb",
-        "bytes": 1768
+        "sha256": "sha256:fed73ac20908dc6bf2aa1a8a94cbc45c9abaf03f39ce72ff7133df711aa26114",
+        "bytes": 2919
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.input.contract.json",
-        "sha256": "sha256:e8caae3232d98960087598655cc72dac58f51bd496e2944851d99b5897ff0d20",
-        "bytes": 8069
+        "sha256": "sha256:f6af71354e50ab9345484d3b9d4f1750cae5a2619d685bdf41667d386906c5ea",
+        "bytes": 8091
       },
       {
         "path": "contracts/minecraft-java-1.20.1/explore-toward.output.contract.json",
-        "sha256": "sha256:987bb708ecca9893a6ddc18a82f3f18b4c5a8086180857be7e261d14d6f10704",
-        "bytes": 1433
+        "sha256": "sha256:88652712975606e803a48a6d4d96657a68c882b5e4ea5800d7e5f52a90dbf171",
+        "bytes": 2639
       },
       {
         "path": "contracts/minecraft-java-1.20.1/find-item.input.contract.json",
@@ -1735,8 +1903,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/furnace.input.contract.json",
-        "sha256": "sha256:85a695ccc89193db6337694588792b7c126082230698a2d20e53e35e914662b4",
-        "bytes": 4488
+        "sha256": "sha256:c48cb709f1387a1d742874d29ad5c954198a0ff6977c4b21956b5be08a7b6502",
+        "bytes": 4740
       },
       {
         "path": "contracts/minecraft-java-1.20.1/furnace.output.contract.json",
@@ -1805,8 +1973,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/look.input.contract.json",
-        "sha256": "sha256:e93fd45a889deb8a9dc936143b4bc5a3577f5d13e7aa3a45d190de92bba409ad",
-        "bytes": 913
+        "sha256": "sha256:11910aa5e3c593da19069471583244ef42258c2c8db0ae33ed91c9f9f6191204",
+        "bytes": 1852
       },
       {
         "path": "contracts/minecraft-java-1.20.1/look.output.contract.json",
@@ -1872,6 +2040,16 @@
         "path": "contracts/minecraft-java-1.20.1/place-torch.output.contract.json",
         "sha256": "sha256:59c8d9d43675f3cd735b6476ce87ec15fa66433e412afef2168e2edb5be8af12",
         "bytes": 1010
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/place-vehicle.input.contract.json",
+        "sha256": "sha256:c1e8cd14e97ad73f867b158f36f3114dfefb216795341f467469ea58253b65da",
+        "bytes": 1424
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/place-vehicle.output.contract.json",
+        "sha256": "sha256:b9200655499d96aaa89c27bc12206d89189f765b4e5918360334fb7669981006",
+        "bytes": 1277
       },
       {
         "path": "contracts/minecraft-java-1.20.1/plant.input.contract.json",
@@ -1970,13 +2148,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
-        "sha256": "sha256:965db155b8945e356e89724f3ab23b5af323c84a3dadce542c82996d5639f6f6",
-        "bytes": 4247
+        "sha256": "sha256:3087eb1866ac67017808d1d59cf8e1a327554af3cd6b119c0b464a34ab4a563c",
+        "bytes": 4986
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json",
-        "sha256": "sha256:ef80ca58ef4dc479b0a983d5a9f74f890cf900897c57550740205058f59f2828",
-        "bytes": 5767
+        "sha256": "sha256:8811cb1561419b0a9b80cf249571f726b21a4440924b239516a2084483905286",
+        "bytes": 9360
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",
@@ -2020,13 +2198,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.input.contract.json",
-        "sha256": "sha256:e76450c50cb9a42c5eaf1cdcbd5d8dd2bcf7ba72a5fc29e60377350c08c54ea3",
-        "bytes": 7671
+        "sha256": "sha256:02803b9005e9c649503d0b912916a1fb1d1db38e3cab304ccca2b2e6d3a9c577",
+        "bytes": 7700
       },
       {
         "path": "contracts/minecraft-java-1.20.1/travel-to.output.contract.json",
-        "sha256": "sha256:29af5cd7e8f1c18b939698d4865d06e52cc0a853380311e83b7cba165b1b9dd2",
-        "bytes": 2086
+        "sha256": "sha256:e740cb83cf316088d86dda8bfcb4b5b67642b8efeb3bb05c1b88184058ed97eb",
+        "bytes": 3292
       },
       {
         "path": "contracts/minecraft-java-1.20.1/traverse-portal.input.contract.json",
@@ -2080,18 +2258,23 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/animal-husbandry.md",
-        "sha256": "sha256:2fe058d8cabf49ac03b011eb7e42bef9bef902d39b120ac13614c63fe19ae2d9",
-        "bytes": 2872
+        "sha256": "sha256:97a653ec4e4a8f040629cd1f526abd442bfd47ca5ebd09e04af82797d70aebdd",
+        "bytes": 3869
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/beds-and-sleep.md",
-        "sha256": "sha256:2a9cc0f43cacf46b2dd1f83204c59c56d9209f6430179399e43b09676a4fcda9",
-        "bytes": 2611
+        "sha256": "sha256:4ffc7649265ec381727bc808910e3431487e8ded0c131c519a8bafeda197c8cc",
+        "bytes": 2920
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/blazes-and-fortresses.md",
         "sha256": "sha256:2ecf918488c8bb435044ec3614105532ba2bc493f4406e90321c3090958e3e60",
         "bytes": 8399
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/block-physics-and-building.md",
+        "sha256": "sha256:922b5b1cfb749d0356849ad3a2e7ffae5b4813fc7178b662696367b594828d61",
+        "bytes": 4874
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/boats.md",
@@ -2110,18 +2293,23 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/crafting-and-smelting.md",
-        "sha256": "sha256:99740d6a26f8c2b035ee67da11f9e9ab68a9e270526dc5dfc652c1be25d366d5",
-        "bytes": 3319
+        "sha256": "sha256:5900642e5141387be222751d97ebe77e03240f229146cf2196f1d9a58c573941",
+        "bytes": 3726
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/crop-farming.md",
-        "sha256": "sha256:0319f88ee62ae8900779725b73651f98d1eb19c11999920f0188a913e6c8bd07",
-        "bytes": 5180
+        "sha256": "sha256:95300e500d4ccec2d76b30da4c208d53e430bcda90eb5b212eccdf2027581408",
+        "bytes": 5589
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/day-night-and-weather.md",
+        "sha256": "sha256:8ff8776760cfac6f4143c548051976c0fa7de730ef8474de01a0e7b3e2551842",
+        "bytes": 3730
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/early-survival-and-resources.md",
-        "sha256": "sha256:1ad17273f5025ba7397de2de7d482a4b4e9dcfb010972b249ba44e96a8668d4c",
-        "bytes": 3998
+        "sha256": "sha256:057b09ed8712274f730e3739f45d8af06430bd7d48b524a98fde27814701c8ec",
+        "bytes": 4506
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/elytra-flight.md",
@@ -2132,6 +2320,11 @@
         "path": "knowledge/minecraft-java-1.20.1/enchanting-and-repair.md",
         "sha256": "sha256:36fdff271fabaffc02af88e727b968366e950b226f0cd8e748576f7bc8b3008d",
         "bytes": 3818
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/enchantments-catalog.md",
+        "sha256": "sha256:0022cb60452cde9062155912de601f692e4647393ab852d1c307e0e2f18f2f74",
+        "bytes": 5682
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/end-exit-and-recovery.md",
@@ -2165,8 +2358,8 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/food-and-hunger-values.md",
-        "sha256": "sha256:9fdc15903601b7eec6d448faac3c4790c03aa54357cfdee0066adbf814794557",
-        "bytes": 2942
+        "sha256": "sha256:62571a1e556e2633672f5adcc05da1e9fd911ca3281de0f6787c2948bdf2f7dc",
+        "bytes": 7296
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/free-the-end.md",
@@ -2180,13 +2373,23 @@
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/inventory-and-stacks.md",
-        "sha256": "sha256:a018109f5d2893ad3667064681794bd3ebdba38c371cadbc71077a495010dd0d",
-        "bytes": 3438
+        "sha256": "sha256:25fcf9a93841fbb9653b582e2c95cb6962e9ce331350d10ffb48dad0dfeaefb7",
+        "bytes": 4299
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/lava-generation-and-mechanics.md",
+        "sha256": "sha256:aeb35be4abcd6bbd66e13237bd6b2d4d75a94607d5b6b3dd3f896d18a4497a36",
+        "bytes": 5844
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/lighting-and-mob-proofing.md",
+        "sha256": "sha256:9f081820a3a35a33ef74d4cf06aaf107b075cd14d6c14db004fa6e6a9351b716",
+        "bytes": 4391
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/mining-and-drops.md",
-        "sha256": "sha256:8b47225e5e74c21f4a1cbf933b626f5848d7084dc89a8f643f5b3f4ade17911b",
-        "bytes": 5932
+        "sha256": "sha256:debf7f9efae12b42e31ebbb7bff98774d02e5b1ee3a92667fedaa909e7ee89e0",
+        "bytes": 6552
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/nether-exploration.md",
@@ -2199,14 +2402,34 @@
         "bytes": 10577
       },
       {
+        "path": "knowledge/minecraft-java-1.20.1/netherite-and-smithing.md",
+        "sha256": "sha256:ed1d61272cd132cc4db50be9c7db1a0e8af953bd57777dfe618cadc6675a7bdc",
+        "bytes": 4224
+      },
+      {
         "path": "knowledge/minecraft-java-1.20.1/obsidian-and-portal-building.md",
-        "sha256": "sha256:881ec576fcd84e2ceb7d90cde1ad85c56bd1154915e8de8b4e27707c18d57638",
-        "bytes": 4512
+        "sha256": "sha256:c1dd20c88b9b7aaaeb58e298b2c42ddf85f4677f4f0ccace82b8aeb1b83c2d3e",
+        "bytes": 4907
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/ore-distribution-and-search.md",
-        "sha256": "sha256:e3accabed0f8c9d32f99f6e7a80af2ebb6386d98e3e8581f045538ca095c582c",
-        "bytes": 6033
+        "sha256": "sha256:17c8213840f00801d581090b9aedb5216d55be3dc3b26392c75828bc13c72f42",
+        "bytes": 6502
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/overworld-biomes-mobs-and-food.md",
+        "sha256": "sha256:3bf5c7374e8a162532f45384bf3fc3b5c157e537c7f4549d60745fe6c55e02dd",
+        "bytes": 10205
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/overworld-hostile-mobs.md",
+        "sha256": "sha256:ceadca025f458ead0353157b43cc556c2a21736746718e1ab8d50644a2a4ec4f",
+        "bytes": 5264
+      },
+      {
+        "path": "knowledge/minecraft-java-1.20.1/overworld-structures.md",
+        "sha256": "sha256:327c7f545ee0464975d6aadaec4ac857366e1da694c203ebe6b6214ae6a365c4",
+        "bytes": 4969
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/portals-and-dimensions.md",
@@ -2239,14 +2462,19 @@
         "bytes": 3903
       },
       {
+        "path": "knowledge/minecraft-java-1.20.1/utility-blocks-and-containers.md",
+        "sha256": "sha256:c654567010df290e76e228d9bb26e34e31a5465dd3d7f37f232fdd88f48ceae6",
+        "bytes": 5636
+      },
+      {
         "path": "knowledge/minecraft-java-1.20.1/villagers-and-trading.md",
         "sha256": "sha256:c30bd195b70c730f6119563de9d6a9c557fb0ed899b226567e21ae9bb11aa17d",
         "bytes": 3567
       },
       {
         "path": "knowledge/minecraft-java-1.20.1/water-and-fluids.md",
-        "sha256": "sha256:ee721f04b1dbf96719aa971dd0e6bb9a11702349015a0e5b34fa87300e4c3851",
-        "bytes": 7473
+        "sha256": "sha256:d578e231e0b9d12d72224c65d482d7ceaa052efa1db067356ccf908150d01674",
+        "bytes": 7773
       },
       {
         "path": "skills/base/activate-portal.skill.json",
@@ -2275,8 +2503,8 @@
       },
       {
         "path": "skills/base/build-apply-batch.skill.json",
-        "sha256": "sha256:6349556834a61afe8483a39aa63fa693351ff8004d2bbfc6886a44672cddee69",
-        "bytes": 1453
+        "sha256": "sha256:639eb70f885ada9bbf6564f0e8f8b6b83f4116f57de124d63f39a31283a55153",
+        "bytes": 1808
       },
       {
         "path": "skills/base/chat-send.skill.json",
@@ -2300,8 +2528,8 @@
       },
       {
         "path": "skills/base/dismount.skill.json",
-        "sha256": "sha256:b8ddfc23031fdc2cab80ed066302fc691866955cb1d5ec91b818ca646ef7b4e4",
-        "bytes": 980
+        "sha256": "sha256:babb1b1b6af7e77b23f9b863fe7a9f986e8972094bba769ef8f0d5796c666e56",
+        "bytes": 1087
       },
       {
         "path": "skills/base/drive-vehicle.skill.json",
@@ -2315,8 +2543,8 @@
       },
       {
         "path": "skills/base/engage-entity.skill.json",
-        "sha256": "sha256:38e874953f2ca85c63da536790c7441c0274e3f6051cc362694c3969bfe0e968",
-        "bytes": 1741
+        "sha256": "sha256:e89453550b7f6f1bf7f9a93be4fff386555c4261a86971ae2d1fd66f23980066",
+        "bytes": 1936
       },
       {
         "path": "skills/base/entity-observe.skill.json",
@@ -2330,8 +2558,8 @@
       },
       {
         "path": "skills/base/excavate.skill.json",
-        "sha256": "sha256:6f5dc50154806111324ec277f949f91687f6c5a213927ef2b261e4b36dc252b3",
-        "bytes": 1496
+        "sha256": "sha256:a7b5fbd3c7ff973849bdaef3537e83def5d8aa698d5e437bb391e41aaf509c00",
+        "bytes": 1764
       },
       {
         "path": "skills/base/explore-toward.skill.json",
@@ -2350,8 +2578,8 @@
       },
       {
         "path": "skills/base/furnace.skill.json",
-        "sha256": "sha256:8047f0523bc7d1e46f7f20fcb45a70d6cb485148adf7e50b9e0b3c151f46ad10",
-        "bytes": 1168
+        "sha256": "sha256:e1fd6eacfb9fad4e1f8c293b40bd9117484dede73fb231dbfced29a6fe91fd37",
+        "bytes": 1341
       },
       {
         "path": "skills/base/gather.skill.json",
@@ -2385,8 +2613,8 @@
       },
       {
         "path": "skills/base/look.skill.json",
-        "sha256": "sha256:c9791c598e1dc9b1bdaed914252619e9b3bd143e7f74f20e1fc8e5d6adc05a03",
-        "bytes": 999
+        "sha256": "sha256:d1d0337d17c6a063698fda1fc814077e24795ff1f96302dce4eb22800e056821",
+        "bytes": 1109
       },
       {
         "path": "skills/base/merge.skill.json",
@@ -2415,8 +2643,13 @@
       },
       {
         "path": "skills/base/place-torch.skill.json",
-        "sha256": "sha256:b4f71b0d72950058a805cf2eaa7fc0fb42ee79a7cc0c0fb8fde5864de660497a",
-        "bytes": 1265
+        "sha256": "sha256:a0fb669026312e091db1bd6287c9b046287d7630e04348d5f5fc14e4b00cdfc7",
+        "bytes": 1166
+      },
+      {
+        "path": "skills/base/place-vehicle.skill.json",
+        "sha256": "sha256:eb2cebbe54d06f08c30fc59e3ffcfba6866a6c5b29d855c2ee40a5cdf80b205e",
+        "bytes": 1109
       },
       {
         "path": "skills/base/plant.skill.json",
@@ -2450,8 +2683,8 @@
       },
       {
         "path": "skills/base/shield-guard.skill.json",
-        "sha256": "sha256:fa3079995d3c89e0178480c53e93143208593e610b95e7b0d9e226fe1100ede4",
-        "bytes": 1404
+        "sha256": "sha256:f25b947a4943fa6fee7b654297fe455e1da7c6baabf25abc472fccf745100b33",
+        "bytes": 1423
       },
       {
         "path": "skills/base/shoot-entity.skill.json",
@@ -2465,8 +2698,8 @@
       },
       {
         "path": "skills/base/spatial-query.skill.json",
-        "sha256": "sha256:7a7dd60c071c4175da662a2e96bc63b6000de2402af03933ded199d07d01ca6e",
-        "bytes": 1436
+        "sha256": "sha256:3e1f5992618cc7687327999c2593da9359e516e975346f1681b243aeac574d65",
+        "bytes": 1181
       },
       {
         "path": "skills/base/swim.skill.json",
@@ -2505,8 +2738,8 @@
       },
       {
         "path": "skills/base/use-item.skill.json",
-        "sha256": "sha256:67bb9eaf2a8b534e3d0ce5c738f555c27700e2062abb73511b99b8b0b0ee833c",
-        "bytes": 1358
+        "sha256": "sha256:a6d73485babbcd95219ee6260229232b388de3b068f758268582e2908276f70a",
+        "bytes": 1295
       },
       {
         "path": "skills/base/walk-waypoints.skill.json",

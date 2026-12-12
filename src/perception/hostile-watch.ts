@@ -12,7 +12,7 @@
  */
 
 import { compassLabelFromBearing } from "./sound.ts";
-import type { MinecraftObservationSnapshot } from "./snapshot.ts";
+import { CONDITIONAL_NEUTRAL_MOBS, type MinecraftObservationSnapshot } from "./snapshot.ts";
 
 export const MIN_STOP_ON_HOSTILE_DISTANCE = 2;
 export const MAX_STOP_ON_HOSTILE_DISTANCE = 16;
@@ -20,6 +20,10 @@ export const MAX_STOP_ON_HOSTILE_DISTANCE = 16;
 const HOSTILE_CLOSING_DELTA_BLOCKS = 0.75;
 const HOSTILE_EXIT_HYSTERESIS_BLOCKS = 2;
 const HOSTILE_IMMINENT_MELEE_BLOCKS = 4;
+/** A conditional neutral must move this far toward the player on its own. */
+const CONDITIONAL_NEUTRAL_APPROACH_BLOCKS = 0.35;
+/** Two consecutive self-driven approach frames prove an active charge. */
+const CONDITIONAL_NEUTRAL_APPROACH_FRAMES = 2;
 
 export interface ObservedHostileStopFact {
   readonly entityId: string;
@@ -40,6 +44,11 @@ interface SnapshotHostileEntity {
   readonly distance: number;
   readonly position: { readonly x: number; readonly y: number; readonly z: number } | null;
   readonly hasBarrier: boolean;
+  /** True for mobs that are only hostile after provocation. */
+  readonly conditionalNeutral: boolean;
+  /** Direct metadata state; null means the transport exposed no evidence. */
+  readonly hostility: "provoked" | "unprovoked" | null;
+  readonly aggressive: boolean | null;
 }
 
 export function validateStopOnHostileDistance(value: unknown, field = "stopOnHostileDistance"): number | undefined {
@@ -77,6 +86,10 @@ function readSelfFeet(
   return null;
 }
 
+function normalizeEntityName(name: string): string {
+  return name.trim().toLowerCase().replace(/^minecraft:/, "");
+}
+
 function readObservedHostiles(snapshot: MinecraftObservationSnapshot): readonly SnapshotHostileEntity[] {
   const byId = new Map<
     string,
@@ -87,6 +100,8 @@ function readObservedHostiles(snapshot: MinecraftObservationSnapshot): readonly 
       distance?: number;
       position?: { readonly x: number; readonly y: number; readonly z: number };
       hasBarrier?: boolean;
+      hostility?: "provoked" | "unprovoked";
+      aggressive?: boolean;
     }
   >();
   for (const obs of snapshot.observations) {
@@ -109,6 +124,14 @@ function readObservedHostiles(snapshot: MinecraftObservationSnapshot): readonly 
       record.distance = obs.value.value;
     } else if (propName === "entity.barrier" && obs.value?.type === "json") {
       record.hasBarrier = true;
+    } else if (propName === "entity.aggressive" && obs.value?.type === "boolean") {
+      record.aggressive = obs.value.value;
+    } else if (
+      propName === "entity.hostility" &&
+      (obs.value?.type === "enum" || obs.value?.type === "string") &&
+      (obs.value.value === "provoked" || obs.value.value === "unprovoked")
+    ) {
+      record.hostility = obs.value.value;
     } else if (propName === "entity.position" && obs.value?.type === "json") {
       const raw = obs.value.value;
       if (
@@ -125,6 +148,9 @@ function readObservedHostiles(snapshot: MinecraftObservationSnapshot): readonly 
   }
   const hostiles: SnapshotHostileEntity[] = [];
   for (const [entityId, record] of byId.entries()) {
+    // Passive-type conditional neutrals (wolf, bee, llama, ...) are not
+    // promoted here: the live false-positive baseline is the hostile-typed
+    // enderman/zombified_piglin pair. This keeps the existing inclusion set.
     const isHostile = record.type === "hostile" || record.category === "Hostile mobs";
     if (!isHostile || record.distance === undefined || !Number.isFinite(record.distance)) continue;
     hostiles.push({
@@ -133,6 +159,10 @@ function readObservedHostiles(snapshot: MinecraftObservationSnapshot): readonly 
       distance: record.distance,
       position: record.position ?? null,
       hasBarrier: record.hasBarrier === true,
+      conditionalNeutral: record.name !== undefined &&
+        CONDITIONAL_NEUTRAL_MOBS.has(normalizeEntityName(record.name)),
+      hostility: record.hostility ?? null,
+      aggressive: record.aggressive ?? null,
     });
   }
   hostiles.sort((left, right) => left.distance - right.distance || left.entityId.localeCompare(right.entityId));
@@ -166,15 +196,42 @@ export function createHostileApproachWatch(
   const validated = validateStopOnHostileDistance(maxDistance);
   if (validated === undefined) return null;
   const baselineById = new Map<string, number>();
+  /** Previous observed entity positions, used to separate self-driven approach. */
+  const previousPositions = new Map<string, { readonly x: number; readonly y: number; readonly z: number }>();
+  /** Consecutive frames where the mob itself moved toward the player. */
+  const approachFrames = new Map<string, number>();
+  let previousSelfFeet: { readonly x: number; readonly y: number; readonly z: number } | null = null;
   if (initialSnapshot !== null) {
     for (const hostile of readObservedHostiles(initialSnapshot)) {
+      if (hostile.position !== null) previousPositions.set(hostile.entityId, hostile.position);
       if (!hostile.hasBarrier && hostile.distance <= validated) {
         baselineById.set(hostile.entityId, hostile.distance);
       }
     }
+    previousSelfFeet = readSelfFeet(initialSnapshot);
   }
   const imminentThreshold = Math.min(validated, HOSTILE_IMMINENT_MELEE_BLOCKS);
   const exitThreshold = validated + HOSTILE_EXIT_HYSTERESIS_BLOCKS;
+
+  /** Mob self-motion projected onto the line to the player; ignores player walking. */
+  const selfDrivenApproach = (
+    hostile: SnapshotHostileEntity
+  ): number => {
+    if (hostile.position === null || previousSelfFeet === null) return 0;
+    const previous = previousPositions.get(hostile.entityId);
+    if (previous === undefined) return 0;
+    const towardX = previousSelfFeet.x - previous.x;
+    const towardY = previousSelfFeet.y - previous.y;
+    const towardZ = previousSelfFeet.z - previous.z;
+    const length = Math.hypot(towardX, towardY, towardZ);
+    if (length < 0.5) return 0;
+    return (
+      ((hostile.position.x - previous.x) * towardX +
+        (hostile.position.y - previous.y) * towardY +
+        (hostile.position.z - previous.z) * towardZ) /
+      length
+    );
+  };
 
   return Object.freeze({
     maxDistance: validated,
@@ -186,6 +243,7 @@ export function createHostileApproachWatch(
         seenIds.add(hostile.entityId);
         if (hostile.hasBarrier || hostile.distance > exitThreshold) {
           baselineById.delete(hostile.entityId);
+          approachFrames.delete(hostile.entityId);
         }
       }
       for (const trackedId of [...baselineById.keys()]) {
@@ -193,24 +251,59 @@ export function createHostileApproachWatch(
           baselineById.delete(trackedId);
         }
       }
+      for (const trackedId of [...previousPositions.keys()]) {
+        if (!seenIds.has(trackedId)) {
+          previousPositions.delete(trackedId);
+          approachFrames.delete(trackedId);
+        }
+      }
       const selfFeet = readSelfFeet(snapshot);
+      for (const hostile of hostiles) {
+        if (!hostile.conditionalNeutral) continue;
+        const approach = selfDrivenApproach(hostile);
+        if (hostile.hasBarrier || hostile.distance > exitThreshold || approach < CONDITIONAL_NEUTRAL_APPROACH_BLOCKS) {
+          approachFrames.delete(hostile.entityId);
+        } else {
+          approachFrames.set(hostile.entityId, (approachFrames.get(hostile.entityId) ?? 0) + 1);
+        }
+      }
+      let stop: ObservedHostileStopFact | null = null;
       for (const hostile of hostiles) {
         if (hostile.hasBarrier || hostile.distance > validated) continue;
         const baseline = baselineById.get(hostile.entityId);
         const newlyEntered = baseline === undefined;
         const activelyClosing = baseline !== undefined && hostile.distance <= baseline - HOSTILE_CLOSING_DELTA_BLOCKS;
         const imminentMelee = hostile.distance <= imminentThreshold;
-        if (newlyEntered || activelyClosing || imminentMelee) {
-          return Object.freeze({
-            entityId: hostile.entityId,
-            name: hostile.name,
-            distance: hostile.distance,
-            position: hostile.position === null ? null : Object.freeze({ ...hostile.position }),
-            summary: formatHostileSummary(hostile, selfFeet),
-          });
+        let triggers: boolean;
+        if (!hostile.conditionalNeutral) {
+          // True hostiles keep the exact existing alert behavior.
+          triggers = newlyEntered || activelyClosing || imminentMelee;
+        } else {
+          const provoked = hostile.hostility === "provoked" || hostile.aggressive === true;
+          const unprovoked = !provoked &&
+            (hostile.hostility === "unprovoked" || hostile.aggressive === false);
+          triggers = provoked
+            ? true
+            : unprovoked
+              ? (approachFrames.get(hostile.entityId) ?? 0) >= CONDITIONAL_NEUTRAL_APPROACH_FRAMES
+              // No aggression evidence: stay conservative and keep the old rule.
+              : newlyEntered || activelyClosing || imminentMelee;
         }
+        if (!triggers) continue;
+        stop = Object.freeze({
+          entityId: hostile.entityId,
+          name: hostile.name,
+          distance: hostile.distance,
+          position: hostile.position === null ? null : Object.freeze({ ...hostile.position }),
+          summary: formatHostileSummary(hostile, selfFeet),
+        });
+        break;
       }
-      return null;
+      for (const hostile of hostiles) {
+        if (hostile.position !== null) previousPositions.set(hostile.entityId, hostile.position);
+      }
+      if (selfFeet !== null) previousSelfFeet = selfFeet;
+      return stop;
     },
   });
 }

@@ -67,6 +67,7 @@ export interface BlueprintDesignDomainSpec {
   readonly nonSupportingLabels?: readonly string[];
   readonly fluidLabels?: readonly string[];
   readonly toleratedEmptyLabels?: readonly string[];
+  readonly placementGeometryFailureReasons?: readonly string[];
   readonly inPlaceTransformations?: readonly BlueprintInPlaceTransformation[];
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
   readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
@@ -127,6 +128,21 @@ const DYE_COLORS = [
   "lime", "green", "cyan", "light_blue", "blue", "purple", "magenta", "pink",
 ];
 
+const DYE_COLOR_SET: ReadonlySet<string> = new Set(DYE_COLORS);
+const DYED_BLOCK_SUFFIXES = ["_carpet", "_bed", "_wool", "_wall_banner", "_banner", "_shulker_box"] as const;
+const DYED_BLOCK_EXEMPTIONS: ReadonlySet<string> = new Set(["moss_carpet"]);
+
+function invalidDyedBlockPrefix(label: string): string | undefined {
+  if (DYED_BLOCK_EXEMPTIONS.has(label)) return undefined;
+  for (const suffix of DYED_BLOCK_SUFFIXES) {
+    if (!label.endsWith(suffix)) continue;
+    const prefix = label.slice(0, -suffix.length);
+    if (!DYE_COLOR_SET.has(prefix)) return suffix;
+    return undefined;
+  }
+  return undefined;
+}
+
 const WOOD_FAMILIES = [
   "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo", "crimson", "warped",
 ];
@@ -179,6 +195,11 @@ const WALK_PASSABLE_BLOCKS: ReadonlySet<string> = new Set([
 ]);
 const CARDINAL_DIRECTIONS = [[-1, 0], [1, 0], [0, -1], [0, 1]] as const;
 const STAIR_OR_SLAB = /_(stairs|slab)$/;
+const UNPLACEABLE_TRANSIENT_BLOCKS: ReadonlySet<string> = new Set([
+  "fire",
+  "soul_fire",
+]);
+const PORTAL_TITLE_PATTERN = /portal|传送门|下界门|地狱门/i;
 
 function keyOf(x: number, y: number, z: number): string {
   return `${x},${y},${z}`;
@@ -240,12 +261,8 @@ function validateWalkableAccess(
     if (supportsWalking(block)) observedFooting.add(key);
   }
   const canCheckThresholds = siteBounds !== undefined && observedFooting.size > 0;
-  let lowestPlannedFootY = Infinity;
   for (const [key, block] of plannedByKey) {
     occupancy.set(key, block);
-    if (inside(block) && supportsWalking(block) && !CULTIVATION_SUBSTRATES.has(block.expect)) {
-      lowestPlannedFootY = Math.min(lowestPlannedFootY, block.y);
-    }
   }
   const blockAt = (x: number, y: number, z: number) => occupancy.get(keyOf(x, y, z));
   const obsidianAt = (x: number, y: number, z: number) => blockAt(x, y, z)?.expect === "obsidian";
@@ -256,6 +273,7 @@ function validateWalkableAccess(
   const addPortalBase = (x: number, y: number, z: number) => {
     portalBases.set(keyOf(x, y, z), { x, y, z });
   };
+  let lowestPlannedFootY = Infinity;
   for (const [footKey, bottom] of occupancy) {
     const { x, y: footY, z } = bottom;
     const y = footY + 1;
@@ -263,6 +281,9 @@ function validateWalkableAccess(
     if ((inside(stance) || (inside(stance, 1) && observedFooting.has(footKey))) && supportsWalking(bottom) &&
         isWalkPassable(blockAt(x, y, z)) && isWalkPassable(blockAt(x, y + 1, z))) {
       stances.set(keyOf(x, y, z), stance);
+      if (inside(bottom) && plannedByKey.has(footKey) && !CULTIVATION_SUBSTRATES.has(bottom.expect)) {
+        lowestPlannedFootY = Math.min(lowestPlannedFootY, footY);
+      }
     }
     if (bottom.expect !== "obsidian" || !canCheckThresholds) continue;
     if (blockAt(x, y, z)?.expect === "nether_portal") addPortalBase(x, y, z);
@@ -414,6 +435,511 @@ function validateWalkableAccess(
   return issues;
 }
 
+function validateBuildingEnvelope(
+  plannedByKey: ReadonlyMap<string, SpatialBlueprintCell>,
+  lowerDoors: readonly SpatialBlueprintCell[],
+): BlueprintDesignValidationIssue[] {
+  const issues: BlueprintDesignValidationIssue[] = [];
+
+  // 1. Check that lower doors are not blocked immediately along their passage axis.
+  const doorBlocker = (x: number, y: number, z: number): { cell: SpatialCellCoord; blocker: string } | undefined => {
+    const upper = plannedByKey.get(keyOf(x, y + 1, z));
+    if (upper !== undefined && !isWalkPassable(upper)) {
+      return { cell: { x, y: y + 1, z }, blocker: upper.expect };
+    }
+    const lower = plannedByKey.get(keyOf(x, y, z));
+    if (lower !== undefined && !isWalkPassable(lower) && !STAIR_OR_SLAB.test(lower.expect)) {
+      return { cell: { x, y, z }, blocker: lower.expect };
+    }
+    return undefined;
+  };
+  for (const { x, y, z, expect, properties } of lowerDoors) {
+    const facing = properties?.facing;
+    let blocked: { cell: SpatialCellCoord; blocker: string } | undefined;
+    if (facing === "north" || facing === "south") {
+      blocked = doorBlocker(x, y, z - 1) ?? doorBlocker(x, y, z + 1);
+    } else if (facing === "east" || facing === "west") {
+      blocked = doorBlocker(x - 1, y, z) ?? doorBlocker(x + 1, y, z);
+    } else {
+      const xBlocked = doorBlocker(x - 1, y, z) ?? doorBlocker(x + 1, y, z);
+      const zBlocked = doorBlocker(x, y, z - 1) ?? doorBlocker(x, y, z + 1);
+      if (xBlocked !== undefined && zBlocked !== undefined) blocked = xBlocked;
+    }
+    if (blocked !== undefined) {
+      const { cell, blocker } = blocked;
+      issues.push({
+        code: "door_passage_blocked",
+        severity: "error",
+        cell,
+        message: `Door "${expect}" at (${x},${y},${z}) is blocked along its passage by planned "${blocker}" at (${cell.x},${cell.y},${cell.z}). Keep 1x2 walkable clearance immediately outside and inside every doorway.`,
+      });
+    }
+  }
+
+  const isNonSubgradeSolid = (cell: SpatialBlueprintCell | undefined): boolean =>
+    cell !== undefined &&
+    cell.role !== "subgrade" &&
+    !NON_SUPPORTING_BLOCKS.has(cell.expect) &&
+    !CULTIVATION_SUBSTRATES.has(cell.expect);
+
+  const isBuildingWallBlock = (cell: SpatialBlueprintCell | undefined): boolean =>
+    isNonSubgradeSolid(cell) &&
+    !TOLERATED_EMPTY_FIXTURE_BLOCKS.has(cell!.expect) &&
+    !STAIR_OR_SLAB.test(cell!.expect) &&
+    !cell!.expect.endsWith("_door") &&
+    !cell!.expect.endsWith("_fence_gate") &&
+    !cell!.expect.endsWith("_trapdoor") &&
+    !cell!.expect.endsWith("_fence") &&
+    !cell!.expect.endsWith("_wall");
+
+  const wallCountByY = new Map<number, number>();
+  let wallCellCount = 0;
+  let wMinX = Infinity, wMaxX = -Infinity;
+  let wMinY = Infinity, wMaxY = -Infinity;
+  let wMinZ = Infinity, wMaxZ = -Infinity;
+  for (const cell of plannedByKey.values()) {
+    if (!isBuildingWallBlock(cell)) continue;
+    wallCellCount += 1;
+    wallCountByY.set(cell.y, (wallCountByY.get(cell.y) ?? 0) + 1);
+    wMinX = Math.min(wMinX, cell.x);
+    wMaxX = Math.max(wMaxX, cell.x);
+    wMinY = Math.min(wMinY, cell.y);
+    wMaxY = Math.max(wMaxY, cell.y);
+    wMinZ = Math.min(wMinZ, cell.z);
+    wMaxZ = Math.max(wMaxZ, cell.z);
+  }
+  if (wallCellCount < 8 || wMaxX - wMinX < 3 || wMaxZ - wMinZ < 3 || wMaxY - wMinY < 1) {
+    return issues;
+  }
+
+  const ox = wMinX - 1;
+  const oz = wMinZ - 1;
+  const width = wMaxX - wMinX + 3;
+  const depth = wMaxZ - wMinZ + 3;
+  const idxOf = (x: number, z: number) => (x - ox) + (z - oz) * width;
+  const floodExterior = (isBlocked: (x: number, z: number) => boolean): Uint8Array => {
+    const visited = new Uint8Array(width * depth);
+    const queueX: number[] = [ox];
+    const queueZ: number[] = [oz];
+    visited[0] = 1;
+    for (let head = 0; head < queueX.length; head += 1) {
+      const cx = queueX[head];
+      const cz = queueZ[head];
+      for (const [dx, dz] of CARDINAL_DIRECTIONS) {
+        const nx = cx + dx;
+        const nz = cz + dz;
+        if (nx < ox || nx >= ox + width || nz < oz || nz >= oz + depth) continue;
+        const nIdx = idxOf(nx, nz);
+        if (visited[nIdx] === 1 || isBlocked(nx, nz)) continue;
+        visited[nIdx] = 1;
+        queueX.push(nx);
+        queueZ.push(nz);
+      }
+    }
+    return visited;
+  };
+
+  const wallAt = (x: number, y: number, z: number) => isBuildingWallBlock(plannedByKey.get(keyOf(x, y, z)));
+
+  // 2. Locate enclosed hollow rooms (walls >= 2 courses tall enclosing >= 4 interior columns).
+  const enclosedByY = new Map<number, Set<number>>();
+  const groundRooms: { y: number; cols: { x: number; z: number }[] }[] = [];
+  for (let y = wMinY; y <= wMaxY - 1; y += 1) {
+    if ((wallCountByY.get(y) ?? 0) < 4 || (wallCountByY.get(y + 1) ?? 0) < 4) continue;
+    const isWallJamb = (x: number, z: number) =>
+      wallAt(x, y + 1, z) && (wallAt(x, y, z) || wallAt(x, y + 2, z));
+    const isDoorwayOpening = (x: number, z: number): boolean => {
+      if (wallAt(x, y, z) || wallAt(x, y + 1, z)) return false;
+      if ((isWallJamb(x - 1, z) && isWallJamb(x + 1, z)) || (isWallJamb(x, z - 1) && isWallJamb(x, z + 1))) {
+        return true;
+      }
+      // Support 2-wide doorways under a lintel on an exterior wall line.
+      if (!wallAt(x, y + 2, z)) return false;
+      const openPerpZ = !wallAt(x, y + 2, z - 1) || !wallAt(x, y + 2, z + 1);
+      if (openPerpZ && (
+        (isWallJamb(x - 1, z) && wallAt(x + 1, y + 2, z) && isWallJamb(x + 2, z)) ||
+        (isWallJamb(x + 1, z) && wallAt(x - 1, y + 2, z) && isWallJamb(x - 2, z))
+      )) return true;
+      const openPerpX = !wallAt(x - 1, y + 2, z) || !wallAt(x + 1, y + 2, z);
+      return openPerpX && (
+        (isWallJamb(x, z - 1) && wallAt(x, y + 2, z + 1) && isWallJamb(x, z + 2)) ||
+        (isWallJamb(x, z + 1) && wallAt(x, y + 2, z - 1) && isWallJamb(x, z - 2))
+      );
+    };
+    const isShellColumn = (x: number, z: number): boolean => {
+      if (x < wMinX || x > wMaxX || z < wMinZ || z > wMaxZ) return false;
+      if (wallAt(x, y + 1, z)) return true;
+      if (wallAt(x, y, z) && wallAt(x, y + 2, z)) return true;
+      const lower = plannedByKey.get(keyOf(x, y, z));
+      if (lower?.expect.endsWith("_door") || lower?.expect.endsWith("_fence_gate")) return true;
+      return isDoorwayOpening(x, z);
+    };
+
+    const exterior = floodExterior(isShellColumn);
+    const enclosed = new Set<number>();
+    const prevEnclosed = enclosedByY.get(y - 1);
+    const groundCols: { x: number; z: number }[] = [];
+    for (let z = wMinZ; z <= wMaxZ; z += 1) {
+      for (let x = wMinX; x <= wMaxX; x += 1) {
+        const idx = idxOf(x, z);
+        if (exterior[idx] === 1 || isShellColumn(x, z) || wallAt(x, y, z)) continue;
+        enclosed.add(idx);
+        if (!prevEnclosed?.has(idx)) groundCols.push({ x, z });
+      }
+    }
+    if (enclosed.size > 0) enclosedByY.set(y, enclosed);
+    if (groundCols.length >= 4) {
+      // Skip upper headroom slices above an open-front ground floor that already sits on a planned solid floor.
+      const isUpperHeadroomSlice = [2, 3].some((depthOffset) =>
+        groundCols.every(({ x, z }) => {
+          for (let dy = 1; dy < depthOffset; dy += 1) {
+            const cell = plannedByKey.get(keyOf(x, y - dy, z));
+            if (wallAt(x, y - dy, z)) return false;
+            if (cell !== undefined && !isWalkPassable(cell) && !TOLERATED_EMPTY_FIXTURE_BLOCKS.has(cell.expect)) {
+              return false;
+            }
+          }
+          return isNonSubgradeSolid(plannedByKey.get(keyOf(x, y - depthOffset, z)));
+        }),
+      );
+      if (!isUpperHeadroomSlice) groundRooms.push({ y, cols: groundCols });
+    }
+  }
+
+  // 3. Detect solid-filled building volumes when no hollow enclosed room exists.
+  if (groundRooms.length === 0) {
+    const isEnclosingNeighbor = (x: number, y: number, z: number) => {
+      const cell = plannedByKey.get(keyOf(x, y, z));
+      if (isNonSubgradeSolid(cell) || cell?.expect.endsWith("_door") === true) return true;
+      return cell !== undefined && (cell.expect === "empty" || TOLERATED_EMPTY_FIXTURE_BLOCKS.has(cell.expect)) && (
+        (wallAt(x - 1, y, z) && wallAt(x + 1, y, z)) ||
+        (wallAt(x, y, z - 1) && wallAt(x, y, z + 1))
+      );
+    };
+    const strictSolidByY = new Map<number, Set<number>>();
+    for (let y = wMinY; y <= wMaxY; y += 1) {
+      if ((wallCountByY.get(y) ?? 0) < 9) continue;
+      const layer = new Set<number>();
+      for (let z = wMinZ + 1; z <= wMaxZ - 1; z += 1) {
+        for (let x = wMinX + 1; x <= wMaxX - 1; x += 1) {
+          if (
+            wallAt(x, y, z) &&
+            isEnclosingNeighbor(x - 1, y, z) &&
+            isEnclosingNeighbor(x + 1, y, z) &&
+            isEnclosingNeighbor(x, y, z - 1) &&
+            isEnclosingNeighbor(x, y, z + 1)
+          ) {
+            layer.add(idxOf(x, z));
+          }
+        }
+      }
+      if (layer.size >= 4) strictSolidByY.set(y, layer);
+    }
+
+    // Find non-tapering vertical pairs (y, y+1) that share a >= 2x2 solid interior core.
+    const solidCorePairs: { y: number; cols: SpatialCellCoord[]; has3x3: boolean }[] = [];
+    for (let y = wMinY; y <= wMaxY - 1; y += 1) {
+      const lower = strictSolidByY.get(y);
+      const upper = strictSolidByY.get(y + 1);
+      if (lower === undefined || upper === undefined) continue;
+      // Exclude tapered pitched/gable roof caps whose interior shrinks sharply per layer.
+      if (upper.size * 5 < lower.size * 4) continue;
+      const inCore = (x: number, z: number) => {
+        if (x < wMinX + 1 || x > wMaxX - 1 || z < wMinZ + 1 || z > wMaxZ - 1) return false;
+        const idx = idxOf(x, z);
+        return lower.has(idx) && upper.has(idx) && plannedByKey.get(keyOf(x, y + 2, z))?.expect !== "farmland";
+      };
+      const sharedCols: SpatialCellCoord[] = [];
+      let has2x2 = false;
+      let has3x3 = false;
+      for (let z = wMinZ + 1; z <= wMaxZ - 1; z += 1) {
+        for (let x = wMinX + 1; x <= wMaxX - 1; x += 1) {
+          if (!inCore(x, z)) continue;
+          sharedCols.push({ x, y, z });
+          if (!inCore(x + 1, z) || !inCore(x, z + 1) || !inCore(x + 1, z + 1)) continue;
+          has2x2 = true;
+          if (
+            inCore(x + 2, z) && inCore(x + 2, z + 1) &&
+            inCore(x, z + 2) && inCore(x + 1, z + 2) && inCore(x + 2, z + 2)
+          ) {
+            has3x3 = true;
+          }
+        }
+      }
+      if (has2x2) solidCorePairs.push({ y, cols: sharedCols, has3x3 });
+    }
+
+    if (solidCorePairs.length > 0) {
+      const largePair = solidCorePairs.find((pair) => pair.has3x3);
+      const minSolidY = solidCorePairs[0].y;
+      const maxSolidY = solidCorePairs[solidCorePairs.length - 1].y + 1;
+      let hasBuildingIndicator = lowerDoors.length > 0;
+      if (!hasBuildingIndicator && largePair === undefined) {
+        for (const cell of plannedByKey.values()) {
+          if (cell.y < minSolidY || cell.y > maxSolidY) continue;
+          if (TOLERATED_EMPTY_FIXTURE_BLOCKS.has(cell.expect)) {
+            hasBuildingIndicator = true;
+            break;
+          }
+          if (cell.expect === "empty") {
+            const wallFlankedX = wallAt(cell.x - 1, cell.y, cell.z) && wallAt(cell.x + 1, cell.y, cell.z);
+            const wallFlankedZ = wallAt(cell.x, cell.y, cell.z - 1) && wallAt(cell.x, cell.y, cell.z + 1);
+            if (wallFlankedX || wallFlankedZ) {
+              hasBuildingIndicator = true;
+              break;
+            }
+          }
+        }
+      }
+      const flagged = largePair ?? (hasBuildingIndicator ? solidCorePairs[0] : undefined);
+      if (flagged !== undefined) {
+        const first = flagged.cols[0];
+        issues.push({
+          code: "solid_building_interior",
+          severity: "error",
+          cell: first,
+          message: `${flagged.cols.length} interior column(s) starting at (${first.x},${first.y},${first.z}) are filled solid across multiple wall layers with no hollow room. Prefer four explicit perimeter wall regions over a solid or hollow:true box, and place interior "empty" headroom regions AFTER all wall regions so walls never overwrite the room solid.`,
+        });
+      }
+    }
+    return issues;
+  }
+
+  // 4. Verify continuous planned floor for the ground-floor room (and any planned upper room).
+  const lowestRoomY = groundRooms[0].y;
+  for (const { y, cols } of groundRooms) {
+    if (y > lowestRoomY && !cols.some(({ x, z }) => plannedByKey.get(keyOf(x, y, z))?.expect === "empty")) {
+      continue;
+    }
+    const missingFloor: { x: number; z: number }[] = [];
+    for (const { x, z } of cols) {
+      const below = plannedByKey.get(keyOf(x, y - 1, z));
+      if (isNonSubgradeSolid(below)) continue;
+      if (below?.expect === "ladder" || below?.expect.endsWith("_trapdoor")) continue;
+      const below2 = plannedByKey.get(keyOf(x, y - 2, z));
+      if ((below === undefined || below.expect === "empty") &&
+          (below2?.expect === "ladder" || STAIR_OR_SLAB.test(below2?.expect ?? ""))) continue;
+      missingFloor.push({ x, z });
+    }
+    if (missingFloor.length > 0) {
+      const first = missingFloor[0];
+      issues.push({
+        code: "missing_building_floor",
+        severity: "error",
+        cell: { x: first.x, y: y - 1, z: first.z },
+        message: `${missingFloor.length}/${cols.length} interior floor cell(s) at y=${y - 1} inside the enclosed room (starting at (${first.x},${y - 1},${first.z})) have no planned solid floor. Declare a continuous solid floor region across the full interior footprint at y=${y - 1} before interior "empty" headroom at y>=${y}.`,
+      });
+    }
+  }
+
+  // 5. Verify each ground-floor enclosed room component has a passable entrance from outside.
+  const groundCols = groundRooms[0].cols;
+  const isImpassableWallColumn = (x: number, z: number): boolean => {
+    if (x < wMinX || x > wMaxX || z < wMinZ || z > wMaxZ) return false;
+    return wallAt(x, lowestRoomY + 1, z) || (wallAt(x, lowestRoomY, z) && wallAt(x, lowestRoomY + 2, z));
+  };
+  const passableExterior = floodExterior(isImpassableWallColumn);
+  const groundColSet = new Set(groundCols.map(({ x, z }) => idxOf(x, z)));
+  const visitedRoom = new Set<number>();
+  for (const start of groundCols) {
+    const startIdx = idxOf(start.x, start.z);
+    if (visitedRoom.has(startIdx)) continue;
+    const component: { x: number; z: number }[] = [start];
+    visitedRoom.add(startIdx);
+    for (let head = 0; head < component.length; head += 1) {
+      const { x, z } = component[head];
+      for (const [dx, dz] of CARDINAL_DIRECTIONS) {
+        const nx = x + dx;
+        const nz = z + dz;
+        if (nx < wMinX || nx > wMaxX || nz < wMinZ || nz > wMaxZ) continue;
+        const nIdx = idxOf(nx, nz);
+        if (!groundColSet.has(nIdx) || visitedRoom.has(nIdx)) continue;
+        visitedRoom.add(nIdx);
+        component.push({ x: nx, z: nz });
+      }
+    }
+    if (component.length < 4) continue;
+    if (component.some(({ x, z }) => passableExterior[idxOf(x, z)] === 1)) continue;
+    const hasVerticalExit = component.some(({ x, z }) => {
+      for (let vy = lowestRoomY - 1; vy <= lowestRoomY + 2; vy += 1) {
+        const expect = plannedByKey.get(keyOf(x, vy, z))?.expect;
+        if (expect === "ladder" || expect?.endsWith("_trapdoor") || expect?.endsWith("_stairs")) return true;
+      }
+      return false;
+    });
+    if (hasVerticalExit) continue;
+    const first = component[0];
+    issues.push({
+      code: "missing_building_doorway",
+      severity: "error",
+      cell: { x: first.x, y: lowestRoomY, z: first.z },
+      message: `The enclosed room at y=${lowestRoomY} (${component.length} interior cells, starting at (${first.x},${lowestRoomY},${first.z})) has no passable entrance from outside. Add a "*_door" (with half "lower"/"upper" or "empty" at y+1) or a full 1x2 "empty" doorway AFTER wall regions (a 1x1 hole or window is not walkable).`,
+    });
+  }
+
+  return issues;
+}
+
+function validateNetherPortalFrames(
+  title: string,
+  plannedByKey: ReadonlyMap<string, SpatialBlueprintCell>,
+  observedByKey: ReadonlyMap<string, SpatialBlueprintObservedCell>,
+): BlueprintDesignValidationIssue[] {
+  const plannedObsidian: SpatialBlueprintCell[] = [];
+  let hasPlannedPortal = false;
+  for (const cell of plannedByKey.values()) {
+    if (cell.expect === "obsidian") plannedObsidian.push(cell);
+    else if (cell.expect === "nether_portal") hasPlannedPortal = true;
+  }
+  if (plannedObsidian.length < 4) return [];
+
+  const xs = new Set<number>();
+  const ys = new Set<number>();
+  const zs = new Set<number>();
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const { x, y, z } of plannedObsidian) {
+    xs.add(x);
+    ys.add(y);
+    zs.add(z);
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  }
+  const hasPlanarFrameOpening = (axis: "x" | "z", fixedCoord: number): boolean => {
+    const byCol = new Map<number, Set<number>>();
+    for (const c of plannedObsidian) {
+      if ((axis === "x" ? c.z : c.x) !== fixedCoord) continue;
+      const col = axis === "x" ? c.x : c.z;
+      let colYs = byCol.get(col);
+      if (!colYs) {
+        colYs = new Set<number>();
+        byCol.set(col, colYs);
+      }
+      colYs.add(c.y);
+    }
+    const pillarRanges = new Map<number, { minY: number; maxY: number }>();
+    for (const [col, colYs] of byCol) {
+      let minRunY = Infinity;
+      let maxRunY = -Infinity;
+      for (const y of colYs) {
+        if (colYs.has(y + 1)) {
+          if (y < minRunY) minRunY = y;
+          if (y + 1 > maxRunY) maxRunY = y + 1;
+        }
+      }
+      if (minRunY <= maxRunY) pillarRanges.set(col, { minY: minRunY, maxY: maxRunY });
+    }
+    const pillars = [...pillarRanges.keys()].sort((a, b) => a - b);
+    for (let i = 0; i < pillars.length - 1; i += 1) {
+      const left = pillars[i];
+      const right = pillars[i + 1];
+      if (right - left < 2) continue;
+      const lInfo = pillarRanges.get(left)!;
+      const rInfo = pillarRanges.get(right)!;
+      const overlapMinY = Math.max(lInfo.minY, rInfo.minY);
+      const overlapMaxY = Math.min(lInfo.maxY, rInfo.maxY);
+      for (let y = overlapMinY; y <= overlapMaxY; y += 1) {
+        for (let col = left + 1; col < right; col += 1) {
+          const x = axis === "x" ? col : fixedCoord;
+          const z = axis === "x" ? fixedCoord : col;
+          if (plannedByKey.get(keyOf(x, y, z))?.expect !== "obsidian") return true;
+        }
+      }
+    }
+    return false;
+  };
+  const planarFrameCandidate = ys.size >= 3 && (
+    (zs.size === 1 && hasPlanarFrameOpening("x", minZ)) ||
+    (xs.size === 1 && hasPlanarFrameOpening("z", minX))
+  );
+  if (!planarFrameCandidate && !PORTAL_TITLE_PATTERN.test(title) && !hasPlannedPortal) return [];
+
+  const occupancy = new Map<string, string>();
+  const obsidianCoords: SpatialCellCoord[] = [];
+  for (const [key, { x, y, z, status, empty, actual }] of observedByKey) {
+    if (status === "observed" && !empty && actual !== null) {
+      occupancy.set(key, actual);
+      if (actual === "obsidian" && !plannedByKey.has(key)) obsidianCoords.push({ x, y, z });
+    }
+  }
+  for (const [key, { x, y, z, expect }] of plannedByKey) {
+    occupancy.set(key, expect);
+    if (expect === "obsidian") obsidianCoords.push({ x, y, z });
+  }
+  const isObsidian = (x: number, y: number, z: number) => occupancy.get(keyOf(x, y, z)) === "obsidian";
+  const isPortalInteriorOpen = (x: number, y: number, z: number) => {
+    const label = occupancy.get(keyOf(x, y, z));
+    return label === undefined || label === "empty" || label === "nether_portal";
+  };
+
+  for (const { x, y: footY, z } of obsidianCoords) {
+    const y0 = footY + 1;
+    for (const [dx, dz] of [[1, 0], [0, 1]] as const) {
+      if (!isObsidian(x - dx, y0, z - dz)) continue;
+      for (let w = 0; w <= 21; w += 1) {
+        const cx = x + dx * w;
+        const cz = z + dz * w;
+        if (isObsidian(cx, y0, cz)) {
+          if (w >= 2) {
+            for (let h = 1; h <= 21; h += 1) {
+              const rowY = y0 + h;
+              let allTopObsidian = true;
+              for (let u = 0; u < w; u += 1) {
+                if (!isObsidian(x + dx * u, rowY, z + dz * u)) {
+                  allTopObsidian = false;
+                  break;
+                }
+              }
+              if (h >= 3 && allTopObsidian) {
+                let usesPlannedObsidian = false;
+                for (let u = 0; u < w && !usesPlannedObsidian; u += 1) {
+                  if (plannedByKey.get(keyOf(x + dx * u, footY, z + dz * u))?.expect === "obsidian" ||
+                      plannedByKey.get(keyOf(x + dx * u, rowY, z + dz * u))?.expect === "obsidian") {
+                    usesPlannedObsidian = true;
+                  }
+                }
+                for (let v = 0; v < h && !usesPlannedObsidian; v += 1) {
+                  if (plannedByKey.get(keyOf(x - dx, y0 + v, z - dz))?.expect === "obsidian" ||
+                      plannedByKey.get(keyOf(cx, y0 + v, cz))?.expect === "obsidian") {
+                    usesPlannedObsidian = true;
+                  }
+                }
+                if (usesPlannedObsidian) return [];
+              }
+              if (!isObsidian(x - dx, rowY, z - dz) || !isObsidian(cx, rowY, cz)) break;
+              let rowOpen = true;
+              for (let u = 0; u < w; u += 1) {
+                if (!isPortalInteriorOpen(x + dx * u, rowY, z + dz * u)) {
+                  rowOpen = false;
+                  break;
+                }
+              }
+              if (!rowOpen) break;
+            }
+          }
+          break;
+        }
+        if (!isObsidian(cx, footY, cz) || !isPortalInteriorOpen(cx, y0, cz)) break;
+      }
+    }
+  }
+
+  return [{
+    code: "invalid_nether_portal_frame",
+    severity: "error",
+    cell: { x: plannedObsidian[0].x, y: plannedObsidian[0].y, z: plannedObsidian[0].z },
+    message: `Planned obsidian (${plannedObsidian.length} cells spanning x=${minX}..${maxX}, y=${minY}..${maxY}, z=${minZ}..${maxZ}) does not form a valid vertical Nether portal frame. Minecraft Java 1.20.1 requires a rectangular interior opening >= 2 wide x 3 tall (max 21x21) filled only with "empty" (or already-lit "nether_portal", never "fire"), bounded by continuous obsidian on the bottom sill, top lintel, and both vertical pillars (4 corners optional; minimum 10 obsidian for a 4x5 frame). Do not copy a malformed observed obsidian frame; redesign a valid frame and overwrite stray blocks.`,
+  }];
+}
+
 export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "Minecraft Java 1.20.1 Voxel Architecture & Terrain Rules (factual mechanics only):",
   "1. Block vocabulary: use exact lowercase Minecraft block ids (e.g., dirt, grass_block, farmland, water, lava, wheat, cobblestone, oak_planks, oak_log, oak_fence, oak_door, torch, glass, obsidian) or \"empty\" for required-empty air/clearance cells.",
@@ -429,16 +955,17 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "3. Terrain leveling and architectural components",
   "   - Inspect the footprint heightmap for depressions and check any reported perimeter apron drops. Canopy (`*_leaves`, logs), `grass`/`tall_grass` and `fern`/`large_fern` can obstruct placement sightlines. In `p1_clear_level`, clear obstructions (`expect: \"empty\"`) and backfill pits, holes and foundation gaps down to observed solid ground with blocks such as `dirt` or `cobblestone`. Never bridge a hollow wall ring, floor, `farmland` or `water` cell over an observed cavity or non-supporting vegetation.",
   "   - Equivalent natural materials satisfy the same target within each group. On empty targets, `grass_block`, `coarse_dirt`, `podzol`, `mycelium` and `rooted_dirt` use `placeWith: \"dirt\"`. `stone`, `andesite`, `diorite`, `granite` and `tuff` use `placeWith: \"cobblestone\"`. `deepslate` uses `placeWith: \"cobbled_deepslate\"`. `farmland` and `dirt_path` remain distinct functional blocks.",
-  "   - Use `\"role\": \"subgrade\"` on pit-backfill and rough footing in `regions[]` or `cells[]` to allow interchangeable solid fill with `dirt` as the default placement. Keep architectural walls, portal frames and farm blocks at their specified materials and roles.",
+  "   - Use `\"role\": \"subgrade\"` only on observed pit-backfill or observed rough footing in `regions[]` or `cells[]` to allow interchangeable solid fill with `dirt` as the default placement. Do not declare unobserved underground `\"role\": \"subgrade\"` layers beneath already-observed solid ground unless the cell directly above is planned `\"empty\"` (excavated). Keep architectural walls, portal frames and farm blocks at their specified materials and roles.",
   "   - Keep continuous solid footing beneath interior ground-floor walking space (`expect: \"empty\"`), each `*_door` sill and both entry and exit thresholds (along `facing` and its opposite), and each phase's `suggestedVantage` when used.",
   "   - Grade bumps and fill pits within `siteBounds` around doorways and walkways. Where the observed perimeter apron drops just outside `siteBounds`, avoid an unguarded doorway or vantage leading into the pit and record the adjacent pit coordinates in `route.warnings`.",
   "   - Declare 1-2 blocks of \"empty\" clearance over ground, floors or crops where headroom or sunlight is needed so reconciliation identifies obstructions.",
-  "   - For buildings, match components to `intent` and `availableMaterials`. A continuous foundation or floor can use `cobblestone`, `stone_bricks` or `*_planks`. For `*_log` and `*_wood` posts or beams, `properties.axis` is \"x\", \"y\" or \"z\". Infill walls can leave window openings or use `glass`, `glass_pane` or `*_fence`.",
-  "   - A 1x2 \"empty\" opening provides a doorway. A `*_door` has `facing`, `half` (\"lower\"/\"upper\"), `hinge` (\"left\"/\"right\") and `open` (true/false). Its lower half at y occupies y+1. Reserve y+1 as \"empty\" or declare the matching door with `properties: { half: \"upper\" }`. A lintel fits at y+2.",
+  "   - Enclosed buildings MUST declare: (a) a continuous solid floor across the entire interior footprint (`cobblestone`, `stone_bricks`, `*_planks`, not subgrade), (b) four explicit perimeter walls (or interior `expect: \"empty\"` AFTER wall boxes so rooms never fill solid), and (c) >= 2-3 blocks of headroom. `*_log`/`*_wood` use `properties.axis` (\"x\"/\"y\"/\"z\"); infill walls may use `glass`, `glass_pane` or `*_fence`.",
+  "   - Enclosed buildings MUST have a passable entrance (`*_door` or 1x2 \"empty\" opening, never sealed or 1x1) with clear outside/inside cells (no blocking walls/chests/furnaces). A `*_door` uses `facing`, `half` (\"lower\"/\"upper\"), `hinge` (\"left\"/\"right\") and `open` (true/false); reserve y+1 as \"empty\" or `half: \"upper\"`, with lintel at y+2. When wood is available for a requested door, declare `*_door` and list it in `route.prerequisites` if uncrafted.",
   "   - Stepped, pitched or overhanging roofs can use `*_stairs` with `properties` for `facing`, `half` (\"bottom\"/\"top\") and `shape` (e.g. \"straight\"), or `*_slab` with `properties.type` (\"bottom\"/\"top\"/\"double\").",
   "   - `*_trapdoor`, `*_fence_gate`, `wall_torch` and `ladder` use horizontal `facing` (north/south/east/west). Other lighting options include `torch` and `lantern`.",
   "   - The standing player hitbox is 0.6 blocks wide by 1.8 high. Reserving >= 3 blocks of \"empty\" headroom over walking space prevents ceiling suffocation and camera clipping. Allow separate space for fixtures such as `crafting_table`, `furnace` or `chest`. A `*_bed` spans 2 horizontal blocks.",
   "   - Access Infrastructure & Existing-Frame Inclusion: When building or repairing stairs, ramps, walkways, bridges or portal and doorway landings, include kept existing frame, portal and step blocks inside `siteBounds`. Initial reconciliation marks already-present blocks `matched` and keeps them in the blueprint for explosion patrol.",
+  "   - Nether Portal Geometry: A valid vertical Nether portal needs a rectangular \"empty\" interior opening >= 2 wide x 3 tall (up to 21x21) bounded by continuous `obsidian` on the bottom sill, top lintel, and both vertical pillars (4 corners optional; minimum 4x5 outer = 10 `obsidian`, so a hut enclosing a portal with sill at y needs roof ceiling at y+5 or lintel cleanly integrated at y+4). Never declare `fire` or `soul_fire` in a blueprint (keep unlit openings \"empty\" and ignite after building), and NEVER copy a malformed/too-narrow observed obsidian frame—redesign a valid 2x3+ opening and overwrite stray blocks.",
   "   - Connect stairs and ramps to the lower perimeter ground inside `siteBounds` with <= 1 block of rise or drop per cardinal step (|Δy| <= 1), >= 2 blocks of body clearance, and a clear y+2 cell above the lower stance on a full-block jump.",
   "     Backfill approach-side pits where the lowest tread would end >= 2 blocks above the ground, even with a higher ledge behind the frame.",
   "   - Above each planned stair or ramp tread at block y, reserve `expect: \"empty\"` at y+1 and y+2, plus y+3 above the lower full block on a Δy=+1 step-up. `blueprint__plan` flags pillar and rubble obstructions in these cells as `misplaced` for clearing.",
@@ -452,6 +979,11 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - If upper walls or roofs >= 2 blocks above ground require temporary pillars (e.g. `dirt` or `cobblestone` scaffolding alongside exterior walls or inside the room), include a final cleanup phase whose `dependsOn` lists the applicable upper wall and roof phases.",
   "     Reserve `expect: \"empty\"` for the air cells in a 1-block exterior perimeter collar within `siteBounds` from ground + 1 through roof height, and for interior clearance. Keep planned overhangs and fixtures at their specified blocks. `blueprint__plan` flags observed leftover pillar blocks in the reserved cells as `misplaced` for dismantling before completion.",
   "     During cleanup, `blueprint__plan` preserves placed interior fixtures and furnishings such as chests, beds, furnaces, workstations, lighting, carpets, and signs in `expect: \"empty\"` clearance cells.",
+  "5. Architectural Craft & Lived-In Vocabulary (match `intent`, biome and `availableMaterials`; keep shelters/farms/repairs compact)",
+  "   - Style & relief: follow the aesthetic, silhouette and palette requested in `intent`. Separate base/plinth, corner frame/pilasters (`*_log` `axis: \"y\"`, `stone_bricks`, `cut_sandstone`), infill walls, and inset `glass_pane`/`*_fence`/`*_trapdoor` openings with `*_stairs`/`*_slab` sills or shutters.",
+  "   - Roofs by form (no flat same-facing stair sheets or thick solid cakes): pitched/gable roofs use 1-block-thick opposing `*_stairs` strips stepping inward by 1 block per layer (`facing: \"east\"`/`\"west\"`, 1-block overhang in the roof phase inside `siteBounds`), `*_slab` ridge and gable triangles; flat, desert, modern or fortified roofs use `*_slab`/`*_stairs` cornices, `*_wall`/crenellated parapets or terraces; towers or pavilions use stepped eaves or tapered crowns. On >= 7x7 footprints, add style-fit accents (porch, balcony, buttress or chimney).",
+  "   - Entries, zones & variants: install `*_door` when wood is available (1-block-per-step entry stairs if raised, 1x2 clear thresholds), group interiors into functional zones matching `intent` with warm lighting (`lantern`/`wall_torch`), and add light exterior grounding in spare margin. You may use low-cost craftable architectural variants from available wood/stone/sand families (`*_stairs`, `*_slab`, `*_fence`, `*_trapdoor`, `*_door`, `*_wall`, `stone_bricks`, `cut_sandstone`, `glass_pane`, `barrel`, `chest`, `lantern`) and list uncrafted items in `route.prerequisites`. Dyed textiles (`*_bed`, `*_carpet`, `*_wool`, `*_banner`, `*_shulker_box`) ALWAYS use a dye color prefix (`white_carpet`, `red_bed`—NEVER a wood species), only when wool or textiles fit `intent`. Keep masses in `regions[]` and focal accents in ~15-45 `cells[]`.",
+  "   - Material budget fit: for compact functional shelters, portal huts, and utility enclosures, prioritize the abundant bulk materials reported in `availableMaterials` (e.g. `cobblestone` / `cobbled_deepslate` when wood is scarce) and keep wall/roof bulk within or close to `availableMaterials` rather than specifying large uncarried wood shells.",
 ].join("\n");
 
 function validateMinecraftBlueprintDesign(input: {
@@ -478,6 +1010,23 @@ function validateMinecraftBlueprintDesign(input: {
         code: "invalid_block_placeholder",
         severity: "error",
         message: `cell (${cell.x},${cell.y},${cell.z}) uses placeholder label "${cell.expect}"; use an exact lowercase Minecraft block id (e.g. dirt, cobblestone, farmland, water) or "empty".`,
+        cell: { x: cell.x, y: cell.y, z: cell.z },
+      });
+    }
+    const badDyedSuffix = invalidDyedBlockPrefix(cell.expect);
+    if (badDyedSuffix !== undefined) {
+      issues.push({
+        code: "invalid_dyed_block_prefix",
+        severity: "error",
+        message: `cell (${cell.x},${cell.y},${cell.z}) uses invalid block id "${cell.expect}"; "*${badDyedSuffix}" requires a Minecraft dye color prefix (e.g. "white${badDyedSuffix}", "brown${badDyedSuffix}", "red${badDyedSuffix}"), never a wood species.`,
+        cell: { x: cell.x, y: cell.y, z: cell.z },
+      });
+    }
+    if (UNPLACEABLE_TRANSIENT_BLOCKS.has(cell.expect)) {
+      issues.push({
+        code: "unplaceable_transient_block",
+        severity: "error",
+        message: `cell (${cell.x},${cell.y},${cell.z}) declares "${cell.expect}", which cannot be placed as a building block. Keep unlit portal openings and fireboxes as "empty" (or use "campfire"/"soul_campfire") and ignite after construction.`,
         cell: { x: cell.x, y: cell.y, z: cell.z },
       });
     }
@@ -874,11 +1423,22 @@ function validateMinecraftBlueprintDesign(input: {
         foundationColumns.set(key, { x, z, minY: y, maxY: y });
       }
     }
+    const reachesSubBoundsCavity = (x: number, startY: number, z: number): SpatialCellCoord | undefined => {
+      if (!Number.isFinite(siteMinY) || startY < siteMinY) return undefined;
+      for (let y = startY; y >= siteMinY; y -= 1) {
+        const key = keyOf(x, y, z);
+        if (plannedByKey.has(key) || !observedGap(observedByKey.get(key))) return undefined;
+      }
+      const belowSiteKey = keyOf(x, siteMinY - 1, z);
+      return !plannedByKey.has(belowSiteKey) && observedGap(observedByKey.get(belowSiteKey))
+        ? { x, y: siteMinY - 1, z }
+        : undefined;
+    };
     const foundationPits: SpatialCellCoord[] = [];
     for (const { x, z, minY, maxY } of foundationColumns.values()) {
       const belowKey = keyOf(x, minY - 1, z);
       if (!plannedByKey.has(belowKey) && observedGap(observedByKey.get(belowKey))) {
-        foundationPits.push({ x, y: minY - 1, z });
+        foundationPits.push(reachesSubBoundsCavity(x, minY - 1, z) ?? { x, y: minY - 1, z });
       }
       for (let y = minY + 1; y < maxY; y += 1) {
         const key = keyOf(x, y, z);
@@ -899,6 +1459,35 @@ function validateMinecraftBlueprintDesign(input: {
       }
     }
     reportFootingPits("ground-floor walking", interiorPits);
+  }
+
+  const buriedSubgrade: SpatialCellCoord[] = [];
+  for (const { x, y, z, expect, role } of plannedByKey.values()) {
+    if (role !== "subgrade" || NON_SUPPORTING_BLOCKS.has(expect)) continue;
+    const obs = observedByKey.get(keyOf(x, y, z));
+    if (obs !== undefined && obs.status === "observed" && (obs.empty || obs.actual !== null)) continue;
+    const aboveKey = keyOf(x, y + 1, z);
+    const aboveObs = observedByKey.get(aboveKey);
+    if (
+      aboveObs === undefined ||
+      aboveObs.status !== "observed" ||
+      aboveObs.empty ||
+      aboveObs.actual === null ||
+      NON_SUPPORTING_BLOCKS.has(aboveObs.actual)
+    ) continue;
+    const abovePlanned = plannedByKey.get(aboveKey);
+    if (abovePlanned !== undefined && NON_SUPPORTING_BLOCKS.has(abovePlanned.expect)) continue;
+    buriedSubgrade.push({ x, y, z });
+  }
+  if (buriedSubgrade.length > 0) {
+    const first = buriedSubgrade[0];
+    const samples = buriedSubgrade.slice(0, 3).map(({ x, y, z }) => `(${x},${y},${z})`).join(", ");
+    issues.push({
+      code: "buried_unobserved_subgrade",
+      severity: "error",
+      cell: first,
+      message: `${buriedSubgrade.length} unobserved "role": "subgrade" cell(s) lie underground beneath already-observed solid terrain, starting at ${samples}. Only declare "role": "subgrade" for observed cavities/pits or observed terrain footing; omit unobserved underground subgrade layers unless the cell directly above is planned "empty".`,
+    });
   }
 
   // Check face-connected placement support at the time of each phase.
@@ -1003,6 +1592,8 @@ function validateMinecraftBlueprintDesign(input: {
 
   const doors = lowerDoors.filter(({ x, y, z }) => !upperDoorCells.has(keyOf(x, y, z)));
   issues.push(...validateWalkableAccess(input.siteBounds, plannedByKey, observedByKey, doors, input.phases ?? []));
+  issues.push(...validateBuildingEnvelope(plannedByKey, doors));
+  issues.push(...validateNetherPortalFrames(input.title, plannedByKey, observedByKey));
 
   return issues;
 }
@@ -1014,6 +1605,20 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
   nonSupportingLabels: Object.freeze([...NON_SUPPORTING_BLOCKS]),
   fluidLabels: Object.freeze([...FLUID_BLOCKS]),
   toleratedEmptyLabels: Object.freeze([...TOLERATED_EMPTY_FIXTURE_BLOCKS]),
+  // Placement precondition/geometry blockers across both the capability layer
+  // (`editing.ts`) and primitive layer (`primitives.ts`); `target_occluded` is
+  // excluded because non-placement actions such as `block.gather` also emit it.
+  placementGeometryFailureReasons: Object.freeze([
+    "support_face_not_visible",
+    "support_face_mismatch",
+    "body_in_target",
+    "target_overlaps_body",
+    "support_not_solid",
+    "support_missing",
+    "target_occupied",
+    "target_not_replaceable",
+    "invalid_substrate",
+  ]),
   inPlaceTransformations: Object.freeze([
     { from: ["dirt", "grass_block", "dirt_path"], to: "farmland", placeWhenEmpty: "dirt" },
     { from: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], to: "dirt_path", placeWhenEmpty: "dirt" },

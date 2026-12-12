@@ -64,6 +64,24 @@
               "minimum": 0,
               "maximum": 45
             },
+            "tool": {
+              "type": "object",
+              "description": "Tool for kind=\"mine\" steps (omit to use current held item; {item:\"empty\"} for bare hand). Not valid on place/use_item.",
+              "fields": {
+                "item": {
+                  "type": "string"
+                },
+                "inventorySlot": {
+                  "type": "number",
+                  "integer": true,
+                  "minimum": 0,
+                  "maximum": 45
+                }
+              },
+              "optional": [
+                "inventorySlot"
+              ]
+            },
             "support": {
               "type": "object",
               "fields": {
@@ -103,23 +121,6 @@
             },
             "expectedBlock": {
               "type": "string"
-            },
-            "tool": {
-              "type": "object",
-              "fields": {
-                "item": {
-                  "type": "string"
-                },
-                "inventorySlot": {
-                  "type": "number",
-                  "integer": true,
-                  "minimum": 0,
-                  "maximum": 45
-                }
-              },
-              "optional": [
-                "inventorySlot"
-              ]
             }
           },
           "optional": [

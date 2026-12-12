@@ -101,36 +101,39 @@ const CONTEXT = {
 test("committed Base declarations parse and match the manifest summary", async () => {
   const { manifest, assets } = await readBaseAssets();
 
-  assert.equal(manifest.assets.contracts.length, 108);
-  assert.equal(manifest.assets.skills.base.length, 54);
+  assert.equal(manifest.assets.contracts.length, 110);
+  assert.equal(manifest.assets.skills.base.length, 55);
   assert.deepEqual(manifest.assets.skills.derived, []);
   assert.equal(
     new Set(assets.map((asset) => asset.declaration.definition.skillId)).size,
-    54
+    55
   );
   const upgradedTo101 = new Set([
+    "block.place_torch",
+    "furnace.operate",
     "item.equip",
     "item.toss",
+    "look",
     "move.travel_to",
     "spatial.query",
-    "shield.guard",
     "move.retreat",
     "item.use_hold",
     "player.status",
     "trade.offer",
+    "vehicle.dismount",
     "vehicle.drive",
     "vehicle.mount",
-    "build.apply_batch",
   ]);
-  const upgradedTo102 = new Set(["block.mine", "item.use", "interact"]);
-  const upgradedTo103 = new Set(["block.excavate", "block.gather", "move.explore_toward"]);
+  const upgradedTo102 = new Set(["block.mine", "interact", "shield.guard"]);
+  const upgradedTo103 = new Set(["block.gather", "move.explore_toward", "build.apply_batch", "item.use"]);
+  const upgradedTo106 = new Set(["entity.engage", "block.excavate"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
       asset.declaration.definition.skillId === "projectile.deflect" ? "2.0.1"
-        : asset.declaration.definition.skillId === "entity.engage" ? "1.0.4"
+        : upgradedTo106.has(asset.declaration.definition.skillId) ? "1.0.6"
         : upgradedTo103.has(asset.declaration.definition.skillId) ? "1.0.3"
         : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
         : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0",
@@ -238,13 +241,36 @@ test("trade, interact and toss declarations expose their capability boundaries",
   }
 });
 
-test("entity.engage explains tool omission in the capability preview", async () => {
-  const { definition: { description } } = await readJson<{ definition: { description: string } }>(
-    "assets/skills/base/engage-entity.skill.json"
+test("entity.engage and shield.guard expose shield contracts and 95-char capability previews", async () => {
+  const engageContract = (await readJson(
+    "assets/contracts/minecraft-java-1.20.1/engage-entity.input.contract.json"
+  )) as { input: { fields: Record<string, unknown> } };
+  assert.deepEqual(
+    Object.keys(engageContract.input.fields).slice(0, 7),
+    ["entityId", "expectedName", "tool", "useOffHandShield", "maxSwings", "maxDurationMs", "targets"],
+    "entity.engage compact preview fields"
   );
-  const preview = description.slice(0, 95);
-  assert.match(preview, /\btool\b/);
-  assert.ok(preview.includes("current main-hand item if tool is omitted"), preview);
+
+  for (const [file, tokens] of [
+    ["assets/skills/base/engage-entity.skill.json", ["(or held item)", "useOffHandShield:true", /\btool\b/]],
+    ["assets/skills/base/shield-guard.skill.json", ["frontal", "slows movement", "attacks release"]],
+  ] as const) {
+    const { definition: { description } } = await readJson<{ definition: { description: string } }>(file);
+    const sentenceEnd = description.indexOf(". ");
+    assert.ok(sentenceEnd > 0, file);
+    const firstSentence = description.slice(0, sentenceEnd + 1);
+    assert.ok(firstSentence.length <= 95, `${file}: first sentence is ${firstSentence.length} chars`);
+    for (const token of tokens) {
+      if (typeof token === "string") {
+        assert.ok(firstSentence.includes(token), `${file}: first sentence is missing ${token}`);
+      } else {
+        assert.match(firstSentence, token, `${file}: first sentence is missing ${token}`);
+      }
+    }
+    if (file === "assets/skills/base/shield-guard.skill.json") {
+      assert.ok(description.includes("Raising returns immediately"), `${file}: missing "Raising returns immediately"`);
+    }
+  }
 });
 
 test("mining skills explain tool omission and bare hands in the capability preview", async (t) => {
@@ -264,13 +290,43 @@ test("mining skills explain tool omission and bare hands in the capability previ
   }
 });
 
-test("block.excavate describes cardinal axis signs and the return stair support", async () => {
+test("block.excavate and furnace.operate surface key ergonomics in the 96-char capability preview", async () => {
+  const { definition: excavate } = await readJson<Pick<ParsedMinecraftBaseDeclaration, "definition">>(
+    "assets/skills/base/excavate.skill.json"
+  );
+  const excavatePreview = excavate.description.slice(0, 96);
+  assert.ok(excavatePreview.includes("floorBlock"), excavatePreview);
+  assert.ok(excavatePreview.includes("support_missing"), excavatePreview);
+
+  const { definition: furnace } = await readJson<Pick<ParsedMinecraftBaseDeclaration, "definition">>(
+    "assets/skills/base/furnace.skill.json"
+  );
+  const furnacePreview = furnace.description.slice(0, 96);
+  for (const token of [
+    "kind",
+    "item:{name}",
+    "count",
+    "put_input",
+    "put_fuel",
+    "wait_output",
+    "take_output",
+    "take_input",
+    "take_fuel",
+  ]) {
+    assert.ok(furnacePreview.includes(token), `furnace preview missing ${token}: ${furnacePreview}`);
+  }
+});
+
+test("block.excavate describes cardinal axis signs and 3D clearing cross-sections without hard-guard strategy text", async () => {
   const { definition: { description } } = await readJson<Pick<ParsedMinecraftBaseDeclaration, "definition">>(
     "assets/skills/base/excavate.skill.json"
   );
   assert.ok(description.includes("N(-z)/E(+x)/S(+z)/W(-x)"), description);
-  assert.match(description, /same-column stairs_down or tunnel.*stairs_up.*upper stair support/i);
-  assert.match(description, /90° turn or (?:a )?1-block lateral offset preserves the return stair/i);
+  assert.match(description, /level tunnel clears \(y, y\+1\)/i);
+  assert.match(description, /stairs_down \(-1 Y\/step\) clears \(y\+1, y, y-1\)/i);
+  assert.match(description, /stairs_up \(\+1 Y\/step\) clears y\+2 overhead on step 1 and \(y\+1, y\+2, y\+3\)/i);
+  assert.match(description, /toward an existing ascending staircase removes its lower tread support/i);
+  assert.doesNotMatch(description, /90° turn|stops before cutting/i);
 });
 
 test("Base skill discovery returns block activation and boat skills", async (t) => {
@@ -335,6 +391,26 @@ test("committed contracts satisfy L6 readContractDefinition schema and descripti
     () => readContractDefinition(value, { id, version }),
     /must be a bounded non-empty string/
   );
+});
+
+test("build.apply_batch exposes tool in the compact step field prefix", async () => {
+  const directory = "assets/contracts/minecraft-java-1.20.1";
+  const batchInputContract = readContractDefinition(
+    await readJson(`${directory}/build-apply-batch.input.contract.json`),
+    { id: "ludens.minecraft.java.contract.build.apply_batch.input", version: "1" }
+  );
+  const steps = dataSchemaAtPath(batchInputContract.input, ["steps"]);
+  assert.ok(steps && steps.type === "array");
+  const stepItem = steps.items;
+  assert.ok(stepItem.type === "object");
+  assert.ok(
+    Object.keys(stepItem.fields).slice(0, 6).includes("tool"),
+    "tool must appear within the first six compact step fields"
+  );
+  const { definition } = await readJson<{ definition: { description: string } }>(
+    "assets/skills/base/build-apply-batch.skill.json"
+  );
+  assert.match(definition.description, /tool: \{ item, inventorySlot\? \}/);
 });
 
 test("gather support evidence is assignable to build batch positions", async () => {
@@ -1139,4 +1215,19 @@ test("excavate validates tool slots for bare-handed and inventory-item digging",
       assert.equal(result.ok, ok, JSON.stringify(result));
     });
   }
+});
+
+test("block.place_torch surfaces feet-cell placement and support/face omission within the first-sentence 95-char catalog preview", async () => {
+  const skill = (await readJson("assets/skills/base/place-torch.skill.json")) as {
+    definition: { version: string; description: string };
+    implementation: { implementationVersion: string };
+  };
+
+  assert.equal(skill.definition.version, "1.0.1");
+  assert.equal(skill.implementation.implementationVersion, "1.0.0");
+  const firstSentence = skill.definition.description.split(/\.\s+/)[0] ?? "";
+  assert.ok(firstSentence.length <= 95, `first sentence too long (${firstSentence.length} chars): ${firstSentence}`);
+  const preview = firstSentence.slice(0, 95);
+  assert.match(preview, /feet cell/i, `preview was: ${preview}`);
+  assert.match(preview, /omit support\/face to auto-attach/i, `preview was: ${preview}`);
 });

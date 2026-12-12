@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "block.excavate",
-    "version": "1.0.3",
+    "version": "1.0.6",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Excavate with tool or held item ({item:\"empty\"} for bare hand). N(-z)/E(+x)/S(+z)/W(-x). Up to 32 steps of level tunnel (2 high) or cardinal stairs_down/stairs_up (-1/+1 Y per step, 3 high). stairs_down needs solid support beneath each step, as in an adjacent rock face. Open air below a cliff edge or narrow bridge leaves the first step unsupported. Same-column stairs_down or tunnel toward existing stairs_up stops before cutting the upper stair support. A 90° turn or 1-block lateral offset preserves the return stair. floorBlock bridges air/water. Non-matching swords cost 2 durability/block.",
+    "description": "Excavate with held item ({item:\"empty\"}); pass floorBlock over air/water or support_missing. N(-z)/E(+x)/S(+z)/W(-x). Up to 32 steps: level tunnel clears (y, y+1) ahead; cardinal stairs_down (-1 Y/step) clears (y+1, y, y-1) ahead; cardinal stairs_up (+1 Y/step) clears y+2 overhead on step 1 and (y+1, y+2, y+3) ahead; shaft_down (-1 Y/step, direction optional) digs straight down beneath feet (for tree canopies, pillars, or vertical columns; stops on fluid, gravity blocks, stopOnBlocks, or >=4-block open drops once visible). stairs_down needs solid support beneath each step, as in an adjacent rock face; open air below a cliff edge or narrow bridge leaves the first step unsupported. Digging tunnel or stairs_down toward an existing ascending staircase removes its lower tread support. floorBlock bridges air/water. Non-matching swords cost 2 durability/block.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.excavate.input",
       "version": "1"

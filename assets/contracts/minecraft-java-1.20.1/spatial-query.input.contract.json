@@ -11,9 +11,28 @@
         "enum": [
           "anchors",
           "deepest",
-          "farthest"
+          "farthest",
+          "coverage"
         ],
-        "description": "query mode: anchors (default, observed stations/containers/resources), deepest (lowest visited grounded points near center), or farthest (farthest visited points along caller-chosen direction)"
+        "description": "query mode: anchors (default, observed landmarks), deepest (lowest visited points), farthest (along direction), or coverage (2D observed voxel coverage & blank gaps)"
+      },
+      "bounds": {
+        "type": "object",
+        "fields": {
+          "minX": {
+            "type": "number"
+          },
+          "maxX": {
+            "type": "number"
+          },
+          "minZ": {
+            "type": "number"
+          },
+          "maxZ": {
+            "type": "number"
+          }
+        },
+        "description": "optional horizontal block box to inspect in coverage mode (max 1024 blocks per axis; e.g. 0..431)"
       },
       "category": {
         "type": "string",
@@ -135,6 +154,13 @@
       "excludeFluids": {
         "type": "boolean",
         "description": "exclude points currently occupied by fluids in deepest/farthest modes (default true)"
+      },
+      "cellSize": {
+        "type": "number",
+        "integer": true,
+        "minimum": 16,
+        "maximum": 256,
+        "description": "optional 2D grid cell size in blocks for coverage mode (default 64; auto-widened if grid exceeds 16x16)"
       }
     },
     "optional": [
@@ -151,7 +177,9 @@
       "origin",
       "coneHalfAngleDeg",
       "yBand",
-      "excludeFluids"
+      "excludeFluids",
+      "bounds",
+      "cellSize"
     ]
   },
   "output": {

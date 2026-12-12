@@ -20,15 +20,18 @@ import {
   formatBlockLabelWithState,
   hasStateLabelAnnotation,
   isBlockVisuallyObserved,
+  isCaveVineBlock,
   isEntityOccludedByTerrain,
   isOpaqueOcclusionBlock,
   isTallBarrierBlock,
+  readCaveVineBerriesState,
   readOpenBlockState,
   type MinecraftEntityPathBarrier,
 } from "./blocks.ts";
 import { formatLeashHolderTarget } from "./leash.ts";
 import {
   buildCarriedEdibleEntry,
+  formatCraftableMushroomStewFragment,
   summarizeCarriedEdibleItems,
   type MinecraftCarriedEdibleItem,
 } from "./food.ts";
@@ -229,6 +232,7 @@ export interface MinecraftSnapshotBotView {
   /** The main-hand item stack, read directly from the SDK hand view. */
   readonly heldItem?: unknown;
   readonly time?: unknown;
+  readonly spawnPoint?: unknown;
   readonly isRaining?: unknown;
   readonly thunderState?: unknown;
   readonly world?: unknown;
@@ -253,6 +257,11 @@ export interface CaptureMinecraftSnapshotInput {
   readonly selfEntityId: number | null;
   /** Owner-tracked leash links from leashed entity id to holder entity id. */
   readonly leashHolders?: ReadonlyMap<number, number>;
+  /** Server-confirmed personal respawn point (bed or respawn anchor) when observed in this session. */
+  readonly personalRespawn?: {
+    readonly position: MinecraftBlockPosition;
+    readonly dimension: string;
+  } | null;
   /**
    * Owner-tracked sustained shield guard posture when connected:
    * `true` = raised/blocking, `false` = lowered, `null` = unconfirmed after a failed release,
@@ -640,6 +649,40 @@ function heldItemObservation(
   );
 }
 
+/**
+ * Head armor fact used by the hostile-approach watch to distinguish a carved
+ * pumpkin from an unprotected gaze. A readable empty slot is reported as
+ * `empty`; an unreadable slot stays `unknown` instead of being fabricated.
+ */
+function headEquipmentObservation(
+  bot: MinecraftSnapshotBotView,
+  observedAt: number
+): MinecraftObservation {
+  const key = "self.equipment.head";
+  const base = {
+    key,
+    subject: { kind: "self" as const },
+    propertyName: key,
+    origin: "local_sensor" as const,
+    method: "bot.inventory.slots[5]",
+  };
+  const slots = recordOf(bot.inventory)?.slots;
+  if (!Array.isArray(slots)) {
+    return observation({ ...base, status: "unknown" }, observedAt);
+  }
+  const head = recordOf(slots[5]);
+  const name = head === null ? null : nonEmptyStringOrNull(head.name);
+  if (name === null) {
+    return slots[5] === null || slots[5] === undefined
+      ? observation({ ...base, value: { type: "string", value: "empty" } }, observedAt)
+      : observation({ ...base, status: "unknown" }, observedAt);
+  }
+  return observation(
+    { ...base, value: { type: "string", value: normalizeEntityName(name) } },
+    observedAt
+  );
+}
+
 function heldItemDetails(
   name: string,
   durability: string | undefined,
@@ -942,6 +985,11 @@ export function readOwnOxygenLevel(bot: unknown): number | null {
 
 const MINECRAFT_DAY_TICKS = 24_000;
 const STATUS_SUMMARY_TIME_TICK_BUCKET = 100;
+const DUSK_START_TICK = 12_000;
+const DUSK_COUNTDOWN_WINDOW_TICKS = 3_600;
+const TICKS_PER_REAL_MINUTE = 1_200;
+const RESPAWN_DISTANCE_MIN_M = 32;
+const BED_CARRIED_DISTANCE_MIN_M = 48;
 
 type ObservedDaylightPhase = "day" | "dusk" | "night" | "dawn";
 
@@ -999,11 +1047,210 @@ function formatWorldDaylightSummary(
         ? ""
         : `(~${Math.floor(worldDaylight.timeOfDayTicks / STATUS_SUMMARY_TIME_TICK_BUCKET) * STATUS_SUMMARY_TIME_TICK_BUCKET}/${MINECRAFT_DAY_TICKS})`;
     summary.push(`time=${worldDaylight.daylight}${tickLabel}`);
+    if (worldDaylight.daylight === "day" && worldDaylight.timeOfDayTicks !== null) {
+      const ticksToDusk = DUSK_START_TICK - worldDaylight.timeOfDayTicks;
+      if (ticksToDusk > 0 && ticksToDusk <= DUSK_COUNTDOWN_WINDOW_TICKS) {
+        const mins = Math.ceil(ticksToDusk / TICKS_PER_REAL_MINUTE);
+        summary.push(ticksToDusk <= TICKS_PER_REAL_MINUTE ? "dusk_in=<1min" : `dusk_in=~${mins}min`);
+      }
+    }
   }
   if (worldDaylight.weather === "rain" || worldDaylight.weather === "thunder") {
     summary.push(`weather=${worldDaylight.weather}`);
   }
   return summary;
+}
+
+interface Prismarine118LightColumn {
+  readonly minY?: unknown;
+  readonly sections?: unknown;
+  readonly blockLightSections?: unknown;
+  readonly skyLightSections?: unknown;
+  readonly loadParsedLight?: unknown;
+  getBlockLight?(pos: Vec3): unknown;
+  getSkyLight?(pos: Vec3): unknown;
+}
+
+const PRISMARINE_118_SWAPPED_LIGHT_FN = new WeakMap<Function, boolean>();
+
+function isSwappedPrismarine118LightLoader(fn: Function): boolean {
+  const cached = PRISMARINE_118_SWAPPED_LIGHT_FN.get(fn);
+  if (cached !== undefined) return cached;
+  const swapped = String(fn).includes("readBuffer");
+  PRISMARINE_118_SWAPPED_LIGHT_FN.set(fn, swapped);
+  return swapped;
+}
+
+function finiteLightOrNull(value: unknown): number | null {
+  if (!isFiniteNumber(value)) return null;
+  const rounded = Math.trunc(value);
+  return rounded >= 0 && rounded <= 15 ? rounded : null;
+}
+
+function computeOverworldSkyDarken(
+  worldDaylight: ObservedWorldDaylight
+): { readonly darken: number; readonly isNight: boolean } | null {
+  if (worldDaylight.daylight === null) return null;
+  const t = worldDaylight.timeOfDayTicks;
+  let darken: number;
+  if (t !== null) {
+    if (t >= 12_000 && t < 13_000) {
+      darken = Math.round(((t - 12_000) / 1_000) * 11);
+    } else if (t >= 13_000 && t < 23_000) {
+      darken = 11;
+    } else if (t >= 23_000 && t < 23_500) {
+      darken = Math.round(((23_500 - t) / 500) * 11);
+    } else {
+      darken = 0;
+    }
+  } else {
+    darken = worldDaylight.daylight === "night" ? 11 : 0;
+  }
+  if (worldDaylight.weather === "thunder") {
+    darken = Math.min(11, darken + 2);
+  } else if (worldDaylight.weather === "rain") {
+    darken = Math.min(11, darken + 1);
+  }
+  return { darken, isNight: worldDaylight.daylight === "night" };
+}
+
+function directFeetBlockLightEmission(name: string | null): number {
+  switch (name) {
+    case "torch":
+    case "wall_torch":
+      return 14;
+    case "soul_torch":
+    case "soul_wall_torch":
+    case "soul_lantern":
+    case "soul_campfire":
+      return 10;
+    case "lantern":
+    case "glowstone":
+    case "sea_lantern":
+    case "shroomlight":
+    case "jack_o_lantern":
+    case "lava":
+    case "fire":
+    case "campfire":
+    case "beacon":
+    case "end_rod":
+    case "ochre_froglight":
+    case "verdant_froglight":
+    case "pearlescent_froglight":
+      return 15;
+    case "redstone_torch":
+    case "redstone_wall_torch":
+      return 7;
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Work around prismarine-chunk 1.18+ `loadParsedLight`, which decodes raw
+ * 2048-byte Minecraft light nibble sections via `BitArray.readBuffer`
+ * (big-endian 64-bit words), reversing the 8 bytes of every 16-block X row so
+ * chunk-local `x` is stored at `x ^ 14`. Self-disables automatically if an
+ * upstream chunk column stops using `readBuffer` or on synthetic test bots.
+ */
+function readPrismarine118Light(
+  bot: MinecraftSnapshotBotView,
+  x: number,
+  y: number,
+  z: number
+): { readonly blockLight: number | null; readonly skyLight: number | null } | null {
+  const world = bot.world;
+  if (!isRecord(world) || typeof world.getColumn !== "function") return null;
+  let column: unknown;
+  try {
+    column = (world.getColumn as (cx: number, cz: number) => unknown)(
+      x >> 4,
+      z >> 4
+    );
+  } catch {
+    return null;
+  }
+  if (!isRecord(column)) return null;
+  const c = column as Prismarine118LightColumn;
+  if (
+    typeof c.minY !== "number" ||
+    !Array.isArray(c.blockLightSections) ||
+    !Array.isArray(c.skyLightSections) ||
+    typeof c.loadParsedLight !== "function" ||
+    !isSwappedPrismarine118LightLoader(c.loadParsedLight) ||
+    typeof c.getBlockLight !== "function" ||
+    typeof c.getSkyLight !== "function"
+  ) {
+    return null;
+  }
+  if (Array.isArray(c.sections)) {
+    const sectionIdx = (y - c.minY) >> 4;
+    if (sectionIdx < 0 || sectionIdx >= c.sections.length) {
+      return { blockLight: null, skyLight: null };
+    }
+  }
+  const hasLoadedLight =
+    c.blockLightSections.some((section) => section != null) ||
+    c.skyLightSections.some((section) => section != null);
+  if (!hasLoadedLight) {
+    return { blockLight: null, skyLight: null };
+  }
+  const pos = new Vec3((x & 15) ^ 14, y, z & 15);
+  try {
+    return {
+      blockLight: finiteLightOrNull(c.getBlockLight(pos)),
+      skyLight: finiteLightOrNull(c.getSkyLight(pos)),
+    };
+  } catch {
+    return { blockLight: null, skyLight: null };
+  }
+}
+
+/**
+ * Formats an Overworld-only local light fact for `self.status_summary`.
+ * Nether and End omit `light=` because they have no sky light and different
+ * ambient/spawn rules (avoiding false `light=0/15` darkness readings in Nether).
+ * Never fabricates light when the feet block is unloaded or unreadable.
+ */
+function formatOverworldFeetLight(
+  bot: MinecraftSnapshotBotView,
+  dimension: string,
+  worldDaylight: ObservedWorldDaylight,
+  x: number,
+  y: number,
+  z: number,
+  feetBlock: unknown,
+  feetBlockName: string | null
+): string | null {
+  if (dimension !== "overworld" || feetBlockName === null || !isRecord(feetBlock)) {
+    return null;
+  }
+  const unswapped = readPrismarine118Light(bot, x, y, z);
+  let blockLight =
+    unswapped !== null ? unswapped.blockLight : finiteLightOrNull(feetBlock.light);
+  const skyLight =
+    unswapped !== null ? unswapped.skyLight : finiteLightOrNull(feetBlock.skyLight);
+  if (blockLight === null && skyLight === null) return null;
+
+  const selfEmission = directFeetBlockLightEmission(feetBlockName);
+  if (selfEmission > 0) {
+    blockLight = Math.max(blockLight ?? 0, selfEmission);
+  }
+
+  const skyInfo = computeOverworldSkyDarken(worldDaylight);
+  if (blockLight !== null && skyLight !== null) {
+    const effective =
+      skyLight === 0
+        ? blockLight
+        : skyInfo !== null
+          ? Math.max(blockLight, Math.max(0, skyLight - skyInfo.darken))
+          : null;
+    if (effective !== null) {
+      const nightTag = skyInfo?.isNight && skyLight > 0 ? ", night" : "";
+      return `light=${effective}/15 (block=${blockLight}, sky=${skyLight}${nightTag})`;
+    }
+  }
+  return `light=(block=${blockLight ?? "?"}, sky_exposure=${skyLight ?? "?"})`;
 }
 
 function trackedEntityOf(entities: unknown, id: number): Record<string, unknown> | null {
@@ -1190,7 +1437,7 @@ function selfStatusSummaryObservation(
   entity: Record<string, unknown> | null,
   position: MinecraftVec3 | null,
   observedAt: number,
-  { selfEntityId, leashHolders, deflecting }: Pick<CaptureMinecraftSnapshotInput, "selfEntityId" | "leashHolders" | "deflecting">,
+  { selfEntityId, leashHolders, deflecting, personalRespawn }: Pick<CaptureMinecraftSnapshotInput, "selfEntityId" | "leashHolders" | "deflecting" | "personalRespawn">,
   targetBlock?: MinecraftObservation,
   includeNotableBlocks = true,
   observedNotables?: ObservedNotableBlock[],
@@ -1216,13 +1463,29 @@ function selfStatusSummaryObservation(
   if (deflecting === true) parts.push("deflecting=true");
   if (foodVal !== null) {
     const satPart = satVal !== null ? `, sat=${satVal.toFixed(1)}` : "";
-    parts.push(`food=${foodVal}/20${satPart}`);
+    const foodInt = Math.trunc(foodVal);
+    const regenCapNote =
+      bot.isAlive !== false &&
+      healthVal !== null &&
+      healthVal > 0 &&
+      healthVal < 20 &&
+      foodInt >= 18
+        ? foodInt >= 20
+          ? satVal !== null && satVal > 0
+            ? " (regen_fast; full)"
+            : " (regen_active; full)"
+          : ` (regen_active; +${20 - foodInt} to cap)`
+        : "";
+    parts.push(`food=${foodVal}/20${satPart}${regenCapNote}`);
   }
   const slots = recordOf(bot.inventory)?.slots;
   const foodsByName = recordOf(recordOf(bot.registry)?.foodsByName);
   if (Array.isArray(slots) && foodsByName !== null) {
     const sampleCount = Math.min(slots.length, MAX_INVENTORY_SLOTS);
     const carriedEdible: MinecraftCarriedEdibleItem[] = [];
+    let redMushroomCount = 0;
+    let brownMushroomCount = 0;
+    let bowlCount = 0;
     let unreadableFoodSlot = false;
     for (let index = 9; index < sampleCount; index += 1) {
       const rawSlot = slots[index];
@@ -1237,12 +1500,20 @@ function selfStatusSummaryObservation(
         unreadableFoodSlot = true;
         break;
       }
+      if (itemName === "red_mushroom") redMushroomCount += itemCount;
+      else if (itemName === "brown_mushroom") brownMushroomCount += itemCount;
+      else if (itemName === "bowl") bowlCount += itemCount;
       if (Object.hasOwn(foodsByName, itemName)) {
         carriedEdible.push(buildCarriedEdibleEntry(index, itemName, itemCount, foodsByName));
       }
     }
     if (!unreadableFoodSlot) {
-      parts.push(summarizeCarriedEdibleItems(carriedEdible).summaryFragment);
+      const baseFood = summarizeCarriedEdibleItems(carriedEdible).summaryFragment;
+      const craftableStew = formatCraftableMushroomStewFragment(
+        { redMushroomCount, brownMushroomCount, bowlCount },
+        foodsByName,
+      );
+      parts.push(craftableStew === undefined ? baseFood : `${baseFood} ${craftableStew}`);
     }
   }
   const armor: string[] = [];
@@ -1264,7 +1535,54 @@ function selfStatusSummaryObservation(
     const equipped = armor.length > 0 ? ` [${armor.join(",")}]` : "";
     parts.push(`armor=${Number(points.toFixed(2))}/20 (toughness=${Number(toughness.toFixed(2))})${equipped}`);
   }
-  parts.push(...formatWorldDaylightSummary(readObservedWorldDaylight(bot), dimension));
+  const worldDaylight = readObservedWorldDaylight(bot);
+  parts.push(...formatWorldDaylightSummary(worldDaylight, dimension));
+  if (position !== null) {
+    let carriedBed = false;
+    let carriedRespawnAnchor = false;
+    if (Array.isArray(slots)) {
+      const sampleCount = Math.min(slots.length, MAX_INVENTORY_SLOTS);
+      for (let index = 9; index < sampleCount; index += 1) {
+        const itemName = nonEmptyStringOrNull(recordOf(slots[index])?.name);
+        if (itemName === null) continue;
+        if (itemName.endsWith("_bed")) carriedBed = true;
+        else if (itemName === "respawn_anchor") carriedRespawnAnchor = true;
+      }
+    }
+    let respawnDist: number | null = null;
+    const confirmedSameDim = personalRespawn != null && personalRespawn.dimension === dimension
+      ? personalRespawn.position
+      : null;
+    if (confirmedSameDim !== null) {
+      respawnDist = Math.hypot(
+        position.x - (confirmedSameDim.x + 0.5),
+        position.y - confirmedSameDim.y,
+        position.z - (confirmedSameDim.z + 0.5),
+      );
+      if (respawnDist >= RESPAWN_DISTANCE_MIN_M) {
+        parts.push(`respawn=(${confirmedSameDim.x},${confirmedSameDim.y},${confirmedSameDim.z}) ~${Math.round(respawnDist)}m away`);
+      }
+    } else if (dimension === "overworld") {
+      const worldSpawn = vec3OrNull(bot.spawnPoint);
+      if (worldSpawn !== null) {
+        respawnDist = Math.hypot(
+          position.x - worldSpawn.x,
+          position.y - worldSpawn.y,
+          position.z - worldSpawn.z,
+        );
+        if (respawnDist >= RESPAWN_DISTANCE_MIN_M) {
+          parts.push(
+            `world_spawn=(${Math.round(worldSpawn.x)},${Math.round(worldSpawn.y)},${Math.round(worldSpawn.z)}) ~${Math.round(respawnDist)}m away (personal respawn unconfirmed)`
+          );
+        }
+      }
+    }
+    if (dimension === "overworld" && (carriedBed || (respawnDist !== null && respawnDist >= BED_CARRIED_DISTANCE_MIN_M))) {
+      parts.push(`bed_carried=${carriedBed ? "yes" : "no"}`);
+    } else if (dimension === "the_nether" && carriedRespawnAnchor) {
+      parts.push("respawn_anchor_carried=yes");
+    }
+  }
   if (selfEntityId !== null && leashHolders !== undefined) {
     const heldIds = [...leashHolders]
       .filter(([id, holderId]) => holderId === selfEntityId && Number.isInteger(id) && id > 0)
@@ -1345,6 +1663,17 @@ function selfStatusSummaryObservation(
     const z = Math.floor(position.z);
     parts.push(`cell=(${x},${y},${z})`);
     if (biomeName !== null) parts.push(`biome=${biomeName}`);
+    const feetLightSummary = formatOverworldFeetLight(
+      bot,
+      dimension,
+      worldDaylight,
+      x,
+      y,
+      z,
+      feetBlock,
+      feetBlockName
+    );
+    if (feetLightSummary !== null) parts.push(feetLightSummary);
     // Strict overlap matches placeCell: touching a block face occupies no volume.
     const footprint = (center: number, cell: number) => {
       if (center - 0.3 < cell) return [cell - 1, cell];
@@ -1357,6 +1686,10 @@ function selfStatusSummaryObservation(
       const cells = xs.flatMap(bx => zs.map(bz => `(${bx},${y},${bz})`));
       parts.push(`body_cells=[${cells.join(",")}]`);
     }
+  }
+  const selfYawVal = finiteNumberOrNull(entity?.yaw);
+  if (selfYawVal !== null) {
+    parts.push(`facing=${formatYawFacing(selfYawVal)}`);
   }
   if (inLavaObserved) {
     parts.push("in_lava");
@@ -1382,6 +1715,8 @@ function selfStatusSummaryObservation(
     const readProperties = (x: number, y: number, z: number) => readBlockPropsSafe(readRaw(x, y, z));
     const isAirLike = (name: string | null): boolean =>
       name === "air" || name === "cave_air" || name === "void_air";
+    const isPortalBlock = (name: string | null): boolean =>
+      name === "nether_portal" || name === "end_portal" || name === "end_gateway";
     // The first two cells are already known to be air. Stop at the first
     // obstruction or gap in the loaded column.
     const readDeepDrop = (x: number, z: number): string => {
@@ -1393,7 +1728,22 @@ function selfStatusSummaryObservation(
       return "drop>16(open)";
     };
     const isSolidLike = (name: string | null): boolean =>
-      name !== null && !isAirLike(name) && name !== "water" && name !== "lava";
+      name !== null && !isAirLike(name) && !isPortalBlock(name) && name !== "water" && name !== "lava";
+    const isWalkablePassageFloor = (name: string | null): boolean =>
+      isSolidLike(name) &&
+      name !== "flowing_water" &&
+      name !== "flowing_lava" &&
+      name !== "fire" &&
+      name !== "soul_fire";
+    const isPassablePassageCell = (name: string | null): boolean =>
+      isAirLike(name) ||
+      name === "torch" ||
+      name === "wall_torch" ||
+      name === "soul_torch" ||
+      name === "soul_wall_torch" ||
+      name === "redstone_torch" ||
+      name === "redstone_wall_torch";
+    const MAX_OPEN_PASSAGE_PROBE = 6;
     const isClimbableStepBlock = (name: string | null): boolean =>
       name !== null &&
       isSolidLike(name) &&
@@ -1421,7 +1771,7 @@ function selfStatusSummaryObservation(
         readOpenBlockState(readProperties(x, by, z)) === true;
       const openUpperDoor = isDoor && openDoorOrGate && headName === feetName &&
         readOpenBlockState(readProperties(x, by + 1, z)) === true;
-      const atFloorLevel = isAirLike(feetName) || openDoorOrGate ||
+      const atFloorLevel = isAirLike(feetName) || openDoorOrGate || isPortalBlock(feetName) ||
         feetName?.endsWith("_carpet") === true || feetName?.endsWith("_pressure_plate") === true;
       const bottomSlabStep = feetName?.endsWith("_slab") === true &&
         readProperties(x, by, z)?.type === "bottom" &&
@@ -1438,15 +1788,54 @@ function selfStatusSummaryObservation(
         isClimbableStepBlock(upperTread) &&
         isAirLike(readName(x + dx, by + 2, z + dz)) &&
         isAirLike(readName(x + dx, by + 3, z + dz));
-      const stepUpKind: "stair_up" | "step_up" | null = isStairUp
-        ? "stair_up"
+      const stepUpKind: "ascending_stair" | "step_up" | null = isStairUp
+        ? "ascending_stair"
         : isStepUp
           ? "step_up"
           : null;
+      let passageKind: string | null = null;
+      if (isAirLike(feetName) && isPassablePassageCell(headName)) {
+        // Zero-x-ray corridor probe: advance strictly through loaded passable cells
+        // with walkable floor so confined feet_around distinguishes existing tunnels
+        // and descending stairs from 1-block alcoves or solid rock.
+        let openSteps = 0;
+        for (let step = 1; step <= MAX_OPEN_PASSAGE_PROBE; step += 1) {
+          const cx = bx + dx * step;
+          const cz = bz + dz * step;
+          const stepFeet = step === 1 ? feetName : readName(cx, by, cz);
+          const stepHead = step === 1 ? headName : readName(cx, by + 1, cz);
+          const stepFloor = readName(cx, by - 1, cz);
+          if (
+            !isPassablePassageCell(stepFeet) ||
+            !isPassablePassageCell(stepHead) ||
+            !isWalkablePassageFloor(stepFloor)
+          ) {
+            break;
+          }
+          openSteps = step;
+        }
+        if (openSteps >= 2) {
+          passageKind =
+            openSteps >= MAX_OPEN_PASSAGE_PROBE
+              ? `open_passage(>=${MAX_OPEN_PASSAGE_PROBE}m)`
+              : `open_passage(${openSteps}m)`;
+        } else if (
+          isAirLike(readName(x, by - 1, z)) &&
+          isWalkablePassageFloor(readName(x, by - 2, z)) &&
+          isPassablePassageCell(readName(x + dx, by, z + dz)) &&
+          isPassablePassageCell(readName(x + dx, by - 1, z + dz)) &&
+          isAirLike(readName(x + dx, by - 2, z + dz)) &&
+          isWalkablePassageFloor(readName(x + dx, by - 3, z + dz))
+        ) {
+          passageKind = "descending_stair(-1y/step)";
+        }
+      }
       return {
-        label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel, countsAsWall, stepUpKind,
+        label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel, countsAsWall, stepUpKind, passageKind,
       };
     });
+    const formatStepUpLabel = (kind: "ascending_stair" | "step_up", display: string): string =>
+      kind === "ascending_stair" ? `ascending_stair(+1y/step,${display})` : `${kind}(${display})`;
     const solidWallCount = neighbors.filter(({ countsAsWall }) => countsAsWall).length;
     if (inWaterObserved || solidWallCount >= 2) {
       const selfHeadName = readName(bx, by + 1, bz);
@@ -1461,10 +1850,13 @@ function selfStatusSummaryObservation(
           `head_block=${readAnnotatedLabel(selfHeadName, bx, by + 1, bz)}`
         );
       }
-      const feetAround = neighbors.flatMap(({ label, x, z, feetName, stepUpKind }) => {
+      const feetAround = neighbors.flatMap(({ label, x, z, feetName, stepUpKind, passageKind }) => {
         if (feetName === null) return [];
         const display = readAnnotatedLabel(feetName, x, by, z);
-        const formatted = stepUpKind !== null ? `${stepUpKind}(${display})` : display;
+        const formatted =
+          stepUpKind !== null
+            ? formatStepUpLabel(stepUpKind, display)
+            : (passageKind ?? display);
         return [`${label}(${x},${by},${z}):${formatted}`];
       });
       if (feetAround.length > 0) {
@@ -1515,13 +1907,26 @@ function selfStatusSummaryObservation(
       for (const { label, x, z, feetName, headName, openDoorOrGate, openUpperDoor, atFloorLevel, stepUpKind } of neighbors) {
         if (!atFloorLevel && feetName !== null && isSolidLike(feetName)) {
           const display = readAnnotatedLabel(feetName, x, by, z);
-          adjacent.push(`${label}(${x},${by},${z}):${stepUpKind ?? "wall"}(${display})`);
+          const formatted = stepUpKind !== null ? formatStepUpLabel(stepUpKind, display) : `wall(${display})`;
+          adjacent.push(`${label}(${x},${by},${z}):${formatted}`);
         } else if (atFloorLevel) {
           if (openDoorOrGate && feetName !== null) {
             adjacent.push(`${label}(${x},${by},${z}):open_passage(${readAnnotatedLabel(feetName, x, by, z)})`);
+          } else if (isPortalBlock(feetName) && feetName !== null) {
+            let portalFloorY = by;
+            for (let depth = 1; depth <= 3; depth += 1) {
+              if (readName(x, by - depth, z) === feetName) {
+                portalFloorY = by - depth;
+              } else {
+                break;
+              }
+            }
+            const floorSuffix = portalFloorY < by ? `,floor_y=${portalFloorY}` : "";
+            adjacent.push(`${label}(${x},${by},${z}):portal(${readAnnotatedLabel(feetName, x, by, z)}${floorSuffix})`);
           }
           if (!openUpperDoor && isSolidLike(headName)) {
-            adjacent.push(`${label}(${x},${by + 1},${z}):low_ceiling(${headName})`);
+            const ceilingTag = isPortalBlock(feetName) ? "portal_frame_top" : "low_ceiling";
+            adjacent.push(`${label}(${x},${by + 1},${z}):${ceilingTag}(${headName})`);
           }
           const floorName = readName(x, by - 1, z);
           if (isAirLike(floorName)) {
@@ -1593,21 +1998,33 @@ function selfStatusSummaryObservation(
         for (const [bName, candidates] of notableCandidates) {
           candidates.sort((left, right) => left.distSq - right.distSq);
           const isFluid = bName === "water" || bName === "lava";
+          const isCaveVine = isCaveVineBlock(bName);
           const isVisible = isFluid ? isFluidVisuallyObserved : isBlockVisuallyObserved;
           const limit = isFluid
             ? candidates.length
-            : Math.min(candidates.length, MAX_LOS_CHECKS_PER_TYPE);
+            : Math.min(candidates.length, isCaveVine ? 32 : MAX_LOS_CHECKS_PER_TYPE);
           let sawNonSource = false;
+          let sawBarrenVine = false;
           for (let i = 0; i < limit; i += 1) {
             const candidate = candidates[i]!;
             const isSource = isFluid &&
               readFluidLevel(readRaw(candidate.x, candidate.y, candidate.z)) === 0;
             if (sawNonSource && !isSource) continue;
+            const hasBerries = isCaveVine &&
+              readCaveVineBerriesState(readProperties(candidate.x, candidate.y, candidate.z)) === true;
+            if (sawBarrenVine && !hasBerries) continue;
             if (isFluid && isEnclosed(candidate)) continue;
             if (!isVisible(readName, eye, candidate, readProperties)) continue;
             notableNearest.push({ ...candidate, name: bName, isSource });
-            if (!isFluid || isSource) break;
-            sawNonSource = true;
+            if (isFluid) {
+              if (isSource) break;
+              sawNonSource = true;
+            } else if (isCaveVine) {
+              if (hasBerries) break;
+              sawBarrenVine = true;
+            } else {
+              break;
+            }
           }
         }
         if (notableNearest.length > 0) {
@@ -2025,6 +2442,79 @@ export function isEntityBaby({ name, metadata }: { name?: unknown; metadata?: un
   return index !== undefined && readProtocolSlot(metadata, index) === true;
 }
 
+/**
+ * Conditional neutral mobs are only hostile while provoked. The first version
+ * targets the two mobs that dominate live false `observed_hostile` stops
+ * (`enderman`, `zombified_piglin`); the remaining names are listed so callers
+ * share one vocabulary, but their metadata is only trusted when the generic
+ * Mob aggressive flag is readable.
+ */
+export const CONDITIONAL_NEUTRAL_MOBS: ReadonlySet<string> = new Set([
+  "enderman",
+  "zombified_piglin",
+  "piglin",
+  "spider",
+  "cave_spider",
+  "iron_golem",
+  "wolf",
+  "bee",
+  "polar_bear",
+  "llama",
+]);
+
+/** Mobility flags byte on every Mob (Java 1.20.1): bit 0x04 = aggressive. */
+const MOB_FLAGS_METADATA_INDEX = 15;
+const MOB_FLAG_AGGRESSIVE = 0x04;
+/** Enderman metadata after the Mob flags byte: screaming, then staring. */
+const ENDERMAN_SCREAMING_METADATA_INDEX = 17;
+const ENDERMAN_STARING_METADATA_INDEX = 18;
+
+/** Returns the generic Mob aggressive flag, or null when metadata is unreadable. */
+export function readEntityAggression(entity: { metadata?: unknown }): boolean | null {
+  if (entity.metadata == null) return null;
+  const raw = readProtocolSlot(entity.metadata, MOB_FLAGS_METADATA_INDEX);
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return (raw & MOB_FLAG_AGGRESSIVE) !== 0;
+}
+
+/** Reads the head armor item name (slot 5) from the player's inventory view. */
+export function readHeadEquipmentName(bot: { inventory?: unknown }): string | null {
+  const slots = recordOf(bot.inventory)?.slots;
+  if (!Array.isArray(slots)) return null;
+  const head = recordOf(slots[5]);
+  const raw = nonEmptyStringOrNull(head?.name);
+  return raw === null ? null : normalizeEntityName(raw);
+}
+
+/**
+ * Classifies a conditional neutral mob from directly observed metadata.
+ * `null` means the transport exposed no aggression evidence, so callers keep
+ * their conservative behavior instead of inventing a neutral state.
+ */
+export function readConditionalNeutralHostility(
+  entity: { name?: unknown; metadata?: unknown },
+  selfHeadEquipment: string | null
+): "provoked" | "unprovoked" | null {
+  const name = normalizeEntityName(nonEmptyStringOrNull(entity.name) ?? "");
+  if (!CONDITIONAL_NEUTRAL_MOBS.has(name)) return null;
+  const aggressive = readEntityAggression(entity);
+  if (name === "enderman") {
+    const screaming = entity.metadata == null
+      ? undefined
+      : readProtocolSlot(entity.metadata, ENDERMAN_SCREAMING_METADATA_INDEX);
+    const staring = entity.metadata == null
+      ? undefined
+      : readProtocolSlot(entity.metadata, ENDERMAN_STARING_METADATA_INDEX);
+    if (screaming === true || aggressive === true) return "provoked";
+    // A carved pumpkin blocks gaze-based provocation, so a staring flag alone
+    // (when not screaming or aggressive) is unprovoked while the pumpkin is worn.
+    if (staring === true) return selfHeadEquipment === "carved_pumpkin" ? "unprovoked" : "provoked";
+    if (screaming === false && staring === false) return "unprovoked";
+  }
+  if (aggressive === null) return null;
+  return aggressive ? "provoked" : "unprovoked";
+}
+
 export function readEntityHandItemName(
   entity: { name?: unknown; equipment?: unknown; heldItem?: unknown },
   hand: "main" | "off"
@@ -2081,6 +2571,16 @@ const LONG_RANGE_AERIAL_ENTITY_RADIUS: ReadonlyMap<string, number> = new Map([
   ["end_crystal", 96],
   ["ender_crystal", 96],
   ["wither", 96],
+]);
+
+/**
+ * Strict-LOS extended radii for village landmark entities when capturing with
+ * default snapshot bounds. Entities beyond `DEFAULT_RADIUS` are only kept when
+ * line of sight is verified clear against loaded terrain (zero x-ray).
+ */
+const LONG_RANGE_LANDMARK_ENTITY_RADIUS: ReadonlyMap<string, number> = new Map([
+  ["villager", 48],
+  ["iron_golem", 48],
 ]);
 
 /** Body-height fallback when the SDK does not expose an entity height. */
@@ -2156,7 +2656,8 @@ function collectEntities(
   selfPosition: MinecraftVec3 | null,
   selfEntityId: number | null,
   radius: number,
-  rawPlayers?: unknown
+  rawPlayers?: unknown,
+  allowExtendedVisibleRadius = false
 ): CollectedEntities {
   if (!isRecord(raw)) return { samples: [], complete: false };
   const entries = Object.values(raw);
@@ -2202,8 +2703,13 @@ function collectEntities(
     const aerialRadius = rawEntityName.length > 0
       ? LONG_RANGE_AERIAL_ENTITY_RADIUS.get(rawEntityName)
       : undefined;
+    const landmarkRadius =
+      allowExtendedVisibleRadius && rawEntityName.length > 0
+        ? LONG_RANGE_LANDMARK_ENTITY_RADIUS.get(rawEntityName)
+        : undefined;
+    const extendedRadius = aerialRadius ?? landmarkRadius;
     const effectiveRadius =
-      radius > 0 && aerialRadius !== undefined ? Math.max(radius, aerialRadius) : radius;
+      radius > 0 && extendedRadius !== undefined ? Math.max(radius, extendedRadius) : radius;
     if (distance > effectiveRadius) continue;
     seen.add(id);
     samples.push({ id, entity: value, position, distance });
@@ -2216,12 +2722,16 @@ function entityObservations(
   sample: EntitySample & EntityTraits,
   observedAt: number,
   leashedTo: string | null,
-  barrier: MinecraftEntityPathBarrier | null
+  barrier: MinecraftEntityPathBarrier | null,
+  selfHeadEquipment: string | null
 ): readonly MinecraftObservation[] {
   const keyPrefix = `entity.${sample.id}`;
   const subject: MinecraftObservationSubject = { kind: "entity", entityId: String(sample.id) };
   const type = nonEmptyStringOrNull(sample.entity.type);
   const name = nonEmptyStringOrNull(sample.entity.name);
+  const uuid = nonEmptyStringOrNull(
+    (sample.entity as { readonly uuid?: unknown }).uuid
+  )?.toLowerCase() ?? null;
   const observations: MinecraftObservation[] = [
     observation(
       {
@@ -2272,6 +2782,21 @@ function entityObservations(
       observedAt
     ),
   ];
+  if (uuid !== null) {
+    observations.push(
+      observation(
+        {
+          key: `${keyPrefix}.uuid`,
+          subject,
+          propertyName: "entity.uuid",
+          origin: "local_sensor",
+          method: "bot.entities",
+          value: { type: "string", value: uuid },
+        },
+        observedAt
+      )
+    );
+  }
   if (leashedTo !== null) {
     observations.push(observation({
       key: `${keyPrefix}.leashed_to`,
@@ -2312,6 +2837,36 @@ function entityObservations(
       origin: "reported", method: "entity.kind", value: { type: "string", value: category },
     }, observedAt));
   }
+  // Conditional neutral mobs stay neutral until directly observed otherwise.
+  // The sample carries only metadata the SDK exposed; no state is inferred.
+  const normalizedName = normalizeEntityName(name ?? "");
+  if (CONDITIONAL_NEUTRAL_MOBS.has(normalizedName)) {
+    const aggressive = readEntityAggression(sample.entity);
+    if (aggressive !== null) {
+      observations.push(observation({
+        key: `${keyPrefix}.aggressive`, subject, propertyName: "entity.aggressive",
+        origin: "local_sensor", method: "entity.metadata[15]",
+        value: { type: "boolean", value: aggressive },
+      }, observedAt));
+    }
+    const hostility = readConditionalNeutralHostility(
+      { name: normalizedName, metadata: sample.entity.metadata },
+      selfHeadEquipment
+    );
+    observations.push(
+      hostility === null
+        ? observation({
+            key: `${keyPrefix}.hostility`, subject, propertyName: "entity.hostility",
+            origin: "local_sensor", method: "entity.metadata", status: "unknown",
+            diagnostic: "conditional neutral aggression metadata is unavailable",
+          }, observedAt)
+        : observation({
+            key: `${keyPrefix}.hostility`, subject, propertyName: "entity.hostility",
+            origin: "local_sensor", method: "entity.metadata",
+            value: { type: "enum", value: hostility, namespace: "minecraft" },
+          }, observedAt)
+    );
+  }
   const dropped = droppedItemOf(sample.entity);
   if (dropped !== null) {
     observations.push(
@@ -2333,6 +2888,35 @@ function entityObservations(
     );
   }
   return observations;
+}
+
+const YAW_COMPASS_LABELS = [
+  "N(-Z)",
+  "NE(+X,-Z)",
+  "E(+X)",
+  "SE(+X,+Z)",
+  "S(+Z)",
+  "SW(-X,+Z)",
+  "W(-X)",
+  "NW(-X,-Z)",
+] as const;
+
+/**
+ * Format a Mineflayer radian yaw (0=N/-Z, -PI/2=E/+X, +-PI=S/+Z, +PI/2=W/-X)
+ * as an explicit compass-and-axis tag so callers do not confuse it with vanilla F3 yaw.
+ */
+export function formatYawFacing(yaw: number): string {
+  const twoPi = Math.PI * 2;
+  const clockwiseFromNorth = (((-yaw) % twoPi) + twoPi) % twoPi;
+  const octant = Math.floor((clockwiseFromNorth + Math.PI / 8) / (Math.PI / 4)) % 8;
+  return YAW_COMPASS_LABELS[octant]!;
+}
+
+/** Describe Mineflayer pitch (>0 up, <0 down, ~0 level) in plain factual terms. */
+export function formatPitchTilt(pitch: number): "up" | "down" | "level" {
+  if (pitch > 0.1) return "up";
+  if (pitch < -0.1) return "down";
+  return "level";
 }
 
 function relativeBearingTag(
@@ -3170,7 +3754,7 @@ export function captureMinecraftSnapshot(
       entity,
       position,
       observedAt,
-      { selfEntityId, leashHolders, deflecting: input.deflecting },
+      { selfEntityId, leashHolders, deflecting: input.deflecting, personalRespawn: input.personalRespawn },
       targetBlockObs,
       includeNotableBlocks,
       observedNotables,
@@ -3213,6 +3797,7 @@ export function captureMinecraftSnapshot(
     }
   }
   observations.push(heldItemObservation(bot, observedAt));
+  observations.push(headEquipmentObservation(bot, observedAt));
   const { shieldBlocking } = input;
   const blockingLabel = shieldBlocking === undefined ? undefined : `blocking=${shieldBlocking ?? "unknown"}`;
   observations.push(heldItemSummaryObservation(bot, observedAt, blockingLabel));
@@ -3273,12 +3858,14 @@ export function captureMinecraftSnapshot(
     const holderId = leashHolders?.get(id);
     return holderId === undefined ? null : leashHolderLabel(holderId, selfEntityId, bot.entities);
   };
+  const allowExtendedVisibleRadius = input.options?.radius === undefined;
   const entities = collectEntities(
     bot.entities,
     position,
     selfEntityId,
     radius,
-    (bot as { readonly players?: unknown }).players
+    (bot as { readonly players?: unknown }).players,
+    allowExtendedVisibleRadius
   );
   const vehicleId =
     isRecord(bot.vehicle) && isFiniteNumber(bot.vehicle.id)
@@ -3296,6 +3883,16 @@ export function captureMinecraftSnapshot(
   let shotOccluded = false;
   let shotTerrainOccluded = false;
   let shotOccludedBy: MinecraftEntityPathBarrier | null = null;
+  // Zero-x-ray guard: entities only admitted via extended visible radius
+  // (> `radius` and not an aerial boss/crystal or active shot target) must
+  // never pass when line-of-sight verification cannot run.
+  const requiresStrictLineOfSight = (sample: EntitySample): boolean => {
+    if (sample.distance <= radius) return false;
+    if (sample === shotSample) return false;
+    if (vehicleId !== null && sample.id === vehicleId) return false;
+    const name = normalizeEntityName(nonEmptyStringOrNull(sample.entity.name) ?? "");
+    return !LONG_RANGE_AERIAL_ENTITY_RADIUS.has(name);
+  };
   const samples =
     position !== null && typeof bot.blockAt === "function" && snapshotBlockCache !== undefined
       ? (() => {
@@ -3326,7 +3923,7 @@ export function captureMinecraftSnapshot(
             Math.floor(eye.z)
           );
           if (eyeBlockName === null || isOpaqueOcclusionBlock(eyeBlockName)) {
-            return entities.samples;
+            return entities.samples.filter((sample) => !requiresStrictLineOfSight(sample));
           }
           return entities.samples.filter((sample) => {
             if (vehicleId !== null && sample.id === vehicleId) return true;
@@ -3352,7 +3949,7 @@ export function captureMinecraftSnapshot(
             );
           });
         })()
-      : entities.samples;
+      : entities.samples.filter((sample) => !requiresStrictLineOfSight(sample));
   const visibleShot = shotSample !== undefined && samples.includes(shotSample);
   const shotVelocity = visibleShot ? vec3OrNull(shotSample.entity.velocity) : null;
   const rawShot = shootTargetId === undefined ? null : recordOf(recordOf(bot.entities)?.[shootTargetId]);
@@ -3432,8 +4029,15 @@ export function captureMinecraftSnapshot(
   }
   let observedEntities = 0;
   let remainingEntityBudget = entityBudget;
+  const selfHeadEquipment = readHeadEquipmentName(bot);
   for (const { id } of observedSamples) {
-    const facts = entityObservations(sampledEntities.get(id)!, observedAt, leashedToOf(id), barriers.get(id) ?? null);
+    const facts = entityObservations(
+      sampledEntities.get(id)!,
+      observedAt,
+      leashedToOf(id),
+      barriers.get(id) ?? null,
+      selfHeadEquipment
+    );
     if (facts.length > remainingEntityBudget) break;
     observations.push(...facts);
     remainingEntityBudget -= facts.length;

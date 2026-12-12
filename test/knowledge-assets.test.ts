@@ -232,6 +232,253 @@ test("Java 1.20.1 knowledge describes piglin bartering and merchant trading boun
   }
 });
 
+test("Java 1.20.1 knowledge documents objective biome passive-mob, spider/string, and fishing rules without strategy text", async () => {
+  const plan = await loadKnowledgePlan({ onlyAssetId: "overworld-biomes-mobs-and-food" });
+  const entry = plan.entries[0];
+  assert.ok(entry);
+  assert.deepEqual(entry.input.applicability, { gameVersion: "1.20.1", edition: "java" });
+
+  const sections = entry.input.content.split(/\n(?=## )/);
+  const checks: readonly {
+    readonly sectionId: string;
+    readonly facts: ReadonlyArray<readonly [string, RegExp]>;
+  }[] = [
+    {
+      sectionId: "passive-mob-biomes",
+      facts: [
+        ["snowy_plains lacks farm livestock", /snowy_plains[\s\S]*不自然生成[^。]*cow[^。]*sheep[^。]*pig[^。]*chicken/],
+        ["snowy_taiga has sweet_berry_bush", /snowy_taiga[\s\S]*sweet_berry_bush/],
+        ["dark_forest giant and ground mushrooms drop stew ingredients", /dark_forest[\s\S]*red_mushroom_block[\s\S]*brown_mushroom_block[\s\S]*mushroom_stem[\s\S]*0–2[\s\S]*mushroom_stew[\s\S]*knowledge:food-and-hunger-values#stews-and-mushrooms/],
+        ["passive mob cap", /passive mob cap = 10/],
+      ],
+    },
+    {
+      sectionId: "hostile-mob-spawning-and-string",
+      facts: [
+        ["spider width/light rules exclude 1x2 tunnels", /1×2[^。]*不满足[^。]*蜘蛛/],
+        ["cobweb yields string with sword", /cobweb[\s\S]*\*_sword[\s\S]*string/],
+      ],
+    },
+    {
+      sectionId: "fishing-basics",
+      facts: [
+        ["fishing rod recipe and frozen_river open water", /fishing_rod[\s\S]*3[^。]*stick[\s\S]*2[^。]*string[\s\S]*frozen_river/],
+      ],
+    },
+  ];
+  for (const { sectionId, facts } of checks) {
+    const section = sections.find((part) => part.startsWith(`## ${sectionId} |`));
+    assert.ok(section, sectionId);
+    for (const [label, pattern] of facts) {
+      assert.match(section, pattern, `${sectionId}: ${label}`);
+    }
+    assert.doesNotMatch(section, /建议|推荐|优先选择|最佳路线|攻略|战术|准备清单/, `${sectionId}: strategy text`);
+  }
+  const searchTerms = sections.find((part) => part.startsWith("## Search terms\n"));
+  const terms = searchTerms?.split("\n")[1]?.split(" · ");
+  for (const alias of [
+    "snowy_plains",
+    "snowy_taiga",
+    "sweet_berry_bush",
+    "dark_forest",
+    "red_mushroom_block",
+    "brown_mushroom_block",
+    "mushroom_stew",
+    "spider",
+    "cobweb",
+    "string",
+    "fishing_rod",
+  ]) {
+    assert.ok(terms?.includes(alias), `missing search alias ${alias}`);
+  }
+});
+
+test("Java 1.20.1 knowledge documents objective mushroom stew, bowl, giant mushroom drop, and stew food rules without strategy text", async () => {
+  const plan = await loadKnowledgePlan({ onlyAssetId: "food-and-hunger-values" });
+  const entry = plan.entries[0];
+  assert.ok(entry);
+  assert.deepEqual(entry.input.applicability, { gameVersion: "1.20.1", edition: "java" });
+
+  const sections = entry.input.content.split(/\n(?=## )/);
+  const checks: readonly {
+    readonly sectionId: string;
+    readonly facts: ReadonlyArray<readonly [string, RegExp]>;
+  }[] = [
+    {
+      sectionId: "values",
+      facts: [
+        ["mushroom_stew hunger and saturation", /\| mushroom_stew \| 6 \| 7\.2 \|/],
+        ["rabbit_stew hunger and saturation", /\| rabbit_stew \| 10 \| 12 \|/],
+        ["suspicious_stew hunger and saturation", /\| suspicious_stew \| 6 \| 7\.2 \|/],
+      ],
+    },
+    {
+      sectionId: "stews-and-mushrooms",
+      facts: [
+        ["bowl recipe uses 3 planks on 3x3 table including nether planks", /`bowl`[\s\S]*3×3[\s\S]*`3`[^。]*crimson_planks[\s\S]*warped_planks[\s\S]*`4` 个 `bowl`/],
+        ["mushroom_stew crafts in 2x2 inventory and returns empty bowl", /`mushroom_stew`[\s\S]*`red_mushroom`[\s\S]*`brown_mushroom`[\s\S]*`bowl`[\s\S]*2×2[\s\S]*返还 `1` 个空 `bowl`/],
+        ["giant mushroom blocks drop 0-2 mushrooms while mushroom_stem drops none", /`red_mushroom_block`[\s\S]*`brown_mushroom_block`[\s\S]*0–2[\s\S]*`mushroom_stem`[^。]*不掉落小蘑菇/],
+        ["rabbit_stew and suspicious_stew dynamic recipe boundary", /`rabbit_stew`[\s\S]*`cooked_rabbit`[\s\S]*`suspicious_stew`[\s\S]*crafting_special_suspiciousstew/],
+      ],
+    },
+    {
+      sectionId: "limits",
+      facts: [
+        ["hunger cap 20 clips overflow without carryover", /上限固定为 `20`[\s\S]*溢出截断[\s\S]*20 - food[\s\S]*永久浪费/],
+        ["full hunger blocks regular food except special items", /`food=20`[\s\S]*无法食用[\s\S]*golden_apple[\s\S]*honey_bottle/],
+        ["two-tier natural regeneration thresholds 18+ vs 20+sat", /`food >= 18`[\s\S]*慢速自然回血[\s\S]*`food = 20`[\s\S]*`saturation > 0`[\s\S]*快速自然回血/],
+      ],
+    },
+  ];
+  for (const { sectionId, facts } of checks) {
+    const section = sections.find((part) => part.startsWith(`## ${sectionId} |`));
+    assert.ok(section, sectionId);
+    for (const [label, pattern] of facts) {
+      assert.match(section, pattern, `${sectionId}: ${label}`);
+    }
+    assert.doesNotMatch(section, /建议|推荐|优先选择|最佳路线|攻略|战术|准备清单/, `${sectionId}: strategy text`);
+  }
+  const searchTerms = sections.find((part) => part.startsWith("## Search terms\n"));
+  const terms = searchTerms?.split("\n")[1]?.split(" · ");
+  for (const alias of [
+    "蘑菇煲",
+    "蘑菇",
+    "巨型蘑菇",
+    "碗",
+    "mushroom_stew",
+    "red_mushroom",
+    "brown_mushroom",
+    "red_mushroom_block",
+    "brown_mushroom_block",
+    "bowl",
+    "rabbit_stew",
+    "suspicious_stew",
+  ]) {
+    assert.ok(terms?.includes(alias), `missing search alias ${alias}`);
+  }
+});
+
+test("Java 1.20.1 P0 and P1 wiki knowledge assets are factual, version-scoped, and free of strategy text", async () => {
+  const specs: readonly {
+    readonly assetId: string;
+    readonly sectionId: string;
+    readonly facts: ReadonlyArray<readonly [string, RegExp]>;
+    readonly aliases: readonly string[];
+  }[] = [
+    {
+      assetId: "overworld-hostile-mobs",
+      sectionId: "creeper",
+      facts: [["creeper fuse and cancel distance", /30[\s\S]*1\.5[\s\S]*7/]],
+      aliases: ["creeper", "stray", "phantom", "slime"],
+    },
+    {
+      assetId: "lighting-and-mob-proofing",
+      sectionId: "powder-snow",
+      facts: [["leather_boots prevents sinking", /leather_boots[\s\S]*不会下陷/]],
+      aliases: ["block_light", "torch", "powder_snow", "leather_boots"],
+    },
+    {
+      assetId: "day-night-and-weather",
+      sectionId: "day-night-cycle",
+      facts: [["24000 ticks = 20 minutes", /24000[^。]*20/]],
+      aliases: ["time_of_day", "thunderstorm", "lightning_rod"],
+    },
+    {
+      assetId: "overworld-structures",
+      sectionId: "underground-structures",
+      facts: [["mineshaft cobweb and warden shrieker", /mineshaft[\s\S]*cobweb[\s\S]*sculk_shrieker[\s\S]*warden/]],
+      aliases: ["village", "mineshaft", "ruined_portal", "deep_dark"],
+    },
+    {
+      assetId: "netherite-and-smithing",
+      sectionId: "smithing-template-1201",
+      facts: [["1.20.1 smithing template and 7 diamond duplication", /netherite_upgrade_smithing_template[\s\S]*7[^。]*diamond/]],
+      aliases: ["ancient_debris", "netherite_upgrade_smithing_template", "smithing_table"],
+    },
+    {
+      assetId: "enchantments-catalog",
+      sectionId: "durability-and-treasure",
+      facts: [["mending is treasure-only", /mending[\s\S]*绝不会[^。]*附魔台/]],
+      aliases: ["protection", "silk_touch", "fortune", "mending", "looting"],
+    },
+    {
+      assetId: "utility-blocks-and-containers",
+      sectionId: "processing-stations",
+      facts: [["campfire cooks 4 items without fuel and stonecutter 1:1", /campfire[\s\S]*4[\s\S]*无需消耗额外燃料[\s\S]*stonecutter[\s\S]*1:1/]],
+      aliases: ["campfire", "stonecutter", "composter", "ender_chest", "shulker_box"],
+    },
+    {
+      assetId: "block-physics-and-building",
+      sectionId: "collision-and-building-constraints",
+      facts: [["fence height 1.5 and player leaves persistent", /1\.5[\s\S]*persistent=true/]],
+      aliases: ["falling_block", "silk_touch", "waterlogged", "iron_door"],
+    },
+    {
+      assetId: "lava-generation-and-mechanics",
+      sectionId: "deep-lava-aquifers",
+      facts: [
+        ["deep lava aquifer surface at Y=-54 and pool body Y=-55..bedrock", /Y=-54[\s\S]*Y=-55[\s\S]*基岩/],
+        ["digging at Y=-55..-63 breaches sidewall or floor from below", /Y=-55[\s\S]*Y=-63[\s\S]*侧壁或池底/],
+        ["pre-1.18 Y=11 rule does not apply to Java 1.20.1", /Y=11[\s\S]*不适用于原版 Java 1\.20\.1/],
+      ],
+      aliases: ["岩浆", "熔岩", "岩浆湖", "熔岩含水层", "lava", "lava aquifer", "lavaSourceConversion"],
+    },
+    {
+      assetId: "lava-generation-and-mechanics",
+      sectionId: "lava-flow-and-source",
+      facts: [
+        ["overworld flow 3 blocks / 30 ticks and non-renewable lavaSourceConversion=false", /3[\s\S]*30[\s\S]*lavaSourceConversion[\s\S]*false/],
+      ],
+      aliases: ["lava source", "lake_lava_surface", "lake_lava_underground", "spring_lava"],
+    },
+    {
+      assetId: "ore-distribution-and-search",
+      sectionId: "additional-ore-distributions",
+      facts: [
+        ["distinguishes Y=-54 surface from Y=-55 pool body and cross-links lava doc", /Y=-54[\s\S]*Y=-55[\s\S]*knowledge:lava-generation-and-mechanics/],
+      ],
+      aliases: ["岩浆", "熔岩", "岩浆湖", "熔岩含水层", "lava"],
+    },
+    {
+      assetId: "obsidian-and-portal-building",
+      sectionId: "harvesting-or-casting",
+      facts: [
+        ["cross-links lava generation mechanics", /knowledge:lava-generation-and-mechanics/],
+      ],
+      aliases: ["岩浆湖", "熔岩湖", "lava pool"],
+    },
+    {
+      assetId: "water-and-fluids",
+      sectionId: "fluid-reactions",
+      facts: [
+        ["cross-links lava generation mechanics", /knowledge:lava-generation-and-mechanics/],
+      ],
+      aliases: ["岩浆湖", "熔岩湖", "lava"],
+    },
+  ];
+
+  for (const { assetId, sectionId, facts, aliases } of specs) {
+    const plan = await loadKnowledgePlan({ onlyAssetId: assetId });
+    const entry = plan.entries[0];
+    assert.ok(entry, assetId);
+    assert.deepEqual(entry.input.applicability, { gameVersion: "1.20.1", edition: "java" }, assetId);
+
+    const sections = entry.input.content.split(/\n(?=## )/);
+    const section = sections.find((part) => part.startsWith(`## ${sectionId} |`));
+    assert.ok(section, `${assetId}#${sectionId}`);
+    for (const [label, pattern] of facts) {
+      assert.match(section, pattern, `${assetId}#${sectionId}: ${label}`);
+    }
+    assert.doesNotMatch(entry.input.content, /建议|推荐|优先选择|最佳路线|攻略|战术|准备清单/, `${assetId}: strategy text`);
+
+    const searchTerms = sections.find((part) => part.startsWith("## Search terms\n"));
+    const terms = searchTerms?.split("\n")[1]?.split(" · ");
+    for (const alias of aliases) {
+      assert.ok(terms?.includes(alias), `${assetId}: missing search alias ${alias}`);
+    }
+  }
+});
+
 test("plan accepts optional declaration fields without inventing them", () => {
   const plan = createKnowledgeAssetPlan(
     planInput({

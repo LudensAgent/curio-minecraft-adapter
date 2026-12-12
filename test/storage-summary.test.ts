@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { findItem } from "../src/capabilities/facts.ts";
+import { findItem, querySpatial } from "../src/capabilities/facts.ts";
 import {
   createMinecraftContainerLedger,
   formatRememberedStorageObservation,
@@ -585,8 +585,8 @@ test("findItem reports wildcard breakdowns and bases request sufficiency on veri
     assert.deepEqual(result.containers.filter(({ blockName }) => blockName === "furnace").map(({ items }) => items),
       [[{ item: "coal", count: 31, slots: [1] }], [{ item: "coal", count: 7, slots: [1] }]]);
     assert.ok(result.summary.includes(`[${chestItems.map(([item, count]) => `${item} x${count}`).join(", ")}] (prior_session)`), result.summary);
-    assert.match(result.summary, /furnace@\(-164,64,-41\) [\d.]+m \[coal x31\] \(prior_session\)/);
-    assert.match(result.summary, /furnace@\(-178,66,-43\) [\d.]+m \[coal x7\] \(prior_session\)/);
+    assert.match(result.summary, /furnace@\(-164,64,-41\) [\d.]+m W \[coal x31\] \(prior_session\)/);
+    assert.match(result.summary, /furnace@\(-178,66,-43\) [\d.]+m W \+2y \[coal x7\] \(prior_session\)/);
     assert.match(result.summary, /confirmed_empty=1/);
   });
 
@@ -953,4 +953,261 @@ test("container ledger shortens verified staleness window for smelting stations 
     assert.equal(ledger.readAll(tc.freshAt)[0]?.stale, false, `${tc.label} fresh`);
     assert.equal(ledger.readAll(tc.staleAt)[0]?.stale, true, `${tc.label} stale`);
   }
+});
+
+test("findItem includes compass bearing and signed elevation delta for same-dimension containers", async () => {
+  const fixture = {
+    body: {
+      captureSnapshot: () => ({
+        captureId: "cap-bearing",
+        snapshotSeq: 1,
+        capturedAt: 15_000,
+        sourceId: "minecraft-mineflayer",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        worldIdentity: "world-a",
+        dimension: "overworld",
+        onlineState: "online" as const,
+        scope: {
+          radius: 16,
+          maxEntities: 16,
+          maxInventorySlots: 46,
+          observations: 2,
+          truncated: false,
+          domains: ["self", "inventory"],
+        },
+        completeness: "complete" as const,
+        observations: [
+          {
+            key: "self.position",
+            subject: { kind: "self" as const },
+            property: { namespace: "minecraft", name: "position" },
+            status: "observed" as const,
+            value: { type: "json" as const, schemaId: "minecraft.vec3.v1", value: { x: -2, y: 67, z: -3 } },
+            origin: "current_view" as const,
+            observedAt: 15_000,
+            method: "state",
+            evidenceRef: "e0",
+          },
+          {
+            key: "inventory.empty_slots",
+            subject: { kind: "self" as const },
+            property: { namespace: "minecraft", name: "inventory.empty_slots" },
+            status: "observed" as const,
+            value: { type: "number" as const, value: 36 },
+            origin: "current_view" as const,
+            observedAt: 15_000,
+            method: "state",
+            evidenceRef: "e1",
+          },
+        ],
+      }),
+      readContainerFacts: () => [
+        makeContainerFact({
+          blockName: "furnace",
+          position: { x: 30, y: 18, z: -46 },
+          fromPriorSession: true,
+          stale: true,
+          slots: [windowSlot(0, "raw_iron", 7)],
+        }),
+        makeContainerFact({
+          blockName: "chest",
+          position: { x: 6, y: 67, z: -3 },
+          slots: [windowSlot(0, "raw_iron", 2)],
+        }),
+        makeContainerFact({
+          blockName: "chest",
+          dimension: "nether",
+          position: { x: 0, y: 64, z: 0 },
+          slots: [windowSlot(0, "raw_iron", 4)],
+        }),
+      ],
+      readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+        facts: positions.map((pos) => ({
+          status: "observed" as const,
+          block: pos.y === 18 ? "furnace" : "chest",
+        })),
+      }),
+      readEnvironmentIdentity: () => ({
+        adapterId: "minecraft-mineflayer",
+        worldIdentity: "world-a",
+        dimension: "overworld",
+        onlineState: "online" as const,
+        environmentRevision: "rev-1",
+      }),
+    },
+    spatial: {
+      createScope: (dim: string) => ({ dim }),
+      searchAnchors: async () => ({
+        anchors: [
+          {
+            category: "container",
+            label: "barrel",
+            coordinates: [-2, 72, 7],
+            observedAt: 14_000,
+            stale: false,
+          },
+        ],
+        truncated: false,
+      }),
+    },
+    clock: () => 15_000,
+  };
+
+  for (const [label, query, expected, forbidden] of [
+    [
+      "specific item includes bearing and negative elevation",
+      "raw_iron",
+      [
+        "chest@(6,67,-3) 8.5m E x2 [w0]",
+        "furnace@(30,18,-46) 72.2m NE -49y x7 [w0] (prior_session)",
+        "chest@(0,64,0) [nether] x4 [w0]",
+        "unopened_containers=1 [barrel@(-2,72,7) 11.9m S +5y]",
+      ],
+      [],
+    ],
+    [
+      "wildcard query also includes bearing and elevation",
+      "*",
+      [
+        "chest@(6,67,-3) 8.5m E [raw_iron x2]",
+        "furnace@(30,18,-46) 72.2m NE -49y [raw_iron x7] (prior_session)",
+      ],
+      [],
+    ],
+  ] as const) {
+    const result = await findItem(fixture as never, { item: query });
+    for (const piece of expected) {
+      assert.ok(result.summary.includes(piece), `${label}: missing "${piece}" in ${result.summary}`);
+    }
+    for (const piece of forbidden) {
+      assert.ok(!result.summary.includes(piece), `${label}: unexpected "${piece}" in ${result.summary}`);
+    }
+  }
+});
+
+test("querySpatial appends factual container ledger previews while keeping unopened and broken containers clean", async () => {
+  const containerFacts = [
+    makeContainerFact({
+      blockName: "furnace",
+      position: { x: 30, y: 18, z: -46 },
+      fromPriorSession: true,
+      stale: true,
+      slots: [windowSlot(0, "raw_iron", 7)],
+    }),
+    makeContainerFact({
+      blockName: "chest",
+      position: { x: 25, y: 18, z: -46 },
+      slots: [
+        windowSlot(0, "cobblestone", 64),
+        windowSlot(1, "coal", 12),
+        windowSlot(2, "torch", 8),
+        windowSlot(3, "stick", 4),
+      ],
+    }),
+    makeContainerFact({
+      blockName: "barrel",
+      position: { x: 24, y: 18, z: -46 },
+      confirmedEmpty: true,
+      slots: [],
+    }),
+    makeContainerFact({
+      blockName: "chest",
+      position: { x: 26, y: 18, z: -46 },
+      stale: true,
+      slots: [windowSlot(0, "iron_ingot", 3)],
+    }),
+    makeContainerFact({
+      blockName: "chest",
+      position: { x: 27, y: 18, z: -46 },
+      slots: [windowSlot(0, "diamond", 2)],
+    }),
+  ];
+  const blockAt = new Map<string, string>([
+    ["30,18,-46", "furnace"],
+    ["25,18,-46", "chest"],
+    ["24,18,-46", "barrel"],
+    ["26,18,-46", "chest"],
+    // Broken container must not project stale ledger contents.
+    ["27,18,-46", "air"],
+  ]);
+  const fixture = {
+    body: {
+      captureSnapshot: () => ({
+        captureId: "cap-spatial-container",
+        snapshotSeq: 1,
+        capturedAt: 15_000,
+        sourceId: "minecraft-mineflayer",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+        worldIdentity: "world-a",
+        dimension: "overworld",
+        onlineState: "online" as const,
+        scope: {
+          radius: 16,
+          maxEntities: 16,
+          maxInventorySlots: 46,
+          observations: 1,
+          truncated: false,
+          domains: ["self"],
+        },
+        completeness: "complete" as const,
+        observations: [
+          {
+            key: "self.position",
+            subject: { kind: "self" as const },
+            property: { namespace: "minecraft", name: "position" },
+            status: "observed" as const,
+            value: { type: "json" as const, schemaId: "minecraft.vec3.v1", value: { x: 22, y: 18, z: -46 } },
+            origin: "current_view" as const,
+            observedAt: 15_000,
+            method: "state",
+            evidenceRef: "e0",
+          },
+        ],
+      }),
+      readContainerFacts: () => containerFacts,
+      readBlocks: (positions: readonly { x: number; y: number; z: number }[]) => ({
+        facts: positions.map((pos) => ({
+          status: "observed" as const,
+          block: blockAt.get(`${pos.x},${pos.y},${pos.z}`) ?? "chest",
+        })),
+      }),
+      readEnvironmentIdentity: () => ({
+        adapterId: "minecraft-mineflayer",
+        worldIdentity: "world-a",
+        dimension: "overworld",
+        onlineState: "online" as const,
+        environmentRevision: "rev-1",
+      }),
+    },
+    spatial: {
+      createScope: (dim: string) => ({ dim }),
+      searchAnchors: async () => ({
+        anchors: [
+          { category: "container", label: "furnace", coordinates: [30, 18, -46], observedAt: 1_000, stale: true, origin: "self_placed" },
+          { category: "container", label: "chest", coordinates: [25, 18, -46], observedAt: 14_000, stale: false },
+          { category: "container", label: "barrel", coordinates: [24, 18, -46], observedAt: 14_000, stale: false },
+          { category: "container", label: "chest", coordinates: [26, 18, -46], observedAt: 2_000, stale: true },
+          { category: "container", label: "chest", coordinates: [27, 18, -46], observedAt: 14_000, stale: false },
+          { category: "container", label: "barrel", coordinates: [28, 18, -46], observedAt: 14_000, stale: false },
+        ],
+        truncated: false,
+      }),
+    },
+    clock: () => 15_000,
+  };
+
+  const result = await querySpatial(fixture as never, { category: "container" });
+  assert.equal(result.status, "completed");
+  for (const [label, expected] of [
+    ["prior-session furnace preview", "furnace@(30,18,-46) 8.5m E [self-placed] [remembered: raw_iron x7 (prior_session)] (stale)"],
+    ["verified chest bounded top-3 preview", "chest@(25,18,-46) 3.6m E [stored: cobblestone x64, coal x12, torch x8, +1]"],
+    ["verified confirmed-empty barrel", "barrel@(24,18,-46) 2.6m E [stored: empty]"],
+    ["stale same-session chest preview", "chest@(26,18,-46) 4.6m E [remembered: iron_ingot x3 (stale)] (stale)"],
+    ["unopened barrel has no fabricated preview", "barrel@(28,18,-46) 6.5m E"],
+  ] as const) {
+    assert.ok(result.summary.includes(expected), `${label}: missing "${expected}" in ${result.summary}`);
+  }
+  assert.ok(!result.summary.includes("diamond"), `broken container must not show diamond: ${result.summary}`);
 });

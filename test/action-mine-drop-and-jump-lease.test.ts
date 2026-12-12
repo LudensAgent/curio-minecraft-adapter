@@ -109,7 +109,7 @@ test("mine_cell reports post-dig evidence without moving or switching tools", as
     entityId: 1482, item: "raw_iron", count: 1,
     position: { x: 3.12, y: 64.12, z: 0.5 }, distance: 2.63,
   };
-  const remoteNote = " (mined from 3m away; block.mine only removes the block and does not move to collect drops)";
+  const remoteNote = " (mined from 3m away; no new item drops observed near the block; block.mine only removes the block and does not move to collect drops)";
   const observedNote = " (nearby drop observed: raw_iron x1 entityId=1482 at (3.12,64.12,0.5), 2.63m away; block.mine does not move to collect drops)";
   const cases = [
     {

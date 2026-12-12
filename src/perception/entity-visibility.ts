@@ -48,10 +48,10 @@ export const DEFAULT_ENTITY_VISIBILITY_CONFIG: MinecraftEntityVisibilityConfig =
     maxDistance: 96,
     horizontalFovDegrees: 105,
     verticalFovDegrees: 70,
-    maxCandidates: 16,
+    maxCandidates: 32,
     maxRaysPerCandidate: 2,
-    maxRays: 32,
-    maxDdaSteps: 4_096,
+    maxRays: 64,
+    maxDdaSteps: 8_192,
     sliceBudgetMs: 4,
     softDeadlineMs: 50,
   });
@@ -210,9 +210,18 @@ const HIGH_PRIORITY_ENTITY_NAMES: ReadonlySet<string> = new Set([
   "fireball", "dragon_fireball", "wither_skull",
 ]);
 
+const VILLAGE_LANDMARK_ENTITY_NAMES: ReadonlySet<string> = new Set([
+  "villager", "iron_golem",
+]);
+
+const VEHICLE_ENTITY_NAMES: ReadonlySet<string> = new Set([
+  "boat", "chest_boat", "minecart",
+]);
+
 const ENTITY_CLUTTER_NAMES: ReadonlySet<string> = new Set([
   "item", "item_stack", "experience_orb", "arrow", "spectral_arrow",
   "projectile", "orb", "object",
+  "cod", "salmon", "tropical_fish", "pufferfish", "squid", "glow_squid", "bat",
 ]);
 
 function normalizedEntityName(value: string | null): string {
@@ -220,9 +229,10 @@ function normalizedEntityName(value: string | null): string {
 }
 
 /**
- * 0 = immediate threat or objective, 1 = hostile, 2 = neutral/passive,
- * 3 = drops and other clutter. High-priority projectile names are checked
- * before the clutter lookup so a dragon fireball or wither skull stays tier 0.
+ * 0 = immediate threat or objective, 1 = hostile or village landmark,
+ * 2 = neutral/passive/vehicle, 3 = drops, ambient fish/bats, and other clutter.
+ * High-priority projectile names are checked before the clutter lookup so a
+ * dragon fireball or wither skull stays tier 0.
  */
 function entityThreatTier(candidate: MinecraftEntityCandidate, distance: number): number {
   const name = normalizedEntityName(candidate.name);
@@ -235,7 +245,8 @@ function entityThreatTier(candidate: MinecraftEntityCandidate, distance: number)
   ) {
     return 0;
   }
-  if (type === "hostile") return 1;
+  if (type === "hostile" || VILLAGE_LANDMARK_ENTITY_NAMES.has(name)) return 1;
+  if (VEHICLE_ENTITY_NAMES.has(name)) return 2;
   if (
     ENTITY_CLUTTER_NAMES.has(name) ||
     ENTITY_CLUTTER_NAMES.has(type) ||

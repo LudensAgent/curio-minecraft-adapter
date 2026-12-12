@@ -72,7 +72,9 @@ test("the package manifest declares compiled runtime, declarations, and assets",
     "assets/skills",
     "schema/ludens-game-manifest.schema.json",
     "README.md",
+    "README.zh-CN.md",
     "LICENSE",
+    "NOTICE",
   ]);
 });
 
@@ -88,7 +90,7 @@ test("only the locked SDK, its vector type and block-state data are runtime depe
     "@ludensagent/execution": "0.1.0",
     "@ludensagent/cognitive-resources": "0.1.0",
     "@ludensagent/composition": "0.1.0",
-    "@ludensagent/minecraft-3d-memory": "0.11.8",
+    "@ludensagent/minecraft-3d-memory": "0.12.0",
     "better-sqlite3": "^12.0.0",
   });
   for (const name of [

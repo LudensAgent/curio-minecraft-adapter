@@ -69,6 +69,18 @@ test("boat stops when its hull would overlap a wall outside the center path", as
   assert.deepEqual(bot._client.writes, []);
 });
 
+test("boat glides through surface lily_pad instead of aborting as obstructed", async (t) => {
+  const { steer, bot } = await setup(t);
+  bot.blockAt = ({ x, y, z }) =>
+    y === 64 && x === 1 && z === 1
+      ? { name: "lily_pad", boundingBox: "block" }
+      : { name: "water", boundingBox: "empty" };
+  const result = await steer({ targetYaw: 0, forward: true, durationMs: 100 });
+  assert.equal(result.stopReason, null);
+  assert.equal(result.sdkOutcome, "returned");
+  assert.ok(bot._client.writes.some(({ name }) => name === "vehicle_move"));
+});
+
 test("boat crawls on dry ground and refuses unreadable hull cells", async (t) => {
   const { steer, bot } = await setup(t);
   bot.blockAt = ({ y }) => y < 64

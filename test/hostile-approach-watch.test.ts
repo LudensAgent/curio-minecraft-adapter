@@ -11,7 +11,11 @@ import {
   createHostileApproachWatch,
   validateStopOnHostileDistance,
 } from "../src/perception/hostile-watch.ts";
-import type { MinecraftObservation, MinecraftObservationSnapshot } from "../src/perception/snapshot.ts";
+import {
+  readConditionalNeutralHostility,
+  type MinecraftObservation,
+  type MinecraftObservationSnapshot,
+} from "../src/perception/snapshot.ts";
 
 function makeSnapshot(
   selfPos: { x: number; y: number; z: number },
@@ -22,7 +26,10 @@ function makeSnapshot(
     readonly distance: number;
     readonly position: { x: number; y: number; z: number };
     readonly barrier?: { label: string; position: { x: number; y: number; z: number } };
-  }[] = []
+    readonly hostility?: "provoked" | "unprovoked";
+    readonly aggressive?: boolean;
+  }[] = [],
+  selfHeadEquipment: string | null = null
 ): MinecraftObservationSnapshot {
   const obs: MinecraftObservation[] = [
     {
@@ -102,6 +109,45 @@ function makeSnapshot(
         value: { type: "json", schemaId: "minecraft.entity_barrier.v1", value: e.barrier },
       });
     }
+    if (e.hostility !== undefined) {
+      obs.push({
+        key: `entity.${e.id}.hostility`,
+        subject,
+        property: { namespace: "minecraft", name: "entity.hostility" },
+        status: "observed",
+        origin: "local_sensor",
+        method: "entity.metadata",
+        observedAt: 1_000,
+        evidenceRef: `entity.${e.id}.hostility`,
+        value: { type: "enum", value: e.hostility, namespace: "minecraft" },
+      });
+    }
+    if (e.aggressive !== undefined) {
+      obs.push({
+        key: `entity.${e.id}.aggressive`,
+        subject,
+        property: { namespace: "minecraft", name: "entity.aggressive" },
+        status: "observed",
+        origin: "local_sensor",
+        method: "entity.metadata[15]",
+        observedAt: 1_000,
+        evidenceRef: `entity.${e.id}.aggressive`,
+        value: { type: "boolean", value: e.aggressive },
+      });
+    }
+  }
+  if (selfHeadEquipment !== null) {
+    obs.push({
+      key: "self.equipment.head",
+      subject: { kind: "self" },
+      property: { namespace: "minecraft", name: "self.equipment.head" },
+      status: "observed",
+      origin: "local_sensor",
+      method: "bot.inventory.slots[5]",
+      observedAt: 1_000,
+      evidenceRef: "self.equipment.head",
+      value: { type: "string", value: selfHeadEquipment },
+    });
   }
   return {
     captureId: `cap-${Math.random().toString(36).slice(2, 8)}`,
@@ -420,4 +466,113 @@ test("block.excavate stops cleanly on approaching hostile only when caller passe
   });
   assert.equal(uninterrupted.status, "completed", uninterrupted.summary);
   assert.equal(uninterrupted.stepsCompleted, 4);
+});
+
+test("S-SAFE-01: conditional neutrals suppress unprovoked stops but keep provoked and true-hostile alerts", async (t) => {
+  const origin = { x: 0.5, y: 64, z: 0.5 };
+  const entityAt = (distance: number) => ({ x: origin.x + distance, y: 64, z: origin.z });
+  const stationaryRows = [
+    { label: "unprovoked enderman is ignored", name: "enderman", distance: 6, hostility: "unprovoked" as const, head: null, stop: false },
+    { label: "unprovoked enderman with carved pumpkin is ignored", name: "enderman", distance: 6, hostility: "unprovoked" as const, head: "carved_pumpkin", stop: false },
+    { label: "unprovoked zombified_piglin at melee range is ignored", name: "zombified_piglin", distance: 3, hostility: "unprovoked" as const, head: null, stop: false },
+    { label: "provoked enderman stops", name: "enderman", distance: 6, hostility: "provoked" as const, head: null, stop: true },
+    { label: "provoked zombified_piglin stops", name: "zombified_piglin", distance: 6, hostility: "provoked" as const, head: null, stop: true },
+    { label: "true hostile zombie stops", name: "zombie", distance: 6, hostility: undefined, head: null, stop: true },
+    { label: "true hostile skeleton at melee range stops", name: "skeleton", distance: 3, hostility: undefined, head: null, stop: true },
+    { label: "unknown aggression stays conservative", name: "enderman", distance: 5, hostility: undefined, head: null, stop: true },
+  ] as const;
+  for (const row of stationaryRows) {
+    await t.test(row.label, () => {
+      const watch = createHostileApproachWatch(16, makeSnapshot(origin));
+      assert.ok(watch !== null);
+      const hit = watch.check(
+        makeSnapshot(
+          origin,
+          [{
+            id: "7",
+            type: "hostile",
+            name: row.name,
+            distance: row.distance,
+            position: entityAt(row.distance),
+            ...(row.hostility === undefined ? {} : { hostility: row.hostility }),
+          }],
+          row.head
+        )
+      );
+      assert.equal(hit !== null, row.stop, hit?.summary ?? "no stop");
+    });
+  }
+
+  await t.test("two frames of self-driven charging stop an unprovoked enderman", () => {
+    const watch = createHostileApproachWatch(
+      16,
+      makeSnapshot(origin, [{
+        id: "7", type: "hostile", name: "enderman", distance: 10, position: entityAt(10), hostility: "unprovoked",
+      }])
+    )!;
+    assert.equal(
+      watch.check(makeSnapshot(origin, [{
+        id: "7", type: "hostile", name: "enderman", distance: 9, position: entityAt(9), hostility: "unprovoked",
+      }])),
+      null,
+      "one approach frame is not yet proof"
+    );
+    const charging = watch.check(makeSnapshot(origin, [{
+      id: "7", type: "hostile", name: "enderman", distance: 8, position: entityAt(8), hostility: "unprovoked",
+    }]));
+    assert.ok(charging !== null);
+    assert.equal(charging.name, "enderman");
+  });
+
+  await t.test("the player walking toward a stationary unprovoked enderman is not a charge", () => {
+    const watch = createHostileApproachWatch(
+      16,
+      makeSnapshot(origin, [{
+        id: "7", type: "hostile", name: "enderman", distance: 10, position: entityAt(10), hostility: "unprovoked",
+      }])
+    )!;
+    for (const selfX of [1.5, 2.5]) {
+      const self = { x: selfX, y: 64, z: 0.5 };
+      const hit = watch.check(makeSnapshot(self, [{
+        id: "7", type: "hostile", name: "enderman", distance: 10 - (selfX - origin.x), position: entityAt(10), hostility: "unprovoked",
+      }]));
+      assert.equal(hit, null, `player movement at x=${selfX} must not trigger`);
+    }
+  });
+
+  await t.test("lateral pacing by an unprovoked enderman is not a charge", () => {
+    const watch = createHostileApproachWatch(
+      16,
+      makeSnapshot(origin, [{
+        id: "7", type: "hostile", name: "enderman", distance: 10, position: { x: 10.5, y: 64, z: 0.5 }, hostility: "unprovoked",
+      }])
+    )!;
+    for (const z of [1.5, 2.5]) {
+      const hit = watch.check(makeSnapshot(origin, [{
+        id: "7", type: "hostile", name: "enderman", distance: 10, position: { x: 10.5, y: 64, z }, hostility: "unprovoked",
+      }]));
+      assert.equal(hit, null);
+    }
+  });
+});
+
+test("conditional neutral hostility reads only directly observed metadata", () => {
+  const cases = [
+    { label: "enderman with no metadata", entity: { name: "enderman" }, head: null, expected: null },
+    { label: "screaming enderman", entity: { name: "enderman", metadata: Object.assign([], { 17: true, 18: false }) }, head: null, expected: "provoked" },
+    { label: "staring enderman without pumpkin", entity: { name: "enderman", metadata: Object.assign([], { 17: false, 18: true }) }, head: null, expected: "provoked" },
+    { label: "staring enderman with carved pumpkin", entity: { name: "enderman", metadata: Object.assign([], { 17: false, 18: true }) }, head: "carved_pumpkin", expected: "unprovoked" },
+    { label: "calm enderman", entity: { name: "enderman", metadata: Object.assign([], { 17: false, 18: false }) }, head: null, expected: "unprovoked" },
+    { label: "angry zombified piglin", entity: { name: "zombified_piglin", metadata: Object.assign([], { 15: 0x04 }) }, head: null, expected: "provoked" },
+    { label: "calm zombified piglin", entity: { name: "zombified_piglin", metadata: Object.assign([], { 15: 0 }) }, head: null, expected: "unprovoked" },
+    { label: "zombified piglin without metadata", entity: { name: "zombified_piglin" }, head: null, expected: null },
+    { label: "unconditional zombie", entity: { name: "zombie", metadata: Object.assign([], { 15: 0x04 }) }, head: null, expected: null },
+  ] as const;
+  for (const row of cases) {
+    assert.equal(
+      readConditionalNeutralHostility(row.entity, row.head),
+      row.expected,
+      row.label
+    );
+  }
 });

@@ -10,7 +10,7 @@
 | Reviewed | 2026-11-15 |
 
 ## Search terms
-耕地、作物生长与收获 · 种植 · 农田 · 耕地 · 麦田 · 灌溉 · 成熟 · 小麦种子 · 胡萝卜 · 马铃薯 · 甜菜 · 骨粉 · 锄头 · 踩踏 · 干燥 · 变回 · 泥土 · farmland · wheat_seeds · carrot · potato · beetroot_seeds · bone_meal · hoe · till · grass_block · trample · 草 · 矮草 · 高草 · 草丛 · 蕨 · 剪刀 · grass · tall_grass · fern · large_fern · shears · 作物 · 物生 · 生长 · 长与 · 与收 · 收获 · 小麦 · 麦种 · 种子 · 胡萝 · 萝卜 · 马铃 · 铃薯
+耕地、作物生长与收获 · 种植 · 农田 · 耕地 · 麦田 · 灌溉 · 成熟 · 小麦种子 · 胡萝卜 · 马铃薯 · 甜菜 · 骨粉 · 骨头 · 骨块 · 堆肥桶 · 锄头 · 踩踏 · 干燥 · 变回 · 泥土 · farmland · wheat_seeds · carrot · potato · beetroot_seeds · bone_meal · bone · bone_block · composter · hoe · till · grass_block · trample · 草 · 矮草 · 高草 · 草丛 · 蕨 · 剪刀 · grass · tall_grass · fern · large_fern · shears · 作物 · 物生 · 生长 · 长与 · 与收 · 收获 · 小麦 · 麦种 · 种子 · 胡萝 · 萝卜 · 马铃 · 铃薯
 
 ## planting | 耕地种植、作物材料与水源位置
 
@@ -20,7 +20,7 @@
 
 ## growth | 光照、随机生长与骨粉
 
-小麦、胡萝卜、马铃薯和甜菜的自然生长需要作物所在格有足够光照，Java 1.20.1 的生长门槛是光照等级 9；光照值取自作物格，而非更高的空气格。湿润耕地与周围种植布局会改变生长速度，随机更新使成熟时间并不固定。骨粉可以推进这些作物的生长，但单次未必使未成熟作物直接成熟。骨粉也不是对所有植物通用：Java 版甘蔗不能用骨粉催长，南瓜和西瓜的成熟茎也不会因此立即结出果实。[光照](https://minecraft.wiki/w/Block_light)、[骨粉](https://minecraft.wiki/w/Bonemeal)。
+小麦、胡萝卜、马铃薯和甜菜的自然生长需要作物所在格有足够光照，Java 1.20.1 的生长门槛是光照等级 9；光照值取自作物格，而非更高的空气格。湿润耕地与周围种植布局会改变生长速度，随机更新使成熟时间并不固定。骨粉（`bone_meal`）可由 `1` 根骨头（`bone`，骷髅/流浪者/凋灵骷髅与鱼类掉落）在 `2×2` 网格分解为 `3` 个、由 `1` 个骨块（`bone_block`）分解为 `9` 个，或通过堆肥桶（`composter`）填满 `7` 层产出 `1` 个（见[堆肥桶](knowledge:utility-blocks-and-containers#processing-stations)）。骨粉可以推进这些作物的生长，但单次未必使未成熟作物直接成熟。骨粉也不是对所有植物通用：Java 版甘蔗不能用骨粉催长，南瓜和西瓜的成熟茎也不会因此立即结出果实。[光照](https://minecraft.wiki/w/Block_light)、[骨粉](https://minecraft.wiki/w/Bonemeal)。
 
 ## harvest | 成熟状态、掉落与再次种植
 

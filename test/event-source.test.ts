@@ -136,6 +136,7 @@ const FACT_CASES: ReadonlyArray<{
     },
     summary: "player health changed from 14 to 16",
     urgency: "low",
+    coalesceKey: "player.health_increased",
   },
   {
     facts: {
@@ -188,6 +189,7 @@ const FACT_CASES: ReadonlyArray<{
     },
     summary: "player food changed from 18 to 12",
     urgency: "normal",
+    coalesceKey: "player.food_changed",
   },
   {
     facts: {
@@ -721,7 +723,13 @@ test("damage urgency preserves hurt and health transition signals", async (t) =>
     { label: "fall with unknown health", damageType: "fall", health: null, expected: ["high", "normal"] },
     { label: "oxygen already at six during fall chip", damageType: "fall", oxygen: 6, previousOxygen: 6, expected: ["normal", "high"] },
     { label: "oxygen drops to seven during fall chip", damageType: "fall", oxygen: 7, previousOxygen: 8, expected: ["normal", "normal"] },
-    { label: "healing with stale damage context", damageType: "fall", previousHealth: 18, expected: ["normal", "low"] },
+    {
+      label: "healing with stale damage context",
+      damageType: "fall",
+      previousHealth: 18,
+      expected: ["normal", "low"],
+      expectedHealthCoalesceKey: "player.health_increased",
+    },
     {
       label: "healing as oxygen drops to ten",
       damageType: "fall",
@@ -1042,5 +1050,149 @@ test("player.hurt and player.health_changed format incoming direction facts and 
       ...badFields,
     });
     assert.equal(res, null, `expected null for ${label}`);
+  }
+});
+
+test("food ticks, passive healing, and distant melee approaches coalesce and avoid high-urgency wakeup noise", async (t) => {
+  const normalizer = createMinecraftEventNormalizer({
+    sourceId: SOURCE_ID,
+    gameId: GAME_ID,
+    sessionId: SESSION_ID,
+  });
+  let seq = 0;
+  const normalize = (facts: MinecraftEventFacts) => {
+    seq += 1;
+    const signal = normalizer.normalize({
+      sourceId: SOURCE_ID,
+      sourceEpoch: `${SOURCE_ID}:owner-noise:epoch:1`,
+      sourceEventId: `${SOURCE_ID}:owner-noise:1:${seq}`,
+      sequence: seq,
+      receivedAt: 30_000 + seq,
+      facts,
+    });
+    assert.ok(signal !== null && !Array.isArray(signal));
+    return signal;
+  };
+  const approachFacts = (
+    entityId: string,
+    entityName: string,
+    distance: number,
+    extra: Partial<Extract<MinecraftEventFacts, { readonly type: "entity.approached" }>> = {}
+  ): MinecraftEventFacts => ({
+    type: "entity.approached",
+    entity: {
+      entityId,
+      name: entityName,
+      type: "hostile",
+      position: { x: distance, y: 64, z: 0 },
+      distance,
+    },
+    entityId,
+    entityName,
+    entityType: "hostile",
+    distance,
+    position: { x: distance, y: 64, z: 0 },
+    ...extra,
+  });
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly facts: MinecraftEventFacts;
+    readonly urgency: string;
+    readonly handlingHint: string;
+    readonly coalesceKey: string;
+  }> = [
+    {
+      label: "critical food drop to sprint-loss threshold stays high",
+      facts: { type: "player.health_changed", health: 20, previousHealth: 20, food: 6, previousFood: 7 },
+      urgency: "high",
+      handlingHint: "fast_wakeup",
+      coalesceKey: "player.food_changed",
+    },
+    {
+      label: "food crossing below natural regen threshold is normal",
+      facts: { type: "player.health_changed", health: 20, previousHealth: 20, food: 17, previousFood: 18 },
+      urgency: "normal",
+      handlingHint: "passive",
+      coalesceKey: "player.food_changed",
+    },
+    {
+      label: "routine mid-range food drain is low and coalesced",
+      facts: { type: "player.health_changed", health: 20, previousHealth: 20, food: 14, previousFood: 15 },
+      urgency: "low",
+      handlingHint: "passive",
+      coalesceKey: "player.food_changed",
+    },
+    {
+      label: "food restoration after eating is low and coalesced",
+      facts: { type: "player.health_changed", health: 20, previousHealth: 20, food: 18, previousFood: 12 },
+      urgency: "low",
+      handlingHint: "passive",
+      coalesceKey: "player.food_changed",
+    },
+    {
+      label: "passive health regeneration tick is low and coalesced",
+      facts: { type: "player.health_changed", health: 19, previousHealth: 18, food: 20, previousFood: 20 },
+      urgency: "low",
+      handlingHint: "passive",
+      coalesceKey: "player.health_increased",
+    },
+    {
+      label: "distant melee zombie beyond 8m is normal passive observation",
+      facts: approachFacts("101", "zombie", 9.5),
+      urgency: "normal",
+      handlingHint: "passive",
+      coalesceKey: "entity.approached:101",
+    },
+    {
+      label: "distant melee spider beyond 8m is normal passive observation",
+      facts: approachFacts("102", "spider", 8.1),
+      urgency: "normal",
+      handlingHint: "passive",
+      coalesceKey: "entity.approached:102",
+    },
+    {
+      label: "close melee zombie at 8m boundary stays high",
+      facts: approachFacts("103", "zombie", 8.0),
+      urgency: "high",
+      handlingHint: "fast_wakeup",
+      coalesceKey: "entity.approached:103",
+    },
+    {
+      label: "ranged skeleton at 12m stays high",
+      facts: approachFacts("104", "skeleton", 12.0),
+      urgency: "high",
+      handlingHint: "fast_wakeup",
+      coalesceKey: "entity.approached:104",
+    },
+    {
+      label: "explosive creeper at 9.5m stays high",
+      facts: approachFacts("105", "creeper", 9.5),
+      urgency: "high",
+      handlingHint: "fast_wakeup",
+      coalesceKey: "entity.approached:105",
+    },
+    {
+      label: "ranged skeleton behind a physical barrier downgrades to normal",
+      facts: approachFacts("106", "skeleton", 6.0, {
+        barrier: {
+          block: "stone",
+          label: "stone wall",
+          position: { x: 3, y: 65, z: 0 },
+        },
+      }),
+      urgency: "normal",
+      handlingHint: "passive",
+      coalesceKey: "entity.approached:106",
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, () => {
+      const signal = normalize(row.facts);
+      assert.equal(signal.urgency, row.urgency);
+      assert.equal(signal.handlingHint, row.handlingHint);
+      assert.equal(signal.coalesceKey, row.coalesceKey);
+    });
   }
 });

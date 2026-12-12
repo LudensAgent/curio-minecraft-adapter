@@ -61,6 +61,7 @@ import { openMerchantWindow, readMerchantOffers, summarizeMerchantOffers } from 
 import {
   CRAFTING_WINDOW_TYPES,
   closeIfActive,
+  emitWindowClose,
   CONTAINER_WINDOW_TYPES,
   cursorOccupiedMessage,
   findNearestObservedStationBlock,
@@ -432,7 +433,7 @@ async function moveExact(
 }
 
 const SMELTING_STATION_HINT =
-  "is a smelting station, not a storage container; use furnace.operate for loading fuel/input or taking output (to remove items from input/fuel slots window:0/window:1, keep it open via furnace.operate with closeContainer: false, then call window.click or item.transfer without container)";
+  "is a smelting station, not a storage container; use furnace.operate for loading fuel/input (put_input, put_fuel) or withdrawing slots (take_input, take_fuel, take_output)";
 
 const NON_CONTAINER_STATION_HINTS: Readonly<Record<string, string>> = Object.freeze({
   furnace: SMELTING_STATION_HINT,
@@ -1548,6 +1549,13 @@ export async function executeRepairItems(
       `both ${itemName} items are already at full durability (${maxDurability}/${maxDurability})`
     );
   }
+  if (used1 <= 0 || used2 <= 0) {
+    const fullRef = used1 <= 0 ? request.firstSlot : request.secondSlot;
+    reject(
+      "items_not_damaged",
+      `${slotRefKey(fullRef)} already holds a full-durability ${itemName} (${maxDurability}/${maxDurability}); combining it wastes the other copy's durability — pair two damaged copies instead`
+    );
+  }
   const enchants1 = firstItem.enchants ?? [];
   const enchants2 = secondItem.enchants ?? [];
   const hasEnchantments = enchants1.length > 0 || enchants2.length > 0;
@@ -2103,31 +2111,50 @@ async function placeGrid(
   sources: CraftMaterialSource[],
   used: Map<number, number>
 ): Promise<void> {
+  let held: { readonly source: CraftMaterialSource; remaining: number } | null = null;
+  const releaseHeld = async (): Promise<void> => {
+    if (held !== null && held.remaining > 0) {
+      await transaction.click(held.source.index, 0, 0);
+    }
+    held = null;
+  };
   for (let index = 0; index < shape.grid.length; index += 1) {
     const cell = shape.grid[index];
     if (cell === null) continue;
     const targetSlot = gridSlotFor(shape, index, table);
     for (let unit = 0; unit < cell.count; unit += 1) {
       const source = selectNextCraftSource(sources, cell, used);
-      if (source === undefined) reject("insufficient_material", "the authorized source slots cannot satisfy the recipe");
+      if (source === undefined) {
+        await releaseHeld();
+        reject("insufficient_material", "the authorized source slots cannot satisfy the recipe");
+      }
       const already = used.get(source.index) ?? 0;
       const remaining = source.item.count - already;
-      // Pick up the stack, place one unit, return the remainder.
-      await transaction.click(source.index, 0, 0);
-      const picked = await waitForState(
-        execution,
-        () => {
-          const cursor = transaction.cursor();
-          return cursor !== undefined && cursor !== null && sameItemState(cursor, source.item);
-        },
-        400
-      );
-      if (!picked) reject("material_pickup_unconfirmed", "the material stack could not be picked up");
+      // Batch consecutive units from the same source stack so multi-slot recipes
+      // (stairs, doors, chests, furnaces) do not pick up and return the stack per cell.
+      if (held === null || held.source.index !== source.index) {
+        await releaseHeld();
+        await transaction.click(source.index, 0, 0);
+        const picked = await waitForState(
+          execution,
+          () => {
+            const cursor = transaction.cursor();
+            return cursor !== undefined && cursor !== null && sameItemState(cursor, source.item);
+          },
+          400
+        );
+        if (!picked) reject("material_pickup_unconfirmed", "the material stack could not be picked up");
+        held = { source, remaining };
+      }
       await transaction.click(targetSlot, 1, 0);
       used.set(source.index, already + 1);
-      if (remaining > 1) await transaction.click(source.index, 0, 0);
+      held.remaining -= 1;
+      if (held.remaining <= 0) {
+        held = null;
+      }
     }
   }
+  await releaseHeld();
 }
 
 export async function executeCraft(
@@ -2161,12 +2188,16 @@ export async function executeCraft(
   }
   // Recipe selection is read-only and must precede both opening and closing windows.
   const shape = chooseRecipe(bot, request, itemEntry.id, tableBlock);
+  const ingredientUnits = shape.grid.reduce((sum, cell) => sum + (cell === null ? 0 : cell.count), 0);
+  const craftMaxClicks = Math.max(128, request.executions * (ingredientUnits * 3 + 4) + 16);
   if (request.table !== undefined) {
     opened = await openContainer(
       execution,
       context,
       request.table,
-      (type) => CRAFTING_WINDOW_TYPES.has(type) && type !== "minecraft:inventory"
+      (type) => CRAFTING_WINDOW_TYPES.has(type) && type !== "minecraft:inventory",
+      undefined,
+      craftMaxClicks
     );
   } else {
     requireEmptyCursor(bot, "a 2x2 craft");
@@ -2177,7 +2208,7 @@ export async function executeCraft(
       }
     }
   }
-  const transaction = opened?.transaction ?? requireWindowTransaction(execution, context);
+  const transaction = opened?.transaction ?? requireWindowTransaction(execution, context, craftMaxClicks);
   const table = request.table !== undefined;
   let resultSlot: number;
   let destinationPlan: { readonly ref: MinecraftWindowSlotRef; readonly index: number }[];
@@ -2404,6 +2435,7 @@ export async function executeCraft(
   const usedTotal = new Map<number, number>();
   let crafted = 0;
   let interrupted = false;
+  let interruptionCause: string | null = null;
   let midCraftRejectionReason: string | null = null;
   const diagnostics: string[] = [];
   let activeDestinationIndex = primaryDestination.index;
@@ -2446,6 +2478,8 @@ export async function executeCraft(
   } catch (error) {
     if (error instanceof MinecraftActionInterruption) {
       interrupted = true;
+      interruptionCause = execution.abortCause() ?? error.cause;
+      diagnostics.push(error.message);
       await returnCursor(transaction, execution, activeDestinationIndex);
       if (!table && transaction.cursor() === null && transaction.isActive()) {
         for (let index = 0; index < 4; index += 1) {
@@ -2622,7 +2656,7 @@ export async function executeCraft(
     stopReason: completed
       ? null
       : interrupted
-        ? execution.abortCause() ?? "aborted"
+        ? interruptionCause ?? execution.abortCause() ?? "aborted"
         : !synced
           ? "craft_sync_unconfirmed"
           : midCraftRejectionReason !== null
@@ -2843,10 +2877,11 @@ export async function executeFurnace(
           if (!sameItemState(destination, item)) {
             const slotKind = step.kind === "put_input" ? "input" : "fuel";
             const slotIndex = step.kind === "put_input" ? 0 : 1;
+            const takeKind = step.kind === "put_input" ? "take_input" : "take_fuel";
             const recoveryGuidance =
               request.closeContainer === false
-                ? `window kept open; clear via window.click({ slot: { namespace: "window", slot: ${slotIndex} }, button: 0, mode: 1 }) or item.transfer without container`
-                : `furnace.operate cannot withdraw input/fuel slots; re-call with closeContainer: false then clear window:${slotIndex} via window.click({ slot: { namespace: "window", slot: ${slotIndex} }, button: 0, mode: 1 }) or item.transfer without container`;
+                ? `window kept open; clear via { kind: "${takeKind}" } or window.click({ slot: { namespace: "window", slot: ${slotIndex} }, button: 0, mode: 1 }) or item.transfer without container`
+                : `clear window:${slotIndex} first with furnace.operate step { kind: "${takeKind}" } before ${step.kind}`;
             stopAtStep(
               "furnace_slot_occupied",
               `the furnace ${slotKind} slot (window:${slotIndex}) already holds ${destination.name} x${destination.count} (${recoveryGuidance})`
@@ -2969,36 +3004,68 @@ export async function executeFurnace(
           );
           break;
         }
-      } else if (step.kind === "take_output") {
-        const sourceIndex = transaction.resolve(outputRef);
+      } else if (
+        step.kind === "take_output" ||
+        step.kind === "take_input" ||
+        step.kind === "take_fuel"
+      ) {
+        const isOutput = step.kind === "take_output";
+        const slotKind = isOutput
+          ? "output"
+          : step.kind === "take_input"
+            ? "input"
+            : "fuel";
+        const slotRef = isOutput
+          ? outputRef
+          : step.kind === "take_input"
+            ? inputRef
+            : fuelRef;
+        const emptyCode = isOutput
+          ? "furnace_output_empty"
+          : step.kind === "take_input"
+            ? "furnace_input_empty"
+            : "furnace_fuel_empty";
+        const mismatchCode = isOutput
+          ? "furnace_output_mismatch"
+          : step.kind === "take_input"
+            ? "furnace_input_mismatch"
+            : "furnace_fuel_mismatch";
+        const sourceIndex = transaction.resolve(slotRef);
         if (sourceIndex === null) {
-          stopAtStep("slot_unavailable", "the furnace output slot is not addressable");
+          stopAtStep("slot_unavailable", `the furnace ${slotKind} slot is not addressable`);
           break;
         }
-        const output = transaction.itemAt(sourceIndex);
-        if (output === undefined || output === null) {
-          stopAtStep("furnace_output_empty", "the furnace output is empty");
+        const held = transaction.itemAt(sourceIndex);
+        if (held === undefined || held === null) {
+          stopAtStep(emptyCode, `the furnace ${slotKind} is empty`);
           break;
         }
-        if (step.item !== undefined && !itemMatchesConstraint(output, step.item)) {
-          stopAtStep("furnace_output_mismatch", "the furnace output does not match");
+        const stackConstraint =
+          step.item !== undefined &&
+          step.item.count !== undefined &&
+          step.count !== undefined &&
+          step.item.count === step.count
+            ? { ...step.item, count: undefined }
+            : step.item;
+        if (stackConstraint !== undefined && !itemMatchesConstraint(held, stackConstraint)) {
+          stopAtStep(mismatchCode, `the furnace ${slotKind} does not match`);
           break;
         }
-        const takeCount = step.count ?? output.count;
-        if (takeCount > output.count) {
+        const takeCount = step.count ?? held.count;
+        if (takeCount > held.count) {
           stopAtStep(
             "insufficient_item",
-            `furnace output slot holds ${output.name} x${output.count}, fewer than requested ${takeCount} (omit count or pass count: ${output.count} to take the full stack)`
+            `furnace ${slotKind} slot holds ${held.name} x${held.count}, fewer than requested ${takeCount} (omit count or pass count: ${held.count} to take the full stack)`
           );
           break;
         }
-        if (takeCount < output.count) {
+        if (isOutput && takeCount < held.count) {
           // Minecraft furnace output slot 2 is output-only: clicking always picks
           // up the entire stack and remainder items cannot be returned to slot 2.
           // Reject before clicking so the cursor is never stranded with items.
           stopAtStep(
             "partial_output_unsupported",
-            `furnace output slot holds ${output.name} x${output.count}; Minecraft furnace output can only be taken as a whole stack (omit count or pass count: ${output.count})`
+            `furnace output slot holds ${held.name} x${held.count}; Minecraft furnace output can only be taken as a whole stack (omit count or pass count: ${held.count})`
           );
           break;
         }
@@ -3006,7 +3073,7 @@ export async function executeFurnace(
         if (step.destination !== undefined) {
           destinationIndex = transaction.resolve(step.destination);
           if (destinationIndex === null) {
-            stopAtStep("slot_unavailable", "the output destination slot is not addressable");
+            stopAtStep("slot_unavailable", `the ${slotKind} destination slot is not addressable`);
             break;
           }
         } else {
@@ -3016,7 +3083,7 @@ export async function executeFurnace(
             if (entry.slot < 9 || entry.slot > 44) continue;
             const idx = transaction.resolve({ namespace: "player", slot: entry.slot });
             if (idx === null) continue;
-            if (entry.item !== null && sameItemState(entry.item, output) && entry.item.count + takeCount <= 64) {
+            if (entry.item !== null && sameItemState(entry.item, held) && entry.item.count + takeCount <= 64) {
               chosen = idx;
               break;
             }
@@ -3026,17 +3093,17 @@ export async function executeFurnace(
           }
           destinationIndex = chosen;
           if (destinationIndex === null) {
-            stopAtStep("destination_capacity", "no empty or stackable player slot (9..44) can hold the furnace output");
+            stopAtStep("destination_capacity", `no empty or stackable player slot (9..44) can hold the furnace ${slotKind}`);
             break;
           }
         }
         const destination = transaction.itemAt(destinationIndex);
-        if (destination !== undefined && destination !== null && !sameItemState(destination, output)) {
-          stopAtStep("destination_mismatch", "the furnace output destination holds a different item");
+        if (destination !== undefined && destination !== null && !sameItemState(destination, held)) {
+          stopAtStep("destination_mismatch", `the furnace ${slotKind} destination holds a different item`);
           break;
         }
         if (destination !== undefined && destination !== null && destination.count + takeCount > 64) {
-          stopAtStep("destination_capacity", "the furnace output destination is full");
+          stopAtStep("destination_capacity", `the furnace ${slotKind} destination is full`);
           break;
         }
         const moved = await moveExact(
@@ -3045,8 +3112,8 @@ export async function executeFurnace(
           sourceIndex,
           destinationIndex,
           takeCount,
-          output,
-          null
+          held,
+          isOutput ? null : sourceIndex
         );
         if (moved.interrupted) {
           interrupted = true;
@@ -3058,12 +3125,14 @@ export async function executeFurnace(
             cursorResidue === undefined
               ? "cursor unreadable"
               : cursorResidue === null
-                ? "output transfer did not match requested count"
+                ? `${slotKind} transfer did not match requested count`
                 : `cursor still holds ${describeCursor(cursorResidue)}`;
-          stopAtStep("furnace_transfer_unconfirmed", `furnace take_output was not confirmed (${residueText})`);
+          stopAtStep("furnace_transfer_unconfirmed", `furnace ${step.kind} was not confirmed (${residueText})`);
           break;
         }
-        outputBeforePutInput = undefined;
+        if (isOutput) {
+          outputBeforePutInput = undefined;
+        }
       }
     }
   } catch (error) {
@@ -3072,6 +3141,8 @@ export async function executeFurnace(
     } else {
       if (request.closeContainer !== false && transaction.cursor() === null) {
         await closeIfActive(execution, transaction.window).catch(() => false);
+      } else if (bot.currentWindow !== transaction.window) {
+        emitWindowClose(transaction.window);
       }
       throw error;
     }
@@ -3101,6 +3172,8 @@ export async function executeFurnace(
   const cursorAfter = transaction.cursor();
   if (request.closeContainer !== false && cursorAfter === null) {
     await closeIfActive(execution, transaction.window);
+  } else if (bot.currentWindow !== transaction.window) {
+    emitWindowClose(transaction.window);
   }
   if (!interrupted && failedStep === null && cursorAfter !== null) {
     stopAtStep(

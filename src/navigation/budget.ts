@@ -19,7 +19,7 @@ export const DEFAULT_NAVIGATION_LIMITS: MinecraftNavigationLimits = Object.freez
   maxSearchRuns: 128,
   maxSearchNodes: 32_768,
   maxSearchEdges: 262_144,
-  maxSurfaceReads: 524_288,
+  maxSurfaceReads: 2_097_152,
   maxSections: 384,
   maxVerifications: 2048,
   maxFrontierProbes: 128,

@@ -1,0 +1,62 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.vehicle.place.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "item": {
+        "type": "string",
+        "description": "boat or raft inventory item name (for example oak_boat, birch_boat, bamboo_raft)"
+      },
+      "inventorySlot": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0,
+        "maximum": 45
+      },
+      "target": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "y": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "z": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "expectedBlock": {
+            "type": "string",
+            "description": "optional observed block name (for example water, sand, grass_block)"
+          }
+        },
+        "optional": [
+          "expectedBlock"
+        ]
+      },
+      "timeoutMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 10000,
+        "unit": "ms"
+      }
+    },
+    "optional": [
+      "inventorySlot",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

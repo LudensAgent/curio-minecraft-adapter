@@ -111,6 +111,57 @@ test("resolveConnectedShaftWaypoints reconnects nearby shafts when deep endpoint
       }
     });
   }
+
+  await t.test("negative: refuses cross-wall fallback shaft seeds separated by observed solid stone", () => {
+    const readWithWall = (positions: readonly { x: number; y: number; z: number }[]) => ({
+      facts: positions.map((p) => {
+        // Solid 3-block rock wall along z=2..4 separating the z=0 shaft from a parallel z=5 cave.
+        if (p.z >= 2 && p.z <= 4) {
+          return { position: p, status: "observed" as const, block: "stone" };
+        }
+        const floorY = 64 - p.x;
+        const isFloor = p.z === 0 && p.x >= 0 && p.x <= 42 && p.y === floorY - 1;
+        return { position: p, status: "observed" as const, block: isFloor ? "stone" : "air" };
+      }),
+    });
+    // Ascending from parallel cave behind solid stone wall at z=5 must not pull the z=0 shaft.
+    const ascendBlocked = resolveConnectedShaftWaypoints(shaft, {
+      dimension: "overworld",
+      from: { x: 42.5, y: 22, z: 5.5 },
+      to: { x: 0, y: 64, z: 0 },
+      maxVerticalStep: 14,
+      readBlocks: readWithWall,
+    });
+    assert.deepEqual(ascendBlocked, []);
+
+    // Descending toward a target behind the same solid wall must not pull the z=0 shaft either.
+    const descendBlocked = resolveConnectedShaftWaypoints(shaft, {
+      dimension: "overworld",
+      from: { x: 0.5, y: 64, z: 0.5 },
+      to: { x: 42, y: 22, z: 5 },
+      maxVerticalStep: 14,
+      collarDescentStep: 6,
+      readBlocks: readWithWall,
+    });
+    assert.deepEqual(descendBlocked, []);
+
+    // Ascending from an open cavity >8m horizontally from the shaft also refuses distant fallback seeds.
+    const readOpen = (positions: readonly { x: number; y: number; z: number }[]) => ({
+      facts: positions.map((p) => {
+        const floorY = 64 - p.x;
+        const isFloor = p.z === 0 && p.x >= 0 && p.x <= 42 && p.y === floorY - 1;
+        return { position: p, status: "observed" as const, block: isFloor ? "stone" : "air" };
+      }),
+    });
+    const ascendTooFar = resolveConnectedShaftWaypoints(shaft, {
+      dimension: "overworld",
+      from: { x: 42.5, y: 22, z: 12.5 },
+      to: { x: 0, y: 64, z: 0 },
+      maxVerticalStep: 14,
+      readBlocks: readOpen,
+    });
+    assert.deepEqual(ascendTooFar, []);
+  });
 });
 
 test("travel_to reports route edit hints and the nearest observed shaft relay on the current level", async (t) => {

@@ -85,7 +85,7 @@
     "@ludensagent/core": "0.1.0",
     "@ludensagent/execution": "0.1.0",
     "better-sqlite3": "^12.0.0",
-    "@ludensagent/minecraft-3d-memory": "0.11.8"
+    "@ludensagent/minecraft-3d-memory": "0.12.0"
   },
   "peerDependenciesMeta": {
     "@ludensagent/capabilities": {

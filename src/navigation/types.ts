@@ -9,6 +9,7 @@
 
 import type {
   MinecraftActionResult,
+  MinecraftClimbSegmentActionRequest,
   MinecraftLookActionRequest,
   MinecraftMineCellActionRequest,
   MinecraftMoveStepActionRequest,
@@ -43,7 +44,7 @@ export type MinecraftCompassDirection =
   | "W"
   | "NW";
 
-export type MinecraftNavigationMode = "walk" | "step" | "drop" | "jump";
+export type MinecraftNavigationMode = "walk" | "step" | "drop" | "jump" | "ladder";
 
 export type MinecraftNavigationTaskKind = "travel" | "explore";
 
@@ -56,6 +57,8 @@ export interface MinecraftNavigationActionExecutor {
   walkWaypoints(
     request: MinecraftWalkContinuationRequest
   ): Promise<MinecraftActionResult>;
+  /** Optional B05 climb primitive used only when `allowedModes` includes `"ladder"`. */
+  climbSegment?(request: MinecraftClimbSegmentActionRequest): Promise<MinecraftActionResult>;
   /** Optional B05 mining primitive used only when caller authorizes `editAuthorization.dig`. */
   mineCell?(request: MinecraftMineCellActionRequest): Promise<MinecraftActionResult>;
   /** Optional B05 placement primitive used only when caller authorizes `editAuthorization.place`. */
@@ -393,9 +396,33 @@ export interface MinecraftTravelFrontier {
   readonly reason?: string;
 }
 
+/** Objective category of the primary obstacle that stopped a navigation delegation. */
+export type MinecraftNavigationBlockerKind =
+  | "solid_wall"
+  | "protected_block"
+  | "closed_door"
+  | "cliff_or_void"
+  | "water_barrier"
+  | "invalid_target"
+  | "hostile"
+  | "budget_long_range";
+
+/** Read-only entrance fact from measured corridor memory near a stopped stance. */
+export interface MinecraftNavigationNearbyEntry {
+  readonly position: MinecraftNavigationVec3;
+  readonly distance?: number;
+  readonly minY?: number;
+  readonly maxY?: number;
+  readonly hits?: number;
+}
+
 export interface MinecraftTravelResult {
   readonly arrivedAt?: "target" | "frontier";
   readonly nearestFrontier?: MinecraftTravelFrontier | null;
+  readonly blockerKind?: MinecraftNavigationBlockerKind;
+  readonly nearbyDoorway?: string;
+  readonly nearestCorridorEntry?: MinecraftNavigationNearbyEntry;
+  readonly nearestShaftEntry?: MinecraftNavigationVec3;
   readonly status: MinecraftTravelStatus;
   readonly stopReason: string;
   readonly delegationId: string;
@@ -432,6 +459,10 @@ export interface MinecraftExploreProgressReport {
 }
 
 export interface MinecraftExploreResult {
+  readonly blockerKind?: MinecraftNavigationBlockerKind;
+  readonly nearbyDoorway?: string;
+  readonly nearestCorridorEntry?: MinecraftNavigationNearbyEntry;
+  readonly nearestShaftEntry?: MinecraftNavigationVec3;
   readonly status: MinecraftExploreStatus;
   readonly stopReason: string;
   readonly delegationId: string;

@@ -134,7 +134,7 @@ export class ResourcePatchIndex {
         const { id, dim, label, sourceCell, revoked } = record;
         this.remember(record);
         this.keyOwners.set(`${cellKey(dim, sourceCell)}:${label}`, id);
-        if (!revoked && isResourceAnchorBlock(label)) active.push(record);
+        if (!revoked && isResourceAnchorBlock(label, dim)) active.push(record);
       }
       after = page.nextAfter;
     } while (after !== undefined);

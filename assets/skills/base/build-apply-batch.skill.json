@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "build.apply_batch",
-    "version": "1.0.1",
+    "version": "1.0.3",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Execute 1 to 16 caller-selected place, mine, or use_item edits within 4.5 blocks, with per-cell readback. Use one position or an ordered positions array per step. For example, use a hoe to till soil, a bucket to pour or scoop water/lava, or wheat_seeds on block.gather's vacatedSupportCells on bare farmland. On place steps, specify a face or omit support and face for automatic selection per cell. Set expectedBlock on mine/use_item to stop on a mismatch. Executes from the current position using caller-selected items.",
+    "description": "Execute 1 to 16 caller-selected place, mine, or use_item edits within 4.5 blocks, with per-cell readback. Use one position or an ordered positions array per step. For example, use a hoe to till soil, a bucket to pour or scoop water/lava, or wheat_seeds on block.gather's vacatedSupportCells on bare farmland. On place steps, specify a face or omit support and face for automatic selection per cell. Set expectedBlock on mine/use_item to stop on a mismatch. On mine steps, pass tool: { item, inventorySlot? } (omit to use current held item; { item: \"empty\" } for bare hand; do not pass top-level item/inventorySlot). Executes raw coordinates from the current stance only without solving multi-layer layout, body overlap, support-face visibility, or roof vantages (use blueprint__design + blueprint__plan next_batch to plan multi-block structures, shelters, walls, or roofs).",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.build.apply_batch.input",
       "version": "1"

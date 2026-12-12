@@ -663,6 +663,30 @@ test("move_step blocked summary reports 1-block step-up and low-ceiling geometry
       ],
       expectPattern: /solid wall at ahead and ahead_head/,
     },
+    {
+      label: "nether_portal top frame lintel at ahead_head does not advise mining",
+      blocks: [
+        ...floor({ x: 0, z: 0 }, { x: 0, z: 1 }, 63),
+        block("obsidian", { x: 0, y: 61, z: -1 }),
+        block("nether_portal", { x: 0, y: 62, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("nether_portal", { x: 0, y: 63, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("nether_portal", { x: 0, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
+        block("obsidian", { x: 0, y: 65, z: -1 }),
+      ],
+      expectPattern: /nether_portal top frame obsidian at \(0,65,-1\) blocks head; portal interior extends down to y=62 — enter at y=62 instead of mining the frame/,
+      forbidPattern: /mine ahead_head/,
+    },
+    {
+      label: "nether_portal side pillar at ahead/ahead_head does not advise mining",
+      blocks: [
+        ...floor({ x: 0, z: -2 }, { x: 0, z: 1 }, 63),
+        block("obsidian", { x: 0, y: 64, z: -1 }),
+        block("obsidian", { x: 0, y: 65, z: -1 }),
+        block("nether_portal", { x: 1, y: 64, z: -1 }, { boundingBox: "empty", diggable: false }),
+      ],
+      expectPattern: /nether_portal frame pillar at ahead\/ahead_head — approach the open face instead of mining the frame/,
+      forbidPattern: /mine both cells/,
+    },
   ] as const;
 
   for (const item of cases) {
@@ -681,6 +705,9 @@ test("move_step blocked summary reports 1-block step-up and low-ceiling geometry
       });
       assert.equal(result.stopReason, "blocked", result.summary);
       assert.match(result.summary, item.expectPattern, item.label);
+      if ("forbidPattern" in item) {
+        assert.doesNotMatch(result.summary, item.forbidPattern, item.label);
+      }
       await adapter.shutdown();
     });
   }

@@ -58,6 +58,8 @@ export type MinecraftVisibilityBlockSample =
       readonly properties: Readonly<Record<string, string>> | null;
       /** `null` means the collision shape model is unavailable. */
       readonly shapes: readonly MinecraftVisibilityShape[] | null;
+      /** Optional observed biome name on the already-loaded block; never scanned separately. */
+      readonly biome?: string | null;
       readonly observedAt: number;
     }
   | { readonly status: "not_loaded" }
@@ -67,6 +69,8 @@ export interface MinecraftVisibilityLimits {
   readonly horizontalFovDegrees: number;
   readonly verticalFovDegrees: number;
   readonly maxDistance: number;
+  /** Maximum distance along a ray at which traversed air cells are recorded for spatial navigation. */
+  readonly maxAirDistance?: number;
   readonly gridColumns: number;
   readonly gridRows: number;
   readonly maxPlannedRays: number;
@@ -80,19 +84,20 @@ export interface MinecraftVisibilityLimits {
 }
 
 export const DEFAULT_VISIBILITY_LIMITS: MinecraftVisibilityLimits = Object.freeze({
-  horizontalFovDegrees: 90,
-  verticalFovDegrees: 60,
-  maxDistance: 28,
+  horizontalFovDegrees: 105,
+  verticalFovDegrees: 68,
+  maxDistance: 56,
+  maxAirDistance: 20,
   gridColumns: 48,
-  gridRows: 27,
-  maxPlannedRays: 1296,
-  maxDdaSteps: 65_536,
-  maxSurfaceEvidence: 1024,
+  gridRows: 24,
+  maxPlannedRays: 1152,
+  maxDdaSteps: 140_000,
+  maxSurfaceEvidence: 1536,
   maxAirCandidates: 512,
   maxGaps: 128,
   maxDiagnostics: 128,
   sliceBudgetMs: 6,
-  softDeadlineMs: 80,
+  softDeadlineMs: 100,
 });
 
 export interface MinecraftVisibilitySurface {
@@ -101,6 +106,7 @@ export interface MinecraftVisibilitySurface {
   readonly stateId: number | null;
   readonly properties: Readonly<Record<string, string>> | null;
   readonly stateComplete: boolean;
+  readonly biome?: string | null;
   readonly observedAt: number;
   readonly distance: number;
 }
@@ -186,18 +192,23 @@ export interface MinecraftVisibilityScanInput {
   readonly signal?: AbortSignal;
 }
 
-const AIR_NAMES = new Set(["air", "cave_air", "void_air"]);
+export const AIR_NAMES: ReadonlySet<string> = new Set(["air", "cave_air", "void_air"]);
 /**
  * Explicit visual see-through allowlist. The first version only approves plain
  * glass; every other material is decided by its 1.20.1 collision shape.
  */
-const SEE_THROUGH_NAMES = new Set(["glass"]);
+export const SEE_THROUGH_NAMES: ReadonlySet<string> = new Set(["glass"]);
 /**
- * Materials whose collision shape is empty but which visually block the view.
- * They stop the ray and are recorded as an unsupported material instead of
- * being treated as open air.
+ * Fluids have empty collision shapes in 1.20.1, yet visually terminate line of
+ * sight. Recording them as opaque surface hits lets vision map shorelines and
+ * lava pools while strictly preventing x-ray reads behind water or lava.
  */
-const UNVERIFIED_EMPTY_SHAPE_NAMES = new Set(["water", "lava"]);
+export const OPAQUE_FLUID_SURFACE_NAMES: ReadonlySet<string> = new Set(["water", "lava"]);
+/**
+ * Remaining empty-shape materials that visually obscure behind them and are
+ * conservatively stopped without emitting surface evidence.
+ */
+export const UNVERIFIED_EMPTY_SHAPE_NAMES: ReadonlySet<string> = new Set(["powder_snow"]);
 
 const EPSILON = 1e-9;
 const AXIS_EPSILON = 1e-12;
@@ -329,8 +340,15 @@ export function resolveVisibilityLimits(
   }
   const maxDistance = requireNumber(value.maxDistance, "maxDistance", {
     min: Number.EPSILON,
-    max: 128,
+    max: 192,
   });
+  const maxAirDistance =
+    overrides.maxAirDistance === undefined
+      ? Math.min(DEFAULT_VISIBILITY_LIMITS.maxAirDistance ?? maxDistance, maxDistance)
+      : requireNumber(overrides.maxAirDistance, "maxAirDistance", {
+          min: 0,
+          max: maxDistance,
+        });
   const gridColumns = requireNumber(value.gridColumns, "gridColumns", {
     min: 1,
     max: 1024,
@@ -388,6 +406,7 @@ export function resolveVisibilityLimits(
     horizontalFovDegrees,
     verticalFovDegrees,
     maxDistance,
+    maxAirDistance,
     gridColumns,
     gridRows,
     maxPlannedRays,
@@ -401,7 +420,7 @@ export function resolveVisibilityLimits(
   });
 }
 
-function planDirections(
+export function planVisibilityDirections(
   pose: MinecraftVisibilityPose,
   config: MinecraftVisibilityLimits
 ): readonly MinecraftVisibilityVec3[] {
@@ -460,7 +479,7 @@ type MinecraftScanInputReader = (
   position: MinecraftVisibilityVec3
 ) => MinecraftVisibilityBlockSample;
 
-function intersectShapes(
+export function intersectVisibilityShapes(
   origin: MinecraftVisibilityVec3,
   direction: MinecraftVisibilityVec3,
   voxel: MinecraftVisibilityVec3,
@@ -509,6 +528,7 @@ interface RayOutcome {
   readonly air: readonly MinecraftVisibilityAirCandidate[];
   readonly gap: MinecraftVisibilityGap | null;
   readonly diagnostics: readonly MinecraftVisibilityStopDiagnostic[];
+  readonly reachedDistance: number;
 }
 
 interface StepCounter {
@@ -521,7 +541,7 @@ interface StepCounter {
  * start in the lower cell instead, or the face cell behind the ray would be
  * read first.
  */
-function startVoxel(
+export function startVisibilityVoxel(
   origin: MinecraftVisibilityVec3,
   direction: MinecraftVisibilityVec3
 ): MinecraftVisibilityVec3 {
@@ -548,16 +568,17 @@ function traceRay(
 ): RayOutcome {
   const air: MinecraftVisibilityAirCandidate[] = [];
   const diagnostics: MinecraftVisibilityStopDiagnostic[] = [];
-  const empty = (stop: MinecraftVisibilityRayStop): RayOutcome => ({
+  const empty = (stop: MinecraftVisibilityRayStop, reachedDistance: number): RayOutcome => ({
     stop,
     exhausted: false,
     surface: null,
     air,
     gap: null,
     diagnostics,
+    reachedDistance,
   });
 
-  let voxel = startVoxel(origin, direction);
+  let voxel = startVisibilityVoxel(origin, direction);
   const step = {
     x: direction.x > 0 ? 1 : direction.x < 0 ? -1 : 0,
     y: direction.y > 0 ? 1 : direction.y < 0 ? -1 : 0,
@@ -599,10 +620,11 @@ function traceRay(
         air,
         gap: null,
         diagnostics,
+        reachedDistance: entry,
       };
     }
     const maxY = bounds.minY + bounds.height;
-    if (voxel.y < bounds.minY || voxel.y >= maxY) return empty("out_of_bounds");
+    if (voxel.y < bounds.minY || voxel.y >= maxY) return empty("out_of_bounds", entry);
     steps.total += 1;
 
     const sample = readSample(voxel, readBlock, cache, counters);
@@ -619,6 +641,7 @@ function traceRay(
           position: { ...voxel },
           reason: "unloaded",
         },
+        reachedDistance: entry,
       };
     }
     if (sample.status === "unknown") {
@@ -635,31 +658,56 @@ function traceRay(
             ? {}
             : { diagnostic: sample.diagnostic }),
         },
+        reachedDistance: entry,
       };
     }
 
     const name = normalizeName(sample.name);
+    const maxAirDistance = config.maxAirDistance ?? config.maxDistance;
     if (AIR_NAMES.has(name)) {
-      air.push({ position: { ...voxel }, observedAt: sample.observedAt });
+      if (entry <= maxAirDistance) {
+        air.push({ position: { ...voxel }, observedAt: sample.observedAt });
+      }
     } else if (SEE_THROUGH_NAMES.has(name)) {
       // Approved see-through material: the ray continues without evidence.
+    } else if (OPAQUE_FLUID_SURFACE_NAMES.has(name)) {
+      // Zero-x-ray fluid boundary: stop immediately and emit the fluid surface
+      // without ever reading cells behind water or lava.
+      return {
+        stop: "surface",
+        exhausted: false,
+        air,
+        gap: null,
+        diagnostics,
+        surface: {
+          position: { ...voxel },
+          name,
+          stateId: sample.stateId,
+          properties: sample.properties,
+          stateComplete: sample.properties !== null,
+          ...(sample.biome === undefined ? {} : { biome: sample.biome }),
+          observedAt: sample.observedAt,
+          distance: entry,
+        },
+        reachedDistance: entry,
+      };
     } else if (UNVERIFIED_EMPTY_SHAPE_NAMES.has(name)) {
       diagnostics.push({
         position: { ...voxel },
         reason: "unsupported_material",
         detail: name,
       });
-      return empty("unsupported_material");
+      return empty("unsupported_material", entry);
     } else if (sample.shapes === null) {
       diagnostics.push({
         position: { ...voxel },
         reason: "unknown_shape",
         detail: `no collision shape model for ${name}`,
       });
-      return empty("unknown_shape");
+      return empty("unknown_shape", entry);
     } else if (sample.shapes.length > 0) {
       const exit = Math.min(next, config.maxDistance);
-      const hit = intersectShapes(origin, direction, voxel, sample.shapes, entry, exit);
+      const hit = intersectVisibilityShapes(origin, direction, voxel, sample.shapes, entry, exit);
       if (hit !== null) {
         return {
           stop: "surface",
@@ -673,15 +721,17 @@ function traceRay(
             stateId: sample.stateId,
             properties: sample.properties,
             stateComplete: sample.properties !== null,
+            ...(sample.biome === undefined ? {} : { biome: sample.biome }),
             observedAt: sample.observedAt,
             distance: hit,
           },
+          reachedDistance: hit,
         };
       }
     }
     // Empty shape arrays are non-occluding (torch, grass) and continue.
 
-    if (next > config.maxDistance) return empty("range");
+    if (next > config.maxDistance) return empty("range", config.maxDistance);
     if (Math.abs(tMax.x - next) <= EPSILON) {
       voxel = { ...voxel, x: voxel.x + step.x };
       tMax.x += tDelta.x;
@@ -731,7 +781,7 @@ export async function scanMinecraftVisibility(
   const startedAt = input.now();
   let sliceStartedAt = startedAt;
   let slices = 1;
-  const directions = planDirections(pose, config);
+  const directions = planVisibilityDirections(pose, config);
   const plannedRays = directions.length;
   const cache = new Map<string, MinecraftVisibilityBlockSample>();
   const surfaces = new Map<
@@ -977,4 +1027,79 @@ export function castVisibilityRay(
     blockReads: counters.blockReads,
     surface: outcome.surface,
   });
+}
+
+export interface MinecraftSharedRayCastOutcome {
+  readonly stop: MinecraftVisibilityRayStop;
+  readonly exhausted: boolean;
+  readonly surface: MinecraftVisibilitySurface | null;
+  readonly gap: MinecraftVisibilityGap | null;
+  readonly reachedDistance: number;
+}
+
+export interface MinecraftSharedVisibilityRayCaster {
+  cast(
+    origin: MinecraftVisibilityVec3,
+    direction: MinecraftVisibilityVec3
+  ): MinecraftSharedRayCastOutcome;
+  readStats(): {
+    readonly ddaSteps: number;
+    readonly blockReads: number;
+    readonly cacheHits: number;
+  };
+}
+
+/**
+ * Package-internal cached DDA ray caster sharing a single voxel sample cache
+ * and step counter across a multi-ray pass (e.g. 360-degree horizon scans)
+ * without emitting air candidates. Enforces the exact same zero-x-ray rules
+ * as `scanMinecraftVisibility`.
+ */
+export function createSharedVisibilityRayCaster(input: {
+  readonly bounds: MinecraftVisibilityBounds;
+  readonly maxDistance: number;
+  readonly maxDdaSteps: number;
+  readonly readBlock: (
+    position: MinecraftVisibilityVec3
+  ) => MinecraftVisibilityBlockSample;
+}): MinecraftSharedVisibilityRayCaster {
+  const config = resolveVisibilityLimits({
+    maxDistance: input.maxDistance,
+    maxAirDistance: 0,
+    maxDdaSteps: input.maxDdaSteps,
+    gridColumns: 1,
+    gridRows: 1,
+    maxPlannedRays: 1,
+  });
+  const cache = new Map<string, MinecraftVisibilityBlockSample>();
+  const counters = { blockReads: 0, cacheHits: 0 };
+  const steps: StepCounter = { total: 0 };
+  return {
+    cast(origin, direction) {
+      const outcome = traceRay(
+        origin,
+        direction,
+        input.bounds,
+        config,
+        input.readBlock,
+        cache,
+        counters,
+        steps
+      );
+      return {
+        stop: outcome.stop,
+        exhausted: outcome.exhausted,
+        surface: outcome.surface,
+        gap: outcome.gap,
+        reachedDistance: outcome.reachedDistance,
+      };
+    },
+    readStats() {
+      return {
+        ddaSteps: steps.total,
+        blockReads: counters.blockReads,
+        cacheHits: counters.cacheHits,
+      };
+    },
+  };
 }

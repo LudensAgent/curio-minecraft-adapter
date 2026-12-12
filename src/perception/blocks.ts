@@ -196,6 +196,19 @@ export function readOpenBlockState(properties: BlockProperties | null | undefine
   return null;
 }
 
+export function isCaveVineBlock(name: string): boolean {
+  return name === "cave_vines" || name === "cave_vines_plant";
+}
+
+export function readCaveVineBerriesState(
+  properties: BlockProperties | null | undefined
+): boolean | null {
+  const berries = properties?.berries;
+  if (berries === true || berries === "true") return true;
+  if (berries === false || berries === "false") return false;
+  return null;
+}
+
 const CROP_MAX_AGE: Readonly<Record<string, number>> = Object.freeze({
   wheat: 7,
   carrots: 7,
@@ -253,6 +266,10 @@ export function formatBlockLabelWithState(
       return `${name}(falling,level=${level})`;
     }
   }
+  if (isCaveVineBlock(name)) {
+    const berries = readCaveVineBerriesState(properties);
+    if (berries !== null) return `${name}(${berries ? "berries" : "no_berries"})`;
+  }
   if (hasOpenBlockState(name)) {
     const open = readOpenBlockState(properties);
     if (open !== null) return `${name}(${open ? "open" : "closed"})`;
@@ -274,6 +291,7 @@ export function hasStateLabelAnnotation(name: string): boolean {
     name === "farmland" ||
     name === "water" ||
     name === "lava" ||
+    isCaveVineBlock(name) ||
     CROP_MAX_AGE[name] !== undefined ||
     hasOpenBlockState(name) ||
     name.endsWith("_slab") ||

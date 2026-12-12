@@ -10,6 +10,8 @@ import type { MinecraftSteerVehicleActionRequest } from "./types.ts";
 
 const BOAT_NAME = /^(?:[a-z_]+_)?(?:chest_)?(?:boat|raft)$/;
 const WATER_BLOCKS = new Set(["water", "bubble_column", "kelp", "kelp_plant", "seagrass", "tall_seagrass"]);
+/** Water-surface plants a boat breaks or glides through without blocking. */
+const BOAT_PASSABLE_PLANTS = new Set(["lily_pad", "seagrass", "tall_seagrass", "kelp", "kelp_plant"]);
 const TICK_MS = 50;
 const MAX_TURN = 22 * Math.PI / 180;
 const ROW_ANGLE = 12 * Math.PI / 180;
@@ -28,6 +30,7 @@ function hullObstruction(bot: MinecraftActionBotView, from: MinecraftActionVec3,
       for (let z = Math.floor(Math.min(from.z, to.z) - HALF_HULL); z < Math.ceil(Math.max(from.z, to.z) + HALF_HULL); z += 1) {
         const sample = readBlock(bot, { x, y, z });
         if (sample.status !== "observed" || !isRecord(sample.block)) return "vehicle_terrain_unknown";
+        if (BOAT_PASSABLE_PLANTS.has(blockNameOf(sample.block) ?? "")) continue;
         if (sample.block.boundingBox === "block") return "vehicle_obstructed";
         if (sample.block.boundingBox !== "empty") return "vehicle_terrain_unknown";
       }

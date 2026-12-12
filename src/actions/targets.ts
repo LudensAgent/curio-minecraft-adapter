@@ -718,6 +718,116 @@ export function observeInventoryToolsForRequirement(
   return matchingInventoryTools(candidates, required);
 }
 
+export type HighTierPickaxeName = "iron" | "diamond" | "netherite";
+export type LowTierPickaxeName = "wooden" | "stone";
+
+export interface HighTierPickaxeOverkill {
+  readonly heldTier: HighTierPickaxeName;
+  readonly minimumTier: LowTierPickaxeName;
+}
+
+export interface ObservedPickaxeCandidate {
+  readonly name: string;
+  readonly slot: number | null;
+  readonly durabilityRemaining?: number | null;
+  readonly maxDurability?: number | null;
+}
+
+/**
+ * Pure factual lookup: returns non-null when an iron/diamond/netherite pickaxe
+ * mines a pickaxe-class block that is already harvestable by a wooden or stone
+ * pickaxe. Never selects or switches tools.
+ */
+export function highTierPickaxeOverkillForBlock(
+  itemName: string,
+  blockName: string
+): HighTierPickaxeOverkill | null {
+  const bareItem = itemName.startsWith("minecraft:") ? itemName.slice("minecraft:".length) : itemName;
+  let heldTier: HighTierPickaxeName | null = null;
+  if (bareItem === "iron_pickaxe") heldTier = "iron";
+  else if (bareItem === "diamond_pickaxe") heldTier = "diamond";
+  else if (bareItem === "netherite_pickaxe") heldTier = "netherite";
+  if (heldTier === null) return null;
+  const required = toolRequirementFor(blockName);
+  if (required === null || required.toolClass !== "pickaxe") return null;
+  if (required.minimumTier !== "wooden" && required.minimumTier !== "stone") return null;
+  return { heldTier, minimumTier: required.minimumTier };
+}
+
+export function formatLowerTierPickaxes(
+  candidates: readonly ObservedPickaxeCandidate[],
+  heldTier: HighTierPickaxeName,
+  minimumTier: LowTierPickaxeName
+): string[] {
+  const heldRank = TIER_ORDER[heldTier] ?? 0;
+  const minRank = TIER_ORDER[minimumTier] ?? 0;
+  const slotRank = (slot: number | null): number => (slot === null ? 45 : slot >= 36 ? slot - 36 : slot);
+  const eligible = candidates
+    .filter(({ name, slot }) => {
+      if (slot !== null && (!Number.isInteger(slot) || slot < 9 || slot > 44)) return false;
+      const bare = name.startsWith("minecraft:") ? name.slice("minecraft:".length) : name;
+      if (!bare.endsWith("_pickaxe") || bare === "golden_pickaxe") return false;
+      const tier = bare.slice(0, -"_pickaxe".length);
+      const rank = TIER_ORDER[tier] ?? 0;
+      return rank >= minRank && rank < heldRank;
+    })
+    .sort((left, right) => {
+      const lr = left.durabilityRemaining ?? -1;
+      const rr = right.durabilityRemaining ?? -1;
+      if (lr !== rr) return rr - lr;
+      return slotRank(left.slot) - slotRank(right.slot);
+    });
+  const seen = new Set<string>();
+  const formatted: string[] = [];
+  for (const entry of eligible) {
+    const key = `${entry.name}:${entry.slot ?? "?"}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const bare = entry.name.startsWith("minecraft:") ? entry.name.slice("minecraft:".length) : entry.name;
+    const slotText = entry.slot === null ? "" : ` slot ${entry.slot}`;
+    const durText =
+      typeof entry.durabilityRemaining === "number" &&
+      typeof entry.maxDurability === "number" &&
+      entry.maxDurability > 0
+        ? ` (${entry.durabilityRemaining}/${entry.maxDurability})`
+        : "";
+    formatted.push(`${bare}${slotText}${durText}`);
+    if (formatted.length >= 3) break;
+  }
+  return formatted;
+}
+
+export function formatOverTierPickaxeWearFact(options: {
+  readonly toolName: string;
+  readonly heldTier: HighTierPickaxeName;
+  readonly minimumTier: LowTierPickaxeName;
+  readonly wearCount: number;
+  readonly blockScope: string;
+  readonly remainingDurability: number | null;
+  readonly maxDurability: number | null;
+  readonly lowerTierPickaxes: readonly string[];
+}): string | null {
+  if (
+    options.wearCount <= 0 ||
+    (options.lowerTierPickaxes.length === 0 &&
+      options.heldTier !== "diamond" &&
+      options.heldTier !== "netherite")
+  ) {
+    return null;
+  }
+  const durText =
+    options.remainingDurability !== null &&
+    options.maxDurability !== null &&
+    options.maxDurability > 0
+      ? `, ${options.remainingDurability}/${options.maxDurability} left`
+      : "";
+  const lowerClause =
+    options.lowerTierPickaxes.length > 0
+      ? `; lower-tier pickaxe in inventory: ${options.lowerTierPickaxes.join(", ")}`
+      : "";
+  return `used ${options.toolName} (-${options.wearCount} dur${durText}) on ${options.blockScope} harvestable by ${options.minimumTier}_pickaxe+${lowerClause}`;
+}
+
 /** Vanilla Java 1.20.1 loot rules, independent of whether a drop was observed. */
 export function shearsHarvestNote(block: string): string | null {
   const guidance = 'for non-shear drops where available, pass tool: { item: "empty" } or a non-shears item';

@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
-import { isBlockVisuallyObserved } from "../src/perception/blocks.ts";
+import {
+  formatBlockLabelWithState,
+  hasStateLabelAnnotation,
+  isBlockVisuallyObserved,
+} from "../src/perception/blocks.ts";
 import {
   block,
   createActionAdapter,
@@ -179,6 +183,18 @@ test("self.status_summary distinguishes a passable adjacent foot cell, a step, a
       head: ["stone"],
       adjacent: "E(1,64,0):wall(stone_slab(bottom))",
     },
+    {
+      feet: ["nether_portal", { axis: "z" }],
+      head: ["obsidian"],
+      floor: "nether_portal",
+      adjacent: "E(1,64,0):portal(nether_portal,floor_y=63), E(1,65,0):portal_frame_top(obsidian)",
+    },
+    {
+      feet: ["nether_portal", { axis: "z" }],
+      head: ["nether_portal", { axis: "z" }],
+      floor: "obsidian",
+      adjacent: "E(1,64,0):portal(nether_portal)",
+    },
   ] as const;
   const feet = { x: 1, y: 64, z: 0 };
   const head = { x: 1, y: 65, z: 0 };
@@ -251,5 +267,44 @@ test("name-only visibility preserves the existing occlusion behavior", () => {
     const readName = (x: number, y: number, z: number) =>
       y === 65 && z === 0 ? (x === 1 ? barrier : "air") : null;
     assert.equal(isBlockVisuallyObserved(readName, eye, target), false, barrier);
+  }
+});
+
+test("cave_vines and cave_vines_plant expose berries state and surface berry-bearing vines past closer barren vines", async (t) => {
+  const labelCases: ReadonlyArray<readonly [string, Readonly<Record<string, unknown>> | undefined, string]> = [
+    ["cave_vines", { berries: true }, "cave_vines(berries)"],
+    ["cave_vines", { berries: false }, "cave_vines(no_berries)"],
+    ["cave_vines", { berries: "true" }, "cave_vines(berries)"],
+    ["cave_vines", { berries: "false" }, "cave_vines(no_berries)"],
+    ["cave_vines", {}, "cave_vines"],
+    ["cave_vines_plant", { berries: true }, "cave_vines_plant(berries)"],
+    ["cave_vines_plant", { berries: false }, "cave_vines_plant(no_berries)"],
+    ["cave_vines_plant", undefined, "cave_vines_plant"],
+  ];
+  for (const [name, props, expected] of labelCases) {
+    assert.equal(hasStateLabelAnnotation(name), true, name);
+    assert.equal(formatBlockLabelWithState(name, props), expected, `${name} ${JSON.stringify(props)}`);
+  }
+
+  for (const vineName of ["cave_vines", "cave_vines_plant"] as const) {
+    await t.test(`snapshot surfaces ${vineName}(berries) even behind closer ${vineName}(no_berries)`, async (t) => {
+      const transport = createActionTransport({
+        blocks: [
+          block("air", { x: 0, y: 65, z: 0 }),
+          block("air", { x: 1, y: 65, z: 0 }),
+          block(vineName, { x: 2, y: 65, z: 0 }, { boundingBox: "empty", props: { berries: false } }),
+          block("air", { x: 3, y: 65, z: 0 }),
+          block(vineName, { x: 4, y: 65, z: 0 }, { boundingBox: "empty", props: { berries: true } }),
+        ],
+      });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+
+      const value = adapter.captureSnapshot().observations.find(({ key }) => key === "self.status_summary")?.value;
+      assert.ok(value?.type === "string");
+      assert.ok(value.value.includes(`${vineName}(no_berries)@(2,65,0)`), value.value);
+      assert.ok(value.value.includes(`${vineName}(berries)@(4,65,0)`), value.value);
+    });
   }
 });

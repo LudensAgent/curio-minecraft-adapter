@@ -637,7 +637,7 @@ export async function descend(
       return finish(
         "blocked",
         "target_requires_dig_or_climb",
-        "the landing cell is directly below; descend does not dig or climb",
+        'the landing cell is directly below; descend does not dig or climb (for vertical digging beneath feet use block.excavate with mode="shaft_down" or block.mine; for climbables use move.climb_segment)',
         { startPosition: start, position: start, onGround: onGroundOf(before) },
         before
       );

@@ -10,7 +10,7 @@
 | Reviewed | 2026-11-04 |
 
 ## Search terms
-水源、流水、桶与摔落伤害 · 水 · 水源 · 流水 · 水桶 · 桶 · 摔落伤害 · 坠落 · 落地水 · water · water bucket · fall damage · source block · flowing water · lava · 无限水 · 孤立水源 · 水渠 · 水槽 · 池塘 · 河流 · infinite water · 桶与 · 与摔 · 摔落 · 落伤 · 伤害 · 落地 · 地水 · 无限 · 限水 · 孤立 · 立水 · 水下 · 氧气 · 溺水 · 水下挖掘 · 气囊 · 木门 · 气泡柱 · underwater · drowning · air pocket · bubble_column · aqua affinity
+水源、流水、桶与摔落伤害 · 水 · 水源 · 流水 · 水桶 · 桶 · 摔落伤害 · 坠落 · 落地水 · water · water bucket · fall damage · source block · flowing water · lava · 无限水 · 孤立水源 · 水渠 · 水槽 · 池塘 · 河流 · infinite water · 岩浆湖 · 熔岩湖 · 桶与 · 与摔 · 摔落 · 落伤 · 伤害 · 落地 · 地水 · 无限 · 限水 · 孤立 · 立水 · 水下 · 氧气 · 溺水 · 水下挖掘 · 气囊 · 木门 · 气泡柱 · underwater · drowning · air pocket · bubble_column · aqua affinity · 浆湖 · 熔岩 · 岩湖
 
 ## source-and-flow | 水源与流水
 
@@ -55,6 +55,8 @@ Java 版 1.20.1 中，门（如 oak_door）不能被含水化。对水下的实�
 水接触熔岩源时，在熔岩源所在格生成黑曜石；水接触流动熔岩通常生成圆石，熔岩从上方流入水则可生成石头。反应产物取决于源方块、流动状态与接触方向，详见[黑曜石形成](knowledge:obsidian-and-portal-building)。
 
 来源：[流体](https://minecraft.wiki/w/Fluid)。
+
+原版 Java 1.20.1 的熔岩生成高度（深层熔岩含水层液面 `Y=-54`、池体 `Y=-55..-64`）、流动性与 `lavaSourceConversion` 规则见[熔岩生成分布、含水层与流体机制](knowledge:lava-generation-and-mechanics)。
 
 ## nether-restriction | 下界的水
 

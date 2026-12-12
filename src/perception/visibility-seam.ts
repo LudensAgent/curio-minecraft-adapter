@@ -19,6 +19,11 @@ import type {
 } from "./visibility.ts";
 import type { MinecraftSnapshotBotView } from "./snapshot.ts";
 import type { MinecraftEntityCandidate } from "./entity-visibility.ts";
+import type {
+  MinecraftPerceptionLoadedColumn,
+  MinecraftPerceptionWorldEventHandlers,
+  MinecraftPerceptionWorldSource,
+} from "./perception-worker-host.ts";
 import type { MinecraftSoundSignal } from "./sound.ts";
 
 export interface MinecraftVisibilityOwnerPose extends MinecraftVisibilityPose {
@@ -60,6 +65,8 @@ export interface MinecraftVisibilityOwnerSeam {
   };
   /** One exact-cell read; never scans and never writes. */
   readBlock(position: MinecraftVisibilityVec3): MinecraftVisibilityBlockSample;
+  /** Optional world-chunk source for off-thread PerceptionWorker mirroring. */
+  readWorldSource?(): MinecraftPerceptionWorldSource | null;
   /** Wakes the Host after the SDK reports a body/look update. */
   subscribePose(listener: () => void): () => void;
   /** Normalized protocol sound signals from the live connection. */
@@ -266,6 +273,46 @@ function readShapes(value: unknown): readonly MinecraftVisibilityShape[] | null 
   return shapes;
 }
 
+function normalizeBiomeName(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const bare = raw.trim().toLowerCase().replace(/^minecraft:/, "");
+  return bare.length > 0 ? bare : null;
+}
+
+function readBlockBiome(
+  bot: MinecraftVisibilityBotView,
+  block: Record<string, unknown>
+): string | null {
+  const raw = block.biome;
+  if (typeof raw === "string") return normalizeBiomeName(raw);
+  if (isRecord(raw)) {
+    const direct = normalizeBiomeName(raw.name);
+    if (direct !== null) return direct;
+    if (typeof raw.id === "number" && Number.isInteger(raw.id)) {
+      return resolveBiomeById(bot, raw.id);
+    }
+    return null;
+  }
+  if (typeof raw === "number" && Number.isInteger(raw)) {
+    return resolveBiomeById(bot, raw);
+  }
+  return null;
+}
+
+function resolveBiomeById(bot: MinecraftVisibilityBotView, id: number): string | null {
+  const registry = isRecord(bot.registry) ? bot.registry : null;
+  const biomes = registry?.biomes;
+  let entry: Record<string, unknown> | null = null;
+  if (Array.isArray(biomes)) {
+    const candidate: unknown = biomes[id];
+    entry = isRecord(candidate) ? candidate : null;
+  } else if (isRecord(biomes)) {
+    const candidate: unknown = biomes[id] ?? biomes[String(id)];
+    entry = isRecord(candidate) ? candidate : null;
+  }
+  return normalizeBiomeName(entry?.name);
+}
+
 /**
  * Converts one Mineflayer block view into the scanner's evidence shape. A
  * missing block is `not_loaded`; a missing name or unreadable transport is
@@ -297,12 +344,14 @@ export function readMinecraftVisibilityBlock(
         properties = null;
       }
     }
+    const biome = readBlockBiome(bot, block);
     return {
       status: "observed",
       name: block.name,
       stateId,
       properties,
       shapes: readShapes(block.shapes),
+      ...(biome === null ? {} : { biome }),
       observedAt,
     };
   } catch (error) {
@@ -314,4 +363,122 @@ export function readMinecraftVisibilityBlock(
           : "block read failed",
     };
   }
+}
+
+interface BotWorldSyncLike {
+  getColumns?(): unknown;
+  getColumn?(chunkX: number, chunkZ: number): unknown;
+}
+
+interface BotEventEmitterLike {
+  readonly world?: unknown;
+  readonly registry?: unknown;
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  removeListener?(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+const worldSourceCache = new WeakMap<object, MinecraftPerceptionWorldSource>();
+
+/**
+ * Returns a stable, per-bot `MinecraftPerceptionWorldSource` backed by
+ * Mineflayer's `bot.world` (`WorldSync`) and `bot.registry`, or `null` when
+ * the transport does not expose chunk columns (e.g. lightweight mock bots).
+ */
+export function getBotPerceptionWorldSource(
+  bot: unknown
+): MinecraftPerceptionWorldSource | null {
+  if (!isRecord(bot)) return null;
+  const cached = worldSourceCache.get(bot);
+  if (cached !== undefined) return cached;
+
+  const emitter = bot as BotEventEmitterLike;
+  const world = isRecord(emitter.world) ? (emitter.world as BotWorldSyncLike) : null;
+  if (
+    world === null ||
+    typeof world.getColumns !== "function" ||
+    typeof world.getColumn !== "function" ||
+    !isRecord(emitter.registry) ||
+    emitter.registry.blocksByStateId === undefined
+  ) {
+    return null;
+  }
+
+  const registry = emitter.registry;
+  const source: MinecraftPerceptionWorldSource = {
+    registry,
+    getLoadedColumns(): readonly MinecraftPerceptionLoadedColumn[] {
+      const raw = world.getColumns?.();
+      if (!Array.isArray(raw)) return [];
+      const columns: MinecraftPerceptionLoadedColumn[] = [];
+      for (const item of raw) {
+        if (!isRecord(item)) continue;
+        const cx = Number(item.chunkX);
+        const cz = Number(item.chunkZ);
+        if (!Number.isInteger(cx) || !Number.isInteger(cz)) continue;
+        if (item.column === null || item.column === undefined) continue;
+        columns.push({ cx, cz, column: item.column });
+      }
+      return columns;
+    },
+    subscribeWorldEvents(
+      handlers: MinecraftPerceptionWorldEventHandlers
+    ): () => void {
+      if (typeof emitter.on !== "function") return () => undefined;
+
+      const onChunkLoad = (corner: unknown) => {
+        if (!isRecord(corner)) return;
+        const x = corner.x;
+        const z = corner.z;
+        if (typeof x !== "number" || typeof z !== "number") return;
+        const cx = Math.floor(x) >> 4;
+        const cz = Math.floor(z) >> 4;
+        const column = world.getColumn?.(cx, cz);
+        if (column !== null && column !== undefined) {
+          handlers.onChunkLoad(cx, cz, column);
+        }
+      };
+
+      const onChunkUnload = (corner: unknown) => {
+        if (!isRecord(corner)) return;
+        const x = corner.x;
+        const z = corner.z;
+        if (typeof x !== "number" || typeof z !== "number") return;
+        const cx = Math.floor(x) >> 4;
+        const cz = Math.floor(z) >> 4;
+        handlers.onChunkUnload(cx, cz);
+      };
+
+      const onBlockUpdate = (_oldBlock: unknown, newBlock: unknown) => {
+        if (!isRecord(newBlock)) return;
+        const pos = positionOf(newBlock.position);
+        const stateId = newBlock.stateId;
+        if (pos === null || typeof stateId !== "number" || !Number.isInteger(stateId)) {
+          return;
+        }
+        handlers.onBlockUpdate(
+          Math.floor(pos.x),
+          Math.floor(pos.y),
+          Math.floor(pos.z),
+          stateId
+        );
+      };
+
+      emitter.on("chunkColumnLoad", onChunkLoad);
+      emitter.on("chunkColumnUnload", onChunkUnload);
+      emitter.on("blockUpdate", onBlockUpdate);
+
+      return () => {
+        const detach = emitter.removeListener ?? emitter.off;
+        if (typeof detach === "function") {
+          detach.call(emitter, "chunkColumnLoad", onChunkLoad);
+          detach.call(emitter, "chunkColumnUnload", onChunkUnload);
+          detach.call(emitter, "blockUpdate", onBlockUpdate);
+        }
+      };
+    },
+  };
+
+  worldSourceCache.set(bot, source);
+  return source;
 }

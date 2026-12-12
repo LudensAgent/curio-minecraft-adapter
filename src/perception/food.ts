@@ -237,6 +237,39 @@ export function summarizeCarriedEdibleItems(
   return { totals, summaryFragment };
 }
 
+export interface MinecraftCraftableStewIngredients {
+  readonly redMushroomCount: number;
+  readonly brownMushroomCount: number;
+  readonly bowlCount: number;
+}
+
+/**
+ * Formats a strictly factual note for 2x2 inventory-craftable `mushroom_stew`
+ * when raw ingredients (`red_mushroom`, `brown_mushroom`, `bowl`) are already
+ * carried. Never merges raw ingredients into ready-to-eat `carried_food` totals
+ * and never fabricates nutrition when `mushroom_stew` is absent from the active
+ * registry.
+ */
+export function formatCraftableMushroomStewFragment(
+  ingredients: MinecraftCraftableStewIngredients,
+  foodsByName: Readonly<Record<string, unknown>>,
+): string | undefined {
+  const bowls = Number.isFinite(ingredients.bowlCount) ? Math.max(0, Math.floor(ingredients.bowlCount)) : 0;
+  const reds = Number.isFinite(ingredients.redMushroomCount) ? Math.max(0, Math.floor(ingredients.redMushroomCount)) : 0;
+  const browns = Number.isFinite(ingredients.brownMushroomCount) ? Math.max(0, Math.floor(ingredients.brownMushroomCount)) : 0;
+  const craftable = bowls > 0 ? Math.min(reds, browns) : 0;
+  if (craftable <= 0) return undefined;
+  const stew = buildCarriedEdibleEntry(0, "mushroom_stew", craftable, foodsByName);
+  const bowlLabel = bowls === 1 ? "1 bowl" : `${bowls} bowls`;
+  const nutrition =
+    stew.totalFoodPoints !== undefined && stew.totalSaturation !== undefined
+      ? `+${stew.totalFoodPoints}/+${stew.totalSaturation}, `
+      : stew.totalFoodPoints !== undefined
+        ? `+${stew.totalFoodPoints}, `
+        : "";
+  return `(craftable_2x2: mushroom_stew x${craftable} [${nutrition}${bowlLabel}])`;
+}
+
 /**
  * Builds the game-agnostic `ResourceMetricCatalog` for Minecraft hunger and
  * saturation pools, merging live `bot.registry.foodsByName` over the Java 1.20.1

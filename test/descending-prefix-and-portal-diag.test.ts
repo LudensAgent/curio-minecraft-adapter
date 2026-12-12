@@ -164,6 +164,18 @@ test("describeNetherPortalOpening and portal/travel diagnostics report axis and 
         expected: "nether_portal axis=x opens on N/S at floor y=70: (100,70,-269) or (100,70,-267) (E/W are frame pillars)",
       },
       {
+        name: "x-axis portal top row with obsidian lintel warns against mining top frame",
+        pos: { x: 132, y: -16, z: 206 },
+        blocks: new Map([
+          ["132,-15,206", { block: "obsidian", properties: {} }],
+          ["132,-16,206", { block: "nether_portal", properties: { axis: "x" } }],
+          ["132,-17,206", { block: "nether_portal", properties: { axis: "x" } }],
+          ["132,-18,206", { block: "nether_portal", properties: { axis: "x" } }],
+          ["132,-19,206", { block: "obsidian", properties: {} }],
+        ]),
+        expected: "nether_portal axis=x opens on N/S at floor y=-18: (132,-18,205) or (132,-18,207) (E/W are frame pillars); top frame obsidian at y=-15 blocks head at y=-16 (enter at y=-18, do not mine frame)",
+      },
+      {
         name: "z-axis portal reports E/W open faces at floor Y",
         pos: { x: 10, y: 65, z: 20 },
         blocks: new Map([

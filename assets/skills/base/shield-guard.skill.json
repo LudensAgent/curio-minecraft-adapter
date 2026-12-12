@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "shield.guard",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Raise or lower a sustained shield posture in the selected hand (default off-hand) to block or defend against frontal melee attacks, arrows, projectiles, and explosions during combat or movement. Raising returns immediately, slows movement while active (~250ms activation delay), and requires facing the threat. Switching hand/off-hand equipment, attacking, mining, placing, cancellation, death, disconnect, shutdown, or maxDurationMs releases the guard; lowering reports held duration and shield wear.",
+    "description": "Raise/lower shield to block frontal hits; slows movement, attacks release (use engage flag). Raising returns immediately; sustained posture in the selected hand (default off-hand) blocks frontal melee attacks, arrows, projectiles, and explosions during combat or movement (~250ms activation delay) and requires facing the threat. Switching hand/off-hand equipment, attacking, mining, placing, cancellation, death, disconnect, shutdown, or maxDurationMs releases the guard; lowering reports held duration and shield wear.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.shield.guard.input",
       "version": "1"

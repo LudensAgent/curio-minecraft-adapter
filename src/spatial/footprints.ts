@@ -189,6 +189,69 @@ function cachedBlockReads(readBlocks: BlockReadSeam): BlockReadSeam {
   };
 }
 
+export function isSealedVerticalStep(
+  read: BlockReadSeam,
+  a: MinecraftBlockPosition,
+  b: MinecraftBlockPosition,
+  isBlocking: (fact: ReturnType<BlockReadSeam>["facts"][number]) => boolean
+): boolean {
+  if (a.y === b.y) return false;
+  const dx = Math.abs(b.x - a.x);
+  const dz = Math.abs(b.z - a.z);
+  const lower = a.y < b.y ? a : b;
+  const upper = a.y < b.y ? b : a;
+  const dy = upper.y - lower.y;
+  // Multi-block vertical transition (e.g., standing atop a 1-block seal above
+  // a tunnel ceiling): if `upper` rests on an observed solid block and every
+  // cardinal step from `upper` toward `lower` is blocked at `[upper.y, upper.y+1]`,
+  // no 2-block-tall body can leave `upper` toward `lower`.
+  if (dy >= 2 && (dx > 0 || dz > 0)) {
+    const underUpper = read([{ x: upper.x, y: upper.y - 1, z: upper.z }]).facts[0]!;
+    if (isBlocking(underUpper)) {
+      const exits: MinecraftBlockPosition[] = [];
+      if (lower.x !== upper.x) {
+        exits.push({ x: upper.x + Math.sign(lower.x - upper.x), y: upper.y, z: upper.z });
+      }
+      if (lower.z !== upper.z) {
+        exits.push({ x: upper.x, y: upper.y, z: upper.z + Math.sign(lower.z - upper.z) });
+      }
+      const allExitsBlocked = exits.every((exit) =>
+        read([exit, { x: exit.x, y: exit.y + 1, z: exit.z }]).facts.some(isBlocking)
+      );
+      if (allExitsBlocked) return true;
+    }
+  }
+  // Straight 2- to 4-block stair step straddling interior columns (up to one
+  // 4x4x4 bucket leapfrog, e.g., (-32,55) to (-36,51) across a sealed tread at
+  // (-35,52)): blocked when any interior column blocks passing at midY AND
+  // blocks stepping over midY+1 into the next lower column. Keep axial-only so
+  // L-turns do not sample solid corner rock outside the corridor.
+  if (
+    (dx >= 2 && dx <= BUCKET_SIZE && dz === 0) ||
+    (dz >= 2 && dz <= BUCKET_SIZE && dx === 0)
+  ) {
+    const steps = Math.max(dx, dz);
+    const stepX = Math.sign(lower.x - upper.x);
+    const stepZ = Math.sign(lower.z - upper.z);
+    for (let i = 1; i < steps; i += 1) {
+      const mx = upper.x + stepX * i;
+      const mz = upper.z + stepZ * i;
+      const midY = Math.round(upper.y + ((lower.y - upper.y) * i) / steps);
+      const { facts } = read([
+        { x: mx, y: midY, z: mz },
+        { x: mx, y: midY + 1, z: mz },
+        { x: mx, y: midY + 2, z: mz },
+        { x: mx + stepX, y: midY + 2, z: mz + stepZ },
+      ]);
+      const midBlocked = isBlocking(facts[0]!) || isBlocking(facts[1]!);
+      const overBlocked =
+        isBlocking(facts[1]!) || isBlocking(facts[2]!) || isBlocking(facts[3]!);
+      if (midBlocked && overBlocked) return true;
+    }
+  }
+  return false;
+}
+
 function indexShaftBuckets(
   visited: readonly MinecraftFootprintFact[],
   referenceY: number,
@@ -318,24 +381,19 @@ function indexShaftBuckets(
     return floor.status === "observed" && floor.block !== null &&
       (FLUID_BLOCKS.has(floor.block) || (AIR_BLOCKS.has(floor.block) && !isSameColumnShaftChute(pos)));
   };
-  const connectsStances = (a: MinecraftBlockPosition, b: MinecraftBlockPosition): boolean => {
-    // A sparsely sampled staircase can retain a single stance per vertical bucket.
-    if (Math.abs(a.y - b.y) > BUCKET_SIZE) return false;
-    const distance = stanceDistance(a, b);
-    if (distance > MAX_SHAFT_STEP_DISTANCE) return false;
-    if (read === undefined) return true;
-    const stances = [a, { ...a, y: a.y + 1 }, b, { ...b, y: b.y + 1 }];
-    if (a.x === b.x && a.z === b.z) {
-      for (let y = Math.min(a.y, b.y) + 2; y < Math.max(a.y, b.y); y += 1) {
-        stances.push({ x: a.x, y, z: a.z });
-      }
-    }
-    const { facts: bodyCells } = read(stances);
-    if (bodyCells.some(blocksBody)) return false;
-    if (distance <= 1.8) return true;
+  const hasObservedSolidWallBetween = (a: MinecraftBlockPosition, b: MinecraftBlockPosition): boolean => {
+    if (read === undefined) return false;
     const dx = b.x - a.x;
     const dz = b.z - a.z;
-    const midY = Math.round((a.y + b.y) / 2);
+    const totalSteps = Math.abs(dx) + Math.abs(dz);
+    if (totalSteps === 0) {
+      if (Math.abs(b.y - a.y) <= 2) return false;
+      const column: MinecraftBlockPosition[] = [];
+      for (let y = Math.min(a.y, b.y) + 2; y < Math.max(a.y, b.y); y += 1) {
+        column.push({ x: a.x, y, z: a.z });
+      }
+      return column.length > 0 && read(column).facts.some(blocksBody);
+    }
     let { x, z } = a;
     let crossedX = 0;
     let crossedZ = 0;
@@ -352,12 +410,32 @@ function indexShaftBuckets(
         crossedZ += 1;
       }
       if (x === b.x && z === b.z) break;
-      const { facts } = read([-1, 0, 1, 2].map((dy) => ({ x, y: midY + dy, z })));
+      const progress = (crossedX + crossedZ) / totalSteps;
+      const sampleY = Math.round(a.y + (b.y - a.y) * progress);
+      const { facts } = read([-1, 0, 1, 2].map((dy) => ({ x, y: sampleY + dy, z })));
       if (facts.every(blocksBody)) {
-        return false;
+        return true;
       }
     }
-    return true;
+    return false;
+  };
+  const connectsStances = (a: MinecraftBlockPosition, b: MinecraftBlockPosition): boolean => {
+    // A sparsely sampled staircase can retain a single stance per vertical bucket.
+    if (Math.abs(a.y - b.y) > BUCKET_SIZE) return false;
+    const distance = stanceDistance(a, b);
+    if (distance > MAX_SHAFT_STEP_DISTANCE) return false;
+    if (read === undefined) return true;
+    const stances = [a, { ...a, y: a.y + 1 }, b, { ...b, y: b.y + 1 }];
+    if (a.x === b.x && a.z === b.z) {
+      for (let y = Math.min(a.y, b.y) + 2; y < Math.max(a.y, b.y); y += 1) {
+        stances.push({ x: a.x, y, z: a.z });
+      }
+    }
+    const { facts: bodyCells } = read(stances);
+    if (bodyCells.some(blocksBody)) return false;
+    if (isSealedVerticalStep(read, a, b, blocksBody)) return false;
+    if (distance <= 1.8) return true;
+    return !hasObservedSolidWallBetween(a, b);
   };
   const connectsToStance = (from: IndexedBucket, to: MinecraftBlockPosition): boolean =>
     connectsStances(from.minFact.position, to) || connectsStances(from.maxFact.position, to);
@@ -429,7 +507,16 @@ function indexShaftBuckets(
     });
     return { candidates, parents };
   };
-  return { collarMaxY, byBucket, nearbyBuckets, isSurfaceMouth, connectsToStance, walkShaft, isUnsupportedRelayStance };
+  return {
+    collarMaxY,
+    byBucket,
+    nearbyBuckets,
+    isSurfaceMouth,
+    connectsToStance,
+    hasObservedSolidWallBetween,
+    walkShaft,
+    isUnsupportedRelayStance,
+  };
 }
 
 /**
@@ -596,6 +683,8 @@ export function resolveConnectedSurfaceExit(
 
 const FALLBACK_SHAFT_SEED_HORIZONTAL = 24;
 const FALLBACK_SHAFT_SEED_VERTICAL = 12;
+const ASCEND_FALLBACK_SHAFT_SEED_HORIZONTAL = 8;
+const ASCEND_FALLBACK_SHAFT_SEED_VERTICAL = 6;
 const MAX_FALLBACK_SHAFT_SEEDS = 6;
 
 /** Returns visited relay stances along a shaft component connecting the two elevations. */
@@ -626,29 +715,41 @@ export function resolveConnectedShaftWaypoints(
   const [shallow, deep] = descending ? [from, to] : [to, from];
   const reference = options.anchor ?? oldestVisitedPosition(visited);
   const surfaceY = resolveSurfaceReferenceY(visited, reference, options.anchor != null);
-  const { collarMaxY, byBucket, connectsToStance, walkShaft, isUnsupportedRelayStance } =
-    indexShaftBuckets(visited, surfaceY, options.readBlocks);
+  const {
+    collarMaxY,
+    byBucket,
+    connectsToStance,
+    hasObservedSolidWallBetween,
+    walkShaft,
+    isUnsupportedRelayStance,
+  } = indexShaftBuckets(visited, surfaceY, options.readBlocks);
   const center = ({ x, y, z }: MinecraftBlockPosition) => ({ x: x + 0.5, y, z: z + 0.5 });
   const cell = ({ x, y, z }: MinecraftRouteVec3) => ({
     x: Math.floor(x), y: Math.ceil(y - 1e-6), z: Math.floor(z),
   });
   const nearby = (point: MinecraftRouteVec3, bucket: IndexedBucket) =>
     [bucket.minFact, bucket.maxFact].filter(({ position }) => stanceDistance(center(position), point) <= MAX_SHAFT_STEP_DISTANCE);
+  const deepCell = cell(deep);
   let usedFallbackSeed = false;
   let seeds = [...byBucket.values()].flatMap((bucket) => {
     const stances = nearby(deep, bucket);
-    if (stances.length === 0 || !connectsToStance(bucket, cell(deep))) return [];
+    if (stances.length === 0 || !connectsToStance(bucket, deepCell)) return [];
     return [{ bucket, distance: Math.min(...stances.map(({ position }) => stanceDistance(center(position), deep))) }];
   }).sort((a, b) => a.distance - b.distance);
   if (seeds.length === 0) {
     // Allow reconnecting to a nearby open shaft when the deep endpoint is an
     // observed ore/spawner offset from visited cells or a single fallen block
-    // blocks the immediate start cell.
+    // blocks the immediate start cell. Never cross an observed solid rock wall
+    // to pull an unrelated neighboring shaft, and keep ascending start recovery
+    // local to the body's current cavity.
+    const maxHorizontal = descending ? FALLBACK_SHAFT_SEED_HORIZONTAL : ASCEND_FALLBACK_SHAFT_SEED_HORIZONTAL;
+    const maxVertical = descending ? FALLBACK_SHAFT_SEED_VERTICAL : ASCEND_FALLBACK_SHAFT_SEED_VERTICAL;
     seeds = [...byBucket.values()].flatMap((bucket) => {
       const open = [bucket.minFact, bucket.maxFact].filter(({ position }) =>
-        Math.abs(position.y - deep.y) <= FALLBACK_SHAFT_SEED_VERTICAL &&
-        Math.hypot(position.x + 0.5 - deep.x, position.z + 0.5 - deep.z) <= FALLBACK_SHAFT_SEED_HORIZONTAL &&
-        !isUnsupportedRelayStance(position)
+        Math.abs(position.y - deep.y) <= maxVertical &&
+        Math.hypot(position.x + 0.5 - deep.x, position.z + 0.5 - deep.z) <= maxHorizontal &&
+        !isUnsupportedRelayStance(position) &&
+        !hasObservedSolidWallBetween(position, deepCell)
       );
       if (open.length === 0) return [];
       return [{ bucket, distance: Math.min(...open.map(({ position }) => stanceDistance(center(position), deep))) }];
@@ -957,16 +1058,86 @@ export function formatVisitedCoverageGaps(
   for (const { bearing, distance } of short) {
     parts.push(`${bearing} <=${distance}m`);
   }
-  return `less-visited bearings: ${parts.join(", ")}`;
+  return `less-visited bearings from (${reference.x},${reference.y},${reference.z}): ${parts.join(", ")}`;
 }
 
-const BIOME_COUNT_TIERS = [1000, 500, 250, 100, 50, 25, 10] as const;
+const VISIT_COUNT_TIERS = [1000, 500, 250, 100, 50, 25, 10] as const;
+const DEFAULT_UNDERGROUND_MAX_Y = 40;
+const DEFAULT_DEEP_UNDERGROUND_MAX_Y = 0;
+const DEFAULT_MIN_UNDERGROUND_BUCKETS = 4;
 
-function formatStableBiomeCount(count: number): string {
-  for (const tier of BIOME_COUNT_TIERS) {
+function formatStableVisitCount(count: number): string {
+  for (const tier of VISIT_COUNT_TIERS) {
     if (count >= tier) return `${tier}+`;
   }
   return String(count);
+}
+
+/**
+ * Formats an objective, prompt-cache-stable summary of the underground
+ * horizontal footprint bounds so the Agent can distinguish surface reach from
+ * underground coverage without prescribing destinations or strategy.
+ * Overworld-only by default (unless `undergroundMaxY` is explicitly supplied),
+ * because `y <= 40` is not underground in `the_nether` or `the_end`.
+ */
+export function formatUndergroundVisitedSummary(
+  footprints: readonly MinecraftFootprintFact[],
+  options: {
+    readonly dimension: string;
+    readonly undergroundMaxY?: number;
+    readonly deepMaxY?: number;
+    readonly minBuckets?: number;
+  }
+): string | null {
+  if (options.undergroundMaxY === undefined && options.dimension !== "overworld") {
+    return null;
+  }
+  const maxYLimit = options.undergroundMaxY ?? DEFAULT_UNDERGROUND_MAX_Y;
+  const deepLimit = options.deepMaxY ?? DEFAULT_DEEP_UNDERGROUND_MAX_Y;
+  const minBuckets = Math.max(1, options.minBuckets ?? DEFAULT_MIN_UNDERGROUND_BUCKETS);
+
+  let count = 0;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  let deepCount = 0;
+  let deepMinX = Infinity;
+  let deepMaxX = -Infinity;
+  let deepMinZ = Infinity;
+  let deepMaxZ = -Infinity;
+
+  for (const entry of footprints) {
+    if (entry.dimension !== options.dimension || entry.position.y > maxYLimit) continue;
+    const { x, y, z } = entry.position;
+    count += 1;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+    if (y < deepLimit) {
+      deepCount += 1;
+      if (x < deepMinX) deepMinX = x;
+      if (x > deepMaxX) deepMaxX = x;
+      if (z < deepMinZ) deepMinZ = z;
+      if (z > deepMaxZ) deepMaxZ = z;
+    }
+  }
+  if (count < minBuckets) return null;
+
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
+  const visitCount = formatStableVisitCount(count);
+  const deepClause =
+    deepCount > 0
+      ? `; deep y<${deepLimit}: x=${deepMinX}..${deepMaxX} z=${deepMinZ}..${deepMaxZ}, ${deepMaxX - deepMinX}x${deepMaxZ - deepMinZ}m`
+      : "";
+  return `underground visited (y<=${maxYLimit}): x=${minX}..${maxX} z=${minZ}..${maxZ} y=${minY}..${maxY} (${spanX}x${spanZ}m, ${visitCount} visited${deepClause})`;
 }
 
 export function formatVisitedBiomesSummary(
@@ -999,11 +1170,11 @@ export function formatVisitedBiomesSummary(
     .sort((a, b) => b.count - a.count || compareEarliestVisits(a.earliest, b.earliest) || a.biome.localeCompare(b.biome));
   if (ranked.length === 1) {
     const only = ranked[0]!;
-    return `observed biomes: ${only.biome} (${formatStableBiomeCount(only.count)} visited)`;
+    return `observed biomes: ${only.biome} (${formatStableVisitCount(only.count)} visited)`;
   }
   const limit = Math.max(1, options.maxBiomes ?? DEFAULT_MAX_BIOMES);
   const shown = ranked.slice(0, limit).map(({ biome, count, earliest }, index) => {
-    const label = formatStableBiomeCount(count);
+    const label = formatStableVisitCount(count);
     if (index === 0) return `${biome} (${label})`;
     const { x, y, z } = earliest.position;
     return `${biome} (${label} @(${x},${y},${z}))`;
