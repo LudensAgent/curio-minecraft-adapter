@@ -2122,6 +2122,52 @@ function summarizeBlockSpan(coords: readonly MinecraftBlockPosition[]) {
 }
 
 /**
+ * Selects up to `limit` representative floor cells from an already distance-sorted
+ * list using greedy farthest-point sampling seeded by the nearest floor cell.
+ * Preserves the nearest anchor first while spreading subsequent samples across
+ * the inspected region instead of clustering adjacent cells around the player.
+ */
+function selectDispersedFloorSamples<T extends { readonly position: MinecraftBlockPosition }>(
+  sortedFloors: readonly T[],
+  limit: number
+): readonly T[] {
+  if (sortedFloors.length <= limit) return sortedFloors;
+  const selected: T[] = [sortedFloors[0]!];
+  const chosen = new Set<number>([0]);
+  while (selected.length < limit) {
+    let bestIndex = -1;
+    let bestMinDistSq = -1;
+    let bestSumDistSq = -1;
+    for (let index = 1; index < sortedFloors.length; index += 1) {
+      if (chosen.has(index)) continue;
+      const candidate = sortedFloors[index]!.position;
+      let minDistSq = Infinity;
+      let sumDistSq = 0;
+      for (const picked of selected) {
+        const dx = candidate.x - picked.position.x;
+        const dy = candidate.y - picked.position.y;
+        const dz = candidate.z - picked.position.z;
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq < minDistSq) minDistSq = distSq;
+        sumDistSq += distSq;
+      }
+      if (
+        minDistSq > bestMinDistSq ||
+        (minDistSq === bestMinDistSq && sumDistSq > bestSumDistSq)
+      ) {
+        bestMinDistSq = minDistSq;
+        bestSumDistSq = sumDistSq;
+        bestIndex = index;
+      }
+    }
+    if (bestIndex < 0) break;
+    chosen.add(bestIndex);
+    selected.push(sortedFloors[bestIndex]!);
+  }
+  return selected;
+}
+
+/**
  * Bounded region inspection using 3D DDA (`isBlockVisuallyObserved`) over
  * at most 512 integer cells with a center within 24 blocks of the player's eyes.
  * Partial blocks can let sight through their voxel. Loaded cells blocked
@@ -2407,11 +2453,17 @@ export function inspectBox(
       ).map(({ position }) => ({
         position,
         distance: distanceToCell(position),
-      })).sort((left, right) => left.distance - right.distance || left.position.y - right.position.y);
+      })).sort((left, right) =>
+        left.distance - right.distance ||
+        left.position.y - right.position.y ||
+        left.position.x - right.position.x ||
+        left.position.z - right.position.z
+      );
       airSummary = ` air_y=${minEmptyY}..${maxEmptyY}`;
       floorsSummary = ` floors=${floors.length}`;
       if (floors.length > 0) {
-        floorsSummary += `@${floors.slice(0, 3).map(({ position }) => coordinateLabel(position)).join(",")}`;
+        const sampledFloors = selectDispersedFloorSamples(floors, 3);
+        floorsSummary += `@${sampledFloors.map(({ position }) => coordinateLabel(position)).join(",")}`;
         if (dx >= 2 || dz >= 2) {
           // Each floor already has visible air immediately above it.
           const openings = floors.flatMap(({ position: { x, y, z } }) => {

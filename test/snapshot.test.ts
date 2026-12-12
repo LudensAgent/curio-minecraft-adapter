@@ -5,7 +5,10 @@ import test from "node:test";
 import { createAdapter, createTransport, start } from "./fixtures/fake-transport.ts";
 import { createSpatialHarness, snapshotOf } from "./fixtures/spatial-fixtures.ts";
 import type { MinecraftObservation } from "../src/index.ts";
-import { captureMinecraftSnapshot } from "../src/perception/snapshot.ts";
+import {
+  captureMinecraftSnapshot,
+  readOverworldFeetLightSummary,
+} from "../src/perception/snapshot.ts";
 
 const NOW = 1_700_000_000_000;
 const SERVER = "127.0.0.1:25565";
@@ -3595,6 +3598,372 @@ test("self.status_summary unswaps real prismarine-chunk 1.20.1 loadParsedLight n
   const brokenReadStatus = byKey(brokenReadSnap).get("self.status_summary")?.value;
   assert.ok(brokenReadStatus?.type === "string");
   assert.equal(brokenReadStatus.value.includes("light="), false, brokenReadStatus.value);
+});
+
+test("self.status_summary propagates real-time local block and sky light across freshly placed emitters and excavated cells", () => {
+  type MockBlock = {
+    readonly name: string;
+    readonly light?: number;
+    readonly skyLight?: number;
+    readonly getProperties?: () => Record<string, unknown>;
+  };
+  const keyOf = (x: number, y: number, z: number) => `${x},${y},${z}`;
+  const makeGrid = (
+    fallback: MockBlock,
+    overrides: ReadonlyArray<readonly [number, number, number, MockBlock]>
+  ) => {
+    const map = new Map<string, MockBlock>(
+      overrides.map(([x, y, z, b]) => [keyOf(x, y, z), b])
+    );
+    return (pos: { x: number; y: number; z: number }) =>
+      map.get(keyOf(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z))) ?? fallback;
+  };
+  const airDark: MockBlock = { name: "air", light: 0, skyLight: 0 };
+  const stoneDark: MockBlock = { name: "stone", light: 0, skyLight: 0 };
+  const tunnelCells = (
+    xFrom: number,
+    xTo: number,
+    y: number,
+    z: number,
+    cell: MockBlock = airDark
+  ): Array<readonly [number, number, number, MockBlock]> => {
+    const out: Array<readonly [number, number, number, MockBlock]> = [];
+    for (let x = xFrom; x <= xTo; x += 1) {
+      out.push([x, y, z, cell]);
+      out.push([x, y + 1, z, cell]);
+    }
+    return out;
+  };
+
+  const cases = [
+    {
+      label: "newly placed wall_torch in tunnel illuminates 9 blocks away despite stale zero light",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 86.5, y: 72, z: 56.5 },
+      blockAt: makeGrid(stoneDark, [
+        ...tunnelCells(86, 94, 72, 56),
+        [94, 72, 57, { name: "wall_torch", light: 0, skyLight: 0 }],
+      ]),
+      expected: "light=5/15 (block=5, sky=0)",
+    },
+    {
+      label: "opaque stone wall blocks light from torch placed directly behind it",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [10, 65, 20, airDark],
+        [10, 64, 22, { name: "torch", light: 0, skyLight: 0 }],
+      ]),
+      expected: "light=0/15 (block=0, sky=0)",
+    },
+    {
+      label: "solid opaque emitter (glowstone) illuminates adjacent air without letting rear light pass through",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [10, 64, 21, { name: "glowstone", light: 0, skyLight: 0 }],
+      ]),
+      expected: "light=14/15 (block=14, sky=0)",
+    },
+    {
+      label: "lit furnace emits 13 while unlit furnace emits 0",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [10, 64, 21, { name: "furnace", light: 0, skyLight: 0, getProperties: () => ({ lit: true }) }],
+        [10, 64, 19, { name: "furnace", light: 0, skyLight: 0, getProperties: () => ({ lit: false }) }],
+      ]),
+      expected: "light=12/15 (block=12, sky=0)",
+    },
+    {
+      label: "unlit campfire and unlit furnace do not fabricate light",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [10, 64, 21, { name: "campfire", light: 0, skyLight: 0, getProperties: () => ({ lit: false }) }],
+        [10, 64, 19, { name: "furnace", light: 0, skyLight: 0, getProperties: () => ({ lit: false }) }],
+        [11, 64, 20, { name: "redstone_torch", light: 0, skyLight: 0, getProperties: () => ({ lit: false }) }],
+      ]),
+      expected: "light=0/15 (block=0, sky=0)",
+    },
+    {
+      label: "cave_vines with berries emit 14",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [10, 65, 20, { name: "cave_vines", light: 0, skyLight: 0, getProperties: () => ({ berries: true }) }],
+      ]),
+      expected: "light=13/15 (block=13, sky=0)",
+    },
+    {
+      label: "freshly excavated ore cell inherits stored blockLight from adjacent lit air",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 57.5, y: 59, z: 21.5 },
+      blockAt: makeGrid(stoneDark, [
+        [57, 59, 21, airDark],
+        [58, 59, 21, airDark],
+        [59, 59, 21, { name: "air", light: 11, skyLight: 0 }],
+      ]),
+      expected: "light=9/15 (block=9, sky=0)",
+    },
+    {
+      label: "freshly dug surface pit inherits full direct skylight straight up without attenuation",
+      time: { timeOfDay: 6_000 },
+      pos: { x: 93.5, y: 81, z: 45.5 },
+      blockAt: makeGrid(stoneDark, [
+        [93, 81, 45, airDark],
+        [93, 82, 45, airDark],
+        [93, 83, 45, { name: "air", light: 0, skyLight: 15 }],
+      ]),
+      expected: "light=15/15 (block=0, sky=15)",
+    },
+    {
+      label: "vertical sky trace matches MC attenuation through water and leaves and stops at opaque ceiling",
+      time: { timeOfDay: 6_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [10, 65, 20, { name: "oak_leaves", light: 0, skyLight: 0 }],
+        [10, 66, 20, { name: "water", light: 0, skyLight: 0 }],
+        [10, 67, 20, { name: "air", light: 0, skyLight: 15 }],
+      ]),
+      expected: "light=12/15 (block=0, sky=12)",
+    },
+    {
+      label: "shallow water under open sky attenuates direct skylight by 1",
+      time: { timeOfDay: 6_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, { name: "water", light: 0, skyLight: 0 }],
+        [10, 65, 20, { name: "air", light: 0, skyLight: 15 }],
+      ]),
+      expected: "light=14/15 (block=0, sky=14)",
+    },
+    {
+      label: "vertical sky trace propagates attenuated non-15 skylight overhead",
+      time: { timeOfDay: 6_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [10, 65, 20, airDark],
+        [10, 66, 20, { name: "air", light: 0, skyLight: 10 }],
+      ]),
+      expected: "light=8/15 (block=0, sky=8)",
+    },
+    {
+      label: "cave_vines emits 14 only when berries=true",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [11, 64, 20, { name: "cave_vines", light: 0, skyLight: 0, getProperties: () => ({ berries: true }) }],
+      ]),
+      expected: "light=13/15 (block=13, sky=0)",
+    },
+    {
+      label: "cave_vines without berries emits 0",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [11, 64, 20, { name: "cave_vines", light: 0, skyLight: 0, getProperties: () => ({ berries: false }) }],
+      ]),
+      expected: "light=0/15 (block=0, sky=0)",
+    },
+    {
+      label: "horizontal sky spill illuminates newly excavated recess next to sunlit passage",
+      time: { timeOfDay: 6_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, airDark],
+        [11, 64, 20, { name: "air", light: 0, skyLight: 12 }],
+      ]),
+      expected: "light=11/15 (block=0, sky=11)",
+    },
+    {
+      label: "opaque suffocating feet cell does not fabricate propagated light from adjacent torch",
+      time: { timeOfDay: 18_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, stoneDark],
+        [11, 64, 20, { name: "torch", light: 14, skyLight: 15 }],
+      ]),
+      expected: "light=0/15 (block=0, sky=0)",
+    },
+    {
+      label: "partial missing skyLight is never fabricated while known blockLight still propagates",
+      time: { timeOfDay: 6_000 },
+      pos: { x: 10.5, y: 64, z: 20.5 },
+      blockAt: makeGrid(stoneDark, [
+        [10, 64, 20, { name: "air", light: 0 }],
+        [11, 64, 20, { name: "torch", light: 0 }],
+      ]),
+      expected: "light=(block=13, sky_exposure=?)",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const bot = {
+      health: 20,
+      food: 20,
+      time: tc.time,
+      entity: { position: tc.pos },
+      blockAt: tc.blockAt,
+    };
+    const snapshot = captureMinecraftSnapshot({
+      bot,
+      capturedAt: NOW,
+      captureId: `local-light-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: "overworld",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", tc.label);
+    assert.ok(status.value.includes(tc.expected), `${tc.label}: got ${status.value}`);
+
+    const direct = readOverworldFeetLightSummary(bot, "overworld", {
+      x: Math.floor(tc.pos.x),
+      y: Math.floor(tc.pos.y + 0.15),
+      z: Math.floor(tc.pos.z),
+    });
+    assert.equal(direct, tc.expected, `${tc.label} (readOverworldFeetLightSummary)`);
+  }
+});
+
+test("self.status_summary propagates live setBlock torch light on real prismarine-chunk 1.20.1 columns without update_light and prunes dark sections", () => {
+  const require = createRequire(import.meta.url);
+  const ChunkColumn = require("prismarine-chunk")("1.20.1") as new (opts?: { minY?: number; worldHeight?: number }) => {
+    minY: number;
+    sections: unknown[];
+    blockLightSections: unknown[];
+    skyLightSections: unknown[];
+    loadParsedLight: (...args: unknown[]) => void;
+    setBlock: (pos: { x: number; y: number; z: number }, block: unknown) => void;
+    getBlock: (pos: { x: number; y: number; z: number }) => unknown;
+    getBlockStateId: (pos: { x: number; y: number; z: number }) => number;
+    getBlockLight: (pos: { x: number; y: number; z: number }) => number;
+    getSkyLight: (pos: { x: number; y: number; z: number }) => number;
+  };
+  const Block = require("prismarine-block")("1.20.1") as {
+    fromStateId: (stateId: number, biomeId: number) => unknown;
+  };
+  const registry = require("prismarine-registry")("1.20.1") as {
+    blocksByName: Record<string, { defaultState: number }>;
+    blocksByStateId: Record<number, { name: string; emitLight?: number }>;
+  };
+
+  // Surface section y=80..95 is section index 9 (minY=-64), light section index 10.
+  const litColumn = new ChunkColumn({ minY: -64, worldHeight: 384 });
+  const fullSky = Buffer.alloc(2048, 0xff);
+  const maskBit10 = [[0, 1 << 10]];
+  const emptyMask = [[0, 0]];
+  litColumn.loadParsedLight([fullSky], [], maskBit10, emptyMask, emptyMask, emptyMask);
+  // Simulate live block_change placing a torch at world (93, 82, 43) -> local (13, 82, 11) with no update_light.
+  litColumn.setBlock(
+    { x: 13, y: 82, z: 11 },
+    Block.fromStateId(registry.blocksByName.torch!.defaultState, 0)
+  );
+  // Confirm stored chunk blockLight at adjacent (93, 82, 44) -> local (13, 82, 12) is still 0.
+  assert.equal(litColumn.getBlockLight({ x: 13 ^ 14, y: 82, z: 12 }), 0);
+
+  const litSnap = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 18_000 },
+      registry,
+      entity: { position: { x: 93.5, y: 82, z: 44.5 } },
+      blockAt: (pos: { x: number; y: number; z: number }) => {
+        const cx = Math.floor(pos.x) >> 4;
+        const cz = Math.floor(pos.z) >> 4;
+        if (cx !== 5 || cz !== 2) return null;
+        return litColumn.getBlock({
+          x: Math.floor(pos.x) & 15,
+          y: Math.floor(pos.y),
+          z: Math.floor(pos.z) & 15,
+        });
+      },
+      world: { getColumn: (cx: number, cz: number) => (cx === 5 && cz === 2 ? litColumn : null) },
+    },
+    capturedAt: NOW,
+    captureId: "prismarine-live-torch",
+    snapshotSeq: 1,
+    sourceId: "minecraft-mineflayer",
+    sourceEpoch: 1,
+    environmentRevision: REVISION,
+    worldIdentity: SERVER,
+    onlineState: "online",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: null,
+  });
+  const litStatus = byKey(litSnap).get("self.status_summary")?.value;
+  assert.ok(litStatus?.type === "string");
+  assert.ok(litStatus.value.includes("light=13/15 (block=13, sky=15, night)"), litStatus.value);
+
+  // Dark outdoor column with no emitters in section palettes and no blockLightSections must prune
+  // without scanning neighbors via bot.blockAt.
+  const darkColumn = new ChunkColumn({ minY: -64, worldHeight: 384 });
+  darkColumn.loadParsedLight([fullSky], [], maskBit10, emptyMask, emptyMask, emptyMask);
+  let neighborBlockAtCalls = 0;
+  const darkBot = {
+    health: 20,
+    food: 20,
+    time: { timeOfDay: 18_000 },
+    registry,
+    entity: { position: { x: 93.5, y: 82, z: 44.5 } },
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      const bx = Math.floor(pos.x);
+      const by = Math.floor(pos.y);
+      const bz = Math.floor(pos.z);
+      if (bx !== 93 || by !== 82 || bz !== 44) neighborBlockAtCalls += 1;
+      return darkColumn.getBlock({ x: bx & 15, y: by, z: bz & 15 });
+    },
+    world: { getColumn: (cx: number, cz: number) => (cx === 5 && cz === 2 ? darkColumn : null) },
+  };
+  const prunedDirect = readOverworldFeetLightSummary(darkBot, "overworld", { x: 93, y: 82, z: 44 });
+  assert.equal(prunedDirect, "light=4/15 (block=0, sky=15, night)");
+  assert.equal(neighborBlockAtCalls, 0, `expected pruned dark outdoor read, saw ${neighborBlockAtCalls} neighbor calls`);
+
+  // Unknown / direct-palette section storage must not falsely prune away a nearby emitter.
+  const directPaletteColumn = Object.assign(
+    Object.create(Object.getPrototypeOf(litColumn)),
+    litColumn,
+    {
+      sections: litColumn.sections.map((section, idx) =>
+        idx === 9 ? { data: {} } : section
+      ),
+    }
+  );
+  const directPaletteSummary = readOverworldFeetLightSummary(
+    {
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 18_000 },
+      registry,
+      entity: { position: { x: 93.5, y: 82, z: 44.5 } },
+      blockAt: (pos: { x: number; y: number; z: number }) =>
+        litColumn.getBlock({ x: Math.floor(pos.x) & 15, y: Math.floor(pos.y), z: Math.floor(pos.z) & 15 }),
+      world: { getColumn: (cx: number, cz: number) => (cx === 5 && cz === 2 ? directPaletteColumn : null) },
+    },
+    "overworld",
+    { x: 93, y: 82, z: 44 }
+  );
+  assert.equal(directPaletteSummary, "light=13/15 (block=13, sky=15, night)");
 });
 
 test("self.status_summary annotates active regeneration and hunger cap headroom only when injured at food >= 18", () => {

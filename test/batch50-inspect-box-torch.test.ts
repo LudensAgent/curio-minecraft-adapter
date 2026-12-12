@@ -140,6 +140,64 @@ test("world.inspect_box uses the nearest visible stair at each height even with 
   assert.doesNotMatch(flat.summary, / stairs=/);
 });
 
+test("world.inspect_box samples spatially dispersed floor coordinates while preserving the nearest anchor", async (t) => {
+  const cases = [
+    {
+      label: "7x7 open floor centered on player spans opposite corners instead of adjacent feet cells",
+      min: { x: 0, y: 63, z: 0 },
+      max: { x: 6, y: 65, z: 6 },
+      position: { x: 3.5, y: 64, z: 3.5 },
+      blocks: Array.from({ length: 7 }, (_, x) =>
+        Array.from({ length: 7 }, (_, z) => [
+          block("grass_block", { x, y: 63, z }),
+          block("air", { x, y: 64, z }),
+          block("air", { x, y: 65, z }),
+        ]).flat()
+      ).flat(),
+      expectedPrefix: "floors=49@(3,63,3),(0,63,0),(6,63,6)",
+    },
+    {
+      label: "9-block corridor samples nearest end, far end, and midpoint",
+      min: { x: 0, y: 63, z: 0 },
+      max: { x: 8, y: 65, z: 0 },
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: Array.from({ length: 9 }, (_, x) => [
+        block("stone", { x, y: 63, z: 0 }),
+        block("air", { x, y: 64, z: 0 }),
+        block("air", { x, y: 65, z: 0 }),
+      ]).flat(),
+      expectedPrefix: "floors=9@(0,63,0),(8,63,0),(4,63,0)",
+    },
+    {
+      label: "3 or fewer floor cells are kept verbatim in distance order",
+      min: { x: 0, y: 63, z: 0 },
+      max: { x: 2, y: 66, z: 0 },
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: Array.from({ length: 3 }, (_, x) => [
+        block("stone", { x, y: 63, z: 0 }),
+        block("air", { x, y: 64, z: 0 }),
+        block("air", { x, y: 65, z: 0 }),
+        block("air", { x, y: 66, z: 0 }),
+      ]).flat(),
+      expectedPrefix: "floors=3@(0,63,0),(1,63,0),(2,63,0)",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const transport = createActionTransport({ blocks: tc.blocks, position: tc.position });
+    const adapter = createActionAdapter(transport);
+    t.after(() => adapter.shutdown());
+    await startActionAdapter(adapter, transport);
+    const result = createMinecraftCapabilities({ body: adapter }).inspectBox({
+      min: tc.min,
+      max: tc.max,
+      includeEmpty: false,
+    });
+    assert.equal(result.status, "completed", `${tc.label}: ${result.summary}`);
+    assert.ok(result.summary.includes(tc.expectedPrefix), `${tc.label}: got ${result.summary}`);
+  }
+});
+
 test("world.inspect_box reports visible supported openings on the cardinal faces", async (t) => {
   const straight = ["##..#", "##..#", "##..#", "##..#", "##..#"];
   for (const {

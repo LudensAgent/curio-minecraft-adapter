@@ -1077,6 +1077,7 @@ interface Prismarine118LightColumn {
   readonly blockLightSections?: unknown;
   readonly skyLightSections?: unknown;
   readonly loadParsedLight?: unknown;
+  getBlockStateId?(pos: Vec3): unknown;
   getBlockLight?(pos: Vec3): unknown;
   getSkyLight?(pos: Vec3): unknown;
 }
@@ -1124,35 +1125,244 @@ function computeOverworldSkyDarken(
   return { darken, isNight: worldDaylight.daylight === "night" };
 }
 
-function directFeetBlockLightEmission(name: string | null): number {
-  switch (name) {
-    case "torch":
-    case "wall_torch":
-      return 14;
-    case "soul_torch":
-    case "soul_wall_torch":
-    case "soul_lantern":
-    case "soul_campfire":
-      return 10;
-    case "lantern":
-    case "glowstone":
-    case "sea_lantern":
-    case "shroomlight":
-    case "jack_o_lantern":
-    case "lava":
-    case "fire":
-    case "campfire":
-    case "beacon":
-    case "end_rod":
-    case "ochre_froglight":
-    case "verdant_froglight":
-    case "pearlescent_froglight":
-      return 15;
-    case "redstone_torch":
-    case "redstone_wall_torch":
-      return 7;
-    default:
-      return 0;
+const MAX_LOCAL_LIGHT_RADIUS = 14;
+const MAX_LOCAL_LIGHT_BFS_CELLS = 4096;
+const MAX_SKY_COLUMN_TRACE = 32;
+const LOCAL_LIGHT_GRID_SPAN = MAX_LOCAL_LIGHT_RADIUS * 2 + 1;
+const LOCAL_LIGHT_DIRS: ReadonlyArray<readonly [number, number, number]> = [
+  [1, 0, 0],
+  [-1, 0, 0],
+  [0, 1, 0],
+  [0, -1, 0],
+  [0, 0, 1],
+  [0, 0, -1],
+];
+
+const EXTRA_LIGHT_TRANSPARENT_BLOCKS: ReadonlySet<string> = new Set([
+  "fire",
+  "soul_fire",
+  "campfire",
+  "soul_campfire",
+  "ice",
+  "frosted_ice",
+  "beacon",
+  "end_rod",
+  "sea_pickle",
+  "amethyst_cluster",
+  "large_amethyst_bud",
+  "medium_amethyst_bud",
+  "small_amethyst_bud",
+  "brewing_stand",
+  "enchanting_table",
+  "ender_chest",
+  "candle",
+]);
+
+const STATIC_BLOCK_LIGHT_EMISSION: Readonly<Record<string, number>> = {
+  torch: 14,
+  wall_torch: 14,
+  end_rod: 14,
+  soul_torch: 10,
+  soul_wall_torch: 10,
+  soul_lantern: 10,
+  soul_fire: 10,
+  crying_obsidian: 10,
+  lantern: 15,
+  glowstone: 15,
+  sea_lantern: 15,
+  shroomlight: 15,
+  jack_o_lantern: 15,
+  lava: 15,
+  flowing_lava: 15,
+  lava_cauldron: 15,
+  fire: 15,
+  beacon: 15,
+  conduit: 15,
+  ochre_froglight: 15,
+  verdant_froglight: 15,
+  pearlescent_froglight: 15,
+  end_portal: 15,
+  end_gateway: 15,
+  nether_portal: 11,
+  enchanting_table: 7,
+  ender_chest: 7,
+  glow_lichen: 7,
+  amethyst_cluster: 5,
+  magma_block: 3,
+  brewing_stand: 1,
+  brown_mushroom: 1,
+};
+
+const DEFAULT_LIT_BLOCK_LIGHT_EMISSION: Readonly<Record<string, number>> = {
+  campfire: 15,
+  soul_campfire: 10,
+  redstone_torch: 7,
+  redstone_wall_torch: 7,
+};
+
+const LIT_TRUE_BLOCK_LIGHT_EMISSION: Readonly<Record<string, number>> = {
+  furnace: 13,
+  blast_furnace: 13,
+  smoker: 13,
+  redstone_lamp: 15,
+};
+
+const BERRIES_BLOCK_LIGHT_EMISSION: Readonly<Record<string, number>> = {
+  cave_vines: 14,
+  cave_vines_plant: 14,
+};
+
+function isBlockStateBoolTrue(value: unknown): boolean {
+  return value === true || value === "true";
+}
+
+function isBlockStateBoolFalse(value: unknown): boolean {
+  return value === false || value === "false";
+}
+
+function isStateDependentLightBlock(name: string): boolean {
+  return (
+    Object.prototype.hasOwnProperty.call(DEFAULT_LIT_BLOCK_LIGHT_EMISSION, name) ||
+    Object.prototype.hasOwnProperty.call(LIT_TRUE_BLOCK_LIGHT_EMISSION, name) ||
+    Object.prototype.hasOwnProperty.call(BERRIES_BLOCK_LIGHT_EMISSION, name) ||
+    name.endsWith("_door") ||
+    name.endsWith("_trapdoor") ||
+    name.endsWith("_fence_gate") ||
+    name.endsWith("_slab")
+  );
+}
+
+function mayEmitBlockLight(name: string | null): boolean {
+  if (name === null) return false;
+  return (
+    Object.prototype.hasOwnProperty.call(STATIC_BLOCK_LIGHT_EMISSION, name) ||
+    Object.prototype.hasOwnProperty.call(DEFAULT_LIT_BLOCK_LIGHT_EMISSION, name) ||
+    Object.prototype.hasOwnProperty.call(LIT_TRUE_BLOCK_LIGHT_EMISSION, name) ||
+    Object.prototype.hasOwnProperty.call(BERRIES_BLOCK_LIGHT_EMISSION, name)
+  );
+}
+
+function blockLightEmission(name: string | null, rawBlock: unknown): number {
+  if (name === null) return 0;
+  if (Object.prototype.hasOwnProperty.call(STATIC_BLOCK_LIGHT_EMISSION, name)) {
+    return STATIC_BLOCK_LIGHT_EMISSION[name]!;
+  }
+  if (Object.prototype.hasOwnProperty.call(DEFAULT_LIT_BLOCK_LIGHT_EMISSION, name)) {
+    return isBlockStateBoolFalse(readBlockPropsSafe(rawBlock)?.lit)
+      ? 0
+      : DEFAULT_LIT_BLOCK_LIGHT_EMISSION[name]!;
+  }
+  if (Object.prototype.hasOwnProperty.call(LIT_TRUE_BLOCK_LIGHT_EMISSION, name)) {
+    return isBlockStateBoolTrue(readBlockPropsSafe(rawBlock)?.lit)
+      ? LIT_TRUE_BLOCK_LIGHT_EMISSION[name]!
+      : 0;
+  }
+  if (Object.prototype.hasOwnProperty.call(BERRIES_BLOCK_LIGHT_EMISSION, name)) {
+    return isBlockStateBoolTrue(readBlockPropsSafe(rawBlock)?.berries)
+      ? BERRIES_BLOCK_LIGHT_EMISSION[name]!
+      : 0;
+  }
+  return 0;
+}
+
+function isLightTransparentBlock(
+  name: string,
+  readProperties?: () => Record<string, unknown> | null
+): boolean {
+  if (EXTRA_LIGHT_TRANSPARENT_BLOCKS.has(name) || name.endsWith("_candle")) {
+    return true;
+  }
+  return !isOpaqueOcclusionBlock(name, readProperties);
+}
+
+function verticalSkyFilterPenalty(name: string): number {
+  if (
+    name === "water" ||
+    name === "flowing_water" ||
+    name === "ice" ||
+    name === "frosted_ice" ||
+    name === "cobweb" ||
+    name.endsWith("_leaves")
+  ) {
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * Resolves a loaded prismarine-chunk 1.18+ column that uses `BitArray.readBuffer`
+ * (causing chunk-local light nibble `x` to be stored at `x ^ 14`). Returns `null`
+ * for unloaded chunks, synthetic bots, or columns with a non-swapped light loader.
+ */
+function resolveSwappedPrismarine118Column(
+  bot: MinecraftSnapshotBotView,
+  cx: number,
+  cz: number,
+  cache?: Map<string, Prismarine118LightColumn | null>
+): Prismarine118LightColumn | null {
+  const key = `${cx},${cz}`;
+  if (cache !== undefined && cache.has(key)) {
+    return cache.get(key) ?? null;
+  }
+  const world = bot.world;
+  if (!isRecord(world) || typeof world.getColumn !== "function") {
+    cache?.set(key, null);
+    return null;
+  }
+  let column: unknown;
+  try {
+    column = (world.getColumn as (chunkX: number, chunkZ: number) => unknown)(cx, cz);
+  } catch {
+    cache?.set(key, null);
+    return null;
+  }
+  if (!isRecord(column)) {
+    cache?.set(key, null);
+    return null;
+  }
+  const c = column as Prismarine118LightColumn;
+  const swapped =
+    typeof c.minY === "number" &&
+    Array.isArray(c.blockLightSections) &&
+    Array.isArray(c.skyLightSections) &&
+    typeof c.loadParsedLight === "function" &&
+    isSwappedPrismarine118LightLoader(c.loadParsedLight) &&
+    typeof c.getBlockLight === "function" &&
+    typeof c.getSkyLight === "function";
+  const resolved = swapped ? c : null;
+  cache?.set(key, resolved);
+  return resolved;
+}
+
+function readSwappedColumnLightAt(
+  c: Prismarine118LightColumn,
+  x: number,
+  y: number,
+  z: number
+): { readonly blockLight: number | null; readonly skyLight: number | null } {
+  const minY = c.minY as number;
+  if (Array.isArray(c.sections)) {
+    const sectionIdx = (y - minY) >> 4;
+    if (sectionIdx < 0 || sectionIdx >= c.sections.length) {
+      return { blockLight: null, skyLight: null };
+    }
+  }
+  const blockSections = c.blockLightSections as readonly unknown[];
+  const skySections = c.skyLightSections as readonly unknown[];
+  const hasLoadedLight =
+    blockSections.some((section) => section != null) ||
+    skySections.some((section) => section != null);
+  if (!hasLoadedLight) {
+    return { blockLight: null, skyLight: null };
+  }
+  const pos = new Vec3((x & 15) ^ 14, y, z & 15);
+  try {
+    return {
+      blockLight: finiteLightOrNull(c.getBlockLight!(pos)),
+      skyLight: finiteLightOrNull(c.getSkyLight!(pos)),
+    };
+  } catch {
+    return { blockLight: null, skyLight: null };
   }
 }
 
@@ -1167,53 +1377,285 @@ function readPrismarine118Light(
   bot: MinecraftSnapshotBotView,
   x: number,
   y: number,
-  z: number
+  z: number,
+  columnCache?: Map<string, Prismarine118LightColumn | null>
 ): { readonly blockLight: number | null; readonly skyLight: number | null } | null {
-  const world = bot.world;
-  if (!isRecord(world) || typeof world.getColumn !== "function") return null;
-  let column: unknown;
-  try {
-    column = (world.getColumn as (cx: number, cz: number) => unknown)(
-      x >> 4,
-      z >> 4
-    );
-  } catch {
-    return null;
-  }
-  if (!isRecord(column)) return null;
-  const c = column as Prismarine118LightColumn;
-  if (
-    typeof c.minY !== "number" ||
-    !Array.isArray(c.blockLightSections) ||
-    !Array.isArray(c.skyLightSections) ||
-    typeof c.loadParsedLight !== "function" ||
-    !isSwappedPrismarine118LightLoader(c.loadParsedLight) ||
-    typeof c.getBlockLight !== "function" ||
-    typeof c.getSkyLight !== "function"
-  ) {
-    return null;
-  }
-  if (Array.isArray(c.sections)) {
-    const sectionIdx = (y - c.minY) >> 4;
-    if (sectionIdx < 0 || sectionIdx >= c.sections.length) {
-      return { blockLight: null, skyLight: null };
+  const c = resolveSwappedPrismarine118Column(bot, x >> 4, z >> 4, columnCache);
+  return c === null ? null : readSwappedColumnLightAt(c, x, y, z);
+}
+
+/**
+ * Returns true when every loaded chunk section within `radius` of `(ox, oy, oz)`
+ * is provably free of stored block light and light-emitting blocks, allowing open-air
+ * night snapshots to skip the local block-light BFS in O(sections).
+ */
+function canPruneLocalBlockLightBfs(
+  bot: MinecraftSnapshotBotView,
+  ox: number,
+  oy: number,
+  oz: number,
+  radius: number,
+  columnCache: Map<string, Prismarine118LightColumn | null>,
+  blocksByStateId: Record<number, { readonly name?: unknown }> | null
+): boolean {
+  if (blocksByStateId === null) return false;
+  const originCol = resolveSwappedPrismarine118Column(bot, ox >> 4, oz >> 4, columnCache);
+  if (originCol === null || !Array.isArray(originCol.sections)) return false;
+  const minCx = (ox - radius) >> 4;
+  const maxCx = (ox + radius) >> 4;
+  const minCz = (oz - radius) >> 4;
+  const maxCz = (oz + radius) >> 4;
+  for (let cx = minCx; cx <= maxCx; cx += 1) {
+    for (let cz = minCz; cz <= maxCz; cz += 1) {
+      const col = resolveSwappedPrismarine118Column(bot, cx, cz, columnCache);
+      if (col === null) continue;
+      if (!Array.isArray(col.sections) || !Array.isArray(col.blockLightSections)) return false;
+      const minY = col.minY as number;
+      const minSy = Math.max(0, (oy - radius - minY) >> 4);
+      const maxSy = Math.min(col.sections.length - 1, (oy + radius - minY) >> 4);
+      for (let sy = minSy; sy <= maxSy; sy += 1) {
+        if (col.blockLightSections[sy + 1] != null) return false;
+        const section = recordOf(col.sections[sy]);
+        if (section === null) continue;
+        const dataRec = recordOf(section.data);
+        const palette = Array.isArray(section.palette)
+          ? section.palette
+          : Array.isArray(dataRec?.palette)
+            ? dataRec.palette
+            : null;
+        if (palette !== null) {
+          for (const sid of palette) {
+            if (typeof sid !== "number") return false;
+            const name = nonEmptyStringOrNull(blocksByStateId[sid]?.name);
+            if (mayEmitBlockLight(name)) return false;
+          }
+        } else if (dataRec !== null && typeof dataRec.value === "number") {
+          const name = nonEmptyStringOrNull(blocksByStateId[dataRec.value]?.name);
+          if (mayEmitBlockLight(name)) return false;
+        } else {
+          // DirectPaletteContainer or unknown section storage: cannot prove dark.
+          return false;
+        }
+      }
     }
   }
-  const hasLoadedLight =
-    c.blockLightSections.some((section) => section != null) ||
-    c.skyLightSections.some((section) => section != null);
-  if (!hasLoadedLight) {
-    return { blockLight: null, skyLight: null };
+  return true;
+}
+
+/**
+ * Propagates local Overworld block and sky light into `(ox, oy, oz)` from nearby
+ * live blocks and loaded chunk light arrays. Compensates for Minecraft 1.20.1
+ * `block_change` updates (placed light sources or newly excavated air cells)
+ * where Mineflayer / `prismarine-chunk` retain stale `0` light until chunk reload.
+ */
+function propagateOverworldLocalLight(
+  bot: MinecraftSnapshotBotView,
+  ox: number,
+  oy: number,
+  oz: number,
+  feetBlock: unknown,
+  feetBlockName: string,
+  initialBlockLight: number | null,
+  initialSkyLight: number | null,
+  columnCache: Map<string, Prismarine118LightColumn | null>,
+  blockCache?: SnapshotBlockCache
+): { readonly blockLight: number | null; readonly skyLight: number | null } {
+  let blockLight = initialBlockLight;
+  let skyLight = initialSkyLight;
+  if (
+    !isLightTransparentBlock(feetBlockName, () => readBlockPropsSafe(feetBlock)) ||
+    typeof bot.blockAt !== "function"
+  ) {
+    return { blockLight, skyLight };
   }
-  const pos = new Vec3((x & 15) ^ 14, y, z & 15);
-  try {
+  const rawRegistry = recordOf(bot.registry);
+  const blocksByStateId =
+    recordOf(rawRegistry?.blocksByStateId) as Record<number, { readonly name?: unknown }> | null;
+
+  const readRawCell = (x: number, y: number, z: number): unknown => {
+    if (blockCache !== undefined) return blockCache.readRaw(x, y, z);
+    try {
+      return bot.blockAt!(new Vec3(x, y, z), false);
+    } catch {
+      return null;
+    }
+  };
+
+  const readCellBlock = (
+    x: number,
+    y: number,
+    z: number
+  ): { readonly name: string; readonly raw: unknown } | null => {
+    const col = resolveSwappedPrismarine118Column(bot, x >> 4, z >> 4, columnCache);
+    if (col !== null && typeof col.getBlockStateId === "function" && blocksByStateId !== null) {
+      if (Array.isArray(col.sections)) {
+        const sy = (y - (col.minY as number)) >> 4;
+        if (sy < 0 || sy >= col.sections.length) return null;
+      }
+      try {
+        const sid = col.getBlockStateId(new Vec3(x & 15, y, z & 15));
+        if (typeof sid === "number") {
+          const name = nonEmptyStringOrNull(blocksByStateId[sid]?.name);
+          if (name !== null) {
+            return {
+              name,
+              raw: isStateDependentLightBlock(name) ? readRawCell(x, y, z) : null,
+            };
+          }
+        }
+      } catch {
+        // Fall back to bot.blockAt below.
+      }
+    }
+    const raw = readRawCell(x, y, z);
+    const name = blockNameOf(raw);
+    return name === null ? null : { name, raw };
+  };
+
+  const readCellStoredLight = (
+    x: number,
+    y: number,
+    z: number,
+    raw: unknown
+  ): { readonly blockLight: number | null; readonly skyLight: number | null } => {
+    const unswapped = readPrismarine118Light(bot, x, y, z, columnCache);
+    if (unswapped !== null) return unswapped;
+    const rawRec = recordOf(raw);
+    if (rawRec === null) return { blockLight: null, skyLight: null };
     return {
-      blockLight: finiteLightOrNull(c.getBlockLight(pos)),
-      skyLight: finiteLightOrNull(c.getSkyLight(pos)),
+      blockLight: finiteLightOrNull(rawRec.light),
+      skyLight: finiteLightOrNull(rawRec.skyLight),
     };
-  } catch {
-    return { blockLight: null, skyLight: null };
+  };
+
+  // Step 1: Trace straight up for direct vertical skylight (15 drops by 0 through air;
+  // once filtered by water/ice/leaves/cobweb, each step below the filter attenuates by 1).
+  if (skyLight !== null && skyLight < 15) {
+    const feetSkyFilter = verticalSkyFilterPenalty(feetBlockName);
+    let highestFilterDy = 0;
+    for (let dy = 1; dy <= MAX_SKY_COLUMN_TRACE; dy += 1) {
+      const cy = oy + dy;
+      const cell = readCellBlock(ox, cy, oz);
+      if (
+        cell === null ||
+        !isLightTransparentBlock(cell.name, () => readBlockPropsSafe(cell.raw))
+      ) {
+        break;
+      }
+      const cellSky = readCellStoredLight(ox, cy, oz, cell.raw).skyLight;
+      if (cellSky === 15) {
+        const directSky =
+          highestFilterDy === 0
+            ? 15 - feetSkyFilter
+            : Math.max(0, 15 - (highestFilterDy + 1));
+        skyLight = Math.max(skyLight, directSky);
+        break;
+      }
+      if (cellSky !== null && cellSky > 0) {
+        skyLight = Math.max(skyLight, Math.max(0, cellSky - dy));
+      }
+      if (verticalSkyFilterPenalty(cell.name) > 0) {
+        highestFilterDy = dy;
+        if (15 - (highestFilterDy + 1) <= skyLight) break;
+      }
+    }
   }
+
+  // Step 2: Bounded backward BFS for nearby live emitters and already-lit neighbor cells.
+  let maxBlockDist = blockLight !== null ? Math.max(0, 14 - blockLight) : 0;
+  let maxSkyDist = skyLight !== null ? Math.max(0, 14 - skyLight) : 0;
+  let maxDepth = Math.max(maxBlockDist, maxSkyDist);
+  if (maxDepth === 0) return { blockLight, skyLight };
+  if (
+    maxSkyDist === 0 &&
+    canPruneLocalBlockLightBfs(bot, ox, oy, oz, maxBlockDist, columnCache, blocksByStateId)
+  ) {
+    return { blockLight, skyLight };
+  }
+
+  const visited = new Uint8Array(
+    LOCAL_LIGHT_GRID_SPAN * LOCAL_LIGHT_GRID_SPAN * LOCAL_LIGHT_GRID_SPAN
+  );
+  const queue = new Int32Array(MAX_LOCAL_LIGHT_BFS_CELLS * 4);
+  const centerIdx =
+    MAX_LOCAL_LIGHT_RADIUS +
+    MAX_LOCAL_LIGHT_RADIUS * LOCAL_LIGHT_GRID_SPAN +
+    MAX_LOCAL_LIGHT_RADIUS * LOCAL_LIGHT_GRID_SPAN * LOCAL_LIGHT_GRID_SPAN;
+  visited[centerIdx] = 1;
+  let qHead = 0;
+  let qTail = 4; // queue[0..3] = (0, 0, 0, 0)
+  let visitedCount = 1;
+
+  while (qHead < qTail) {
+    const dx = queue[qHead]!;
+    const dy = queue[qHead + 1]!;
+    const dz = queue[qHead + 2]!;
+    const dist = queue[qHead + 3]!;
+    qHead += 4;
+    if (dist >= maxDepth) continue;
+    const nd = dist + 1;
+
+    for (const [sx, sy, sz] of LOCAL_LIGHT_DIRS) {
+      const ndx = dx + sx;
+      const ndy = dy + sy;
+      const ndz = dz + sz;
+      if (
+        Math.abs(ndx) > MAX_LOCAL_LIGHT_RADIUS ||
+        Math.abs(ndy) > MAX_LOCAL_LIGHT_RADIUS ||
+        Math.abs(ndz) > MAX_LOCAL_LIGHT_RADIUS
+      ) {
+        continue;
+      }
+      const vIdx =
+        ndx +
+        MAX_LOCAL_LIGHT_RADIUS +
+        (ndz + MAX_LOCAL_LIGHT_RADIUS) * LOCAL_LIGHT_GRID_SPAN +
+        (ndy + MAX_LOCAL_LIGHT_RADIUS) * LOCAL_LIGHT_GRID_SPAN * LOCAL_LIGHT_GRID_SPAN;
+      if (visited[vIdx] !== 0) continue;
+      visited[vIdx] = 1;
+      visitedCount += 1;
+
+      const nx = ox + ndx;
+      const ny = oy + ndy;
+      const nz = oz + ndz;
+      const cell = readCellBlock(nx, ny, nz);
+      if (cell === null) continue;
+
+      if (blockLight !== null && nd <= maxBlockDist) {
+        const emit = blockLightEmission(cell.name, cell.raw);
+        if (emit > nd && emit - nd > blockLight) {
+          blockLight = emit - nd;
+          maxBlockDist = Math.max(0, 14 - blockLight);
+          maxDepth = Math.max(maxBlockDist, maxSkyDist);
+        }
+      }
+
+      if (!isLightTransparentBlock(cell.name, () => readBlockPropsSafe(cell.raw))) {
+        continue;
+      }
+
+      const stored = readCellStoredLight(nx, ny, nz, cell.raw);
+      if (blockLight !== null && stored.blockLight !== null && stored.blockLight - nd > blockLight) {
+        blockLight = stored.blockLight - nd;
+        maxBlockDist = Math.max(0, 14 - blockLight);
+      }
+      if (skyLight !== null && stored.skyLight !== null && stored.skyLight - nd > skyLight) {
+        skyLight = stored.skyLight - nd;
+        maxSkyDist = Math.max(0, 14 - skyLight);
+      }
+      maxDepth = Math.max(maxBlockDist, maxSkyDist);
+
+      if (nd < maxDepth && visitedCount < MAX_LOCAL_LIGHT_BFS_CELLS && qTail + 4 <= queue.length) {
+        queue[qTail] = ndx;
+        queue[qTail + 1] = ndy;
+        queue[qTail + 2] = ndz;
+        queue[qTail + 3] = nd;
+        qTail += 4;
+      }
+    }
+  }
+
+  return { blockLight, skyLight };
 }
 
 /**
@@ -1230,22 +1672,39 @@ function formatOverworldFeetLight(
   y: number,
   z: number,
   feetBlock: unknown,
-  feetBlockName: string | null
+  feetBlockName: string | null,
+  blockCache?: SnapshotBlockCache
 ): string | null {
   if (dimension !== "overworld" || feetBlockName === null || !isRecord(feetBlock)) {
     return null;
   }
-  const unswapped = readPrismarine118Light(bot, x, y, z);
+  const columnCache = new Map<string, Prismarine118LightColumn | null>();
+  const unswapped = readPrismarine118Light(bot, x, y, z, columnCache);
   let blockLight =
     unswapped !== null ? unswapped.blockLight : finiteLightOrNull(feetBlock.light);
-  const skyLight =
+  let skyLight =
     unswapped !== null ? unswapped.skyLight : finiteLightOrNull(feetBlock.skyLight);
   if (blockLight === null && skyLight === null) return null;
 
-  const selfEmission = directFeetBlockLightEmission(feetBlockName);
-  if (selfEmission > 0) {
-    blockLight = Math.max(blockLight ?? 0, selfEmission);
+  const selfEmission = blockLightEmission(feetBlockName, feetBlock);
+  if (selfEmission > 0 && blockLight !== null) {
+    blockLight = Math.max(blockLight, selfEmission);
   }
+
+  const propagated = propagateOverworldLocalLight(
+    bot,
+    x,
+    y,
+    z,
+    feetBlock,
+    feetBlockName,
+    blockLight,
+    skyLight,
+    columnCache,
+    blockCache
+  );
+  blockLight = propagated.blockLight;
+  skyLight = propagated.skyLight;
 
   const skyInfo = computeOverworldSkyDarken(worldDaylight);
   if (blockLight !== null && skyLight !== null) {
@@ -1743,7 +2202,8 @@ function selfStatusSummaryObservation(
       y,
       z,
       feetBlock,
-      feetBlockName
+      feetBlockName,
+      blockCache
     );
     if (feetLightSummary !== null) parts.push(feetLightSummary);
     // Strict overlap matches placeCell: touching a block face occupies no volume.

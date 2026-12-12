@@ -127,7 +127,7 @@ test("inspectBox surveys 512 visible cells and remembers evidence beyond one sna
   assert.equal(result.status, "completed", result.summary);
   assert.deepEqual(result.counts, { total: 512, observed: 512, empty: 448, occluded: 0, notLoaded: 0 });
   assert.equal(result.cells.length, 64);
-  assert.match(result.summary, /floors=62@\(0,63,0\),\(0,63,1\),\(1,63,0\) air_y=64\.\.70/);
+  assert.match(result.summary, /floors=62@\(0,63,0\),\(7,63,7\),\(0,63,7\) air_y=64\.\.70/);
   const bulkStart = result.summary.indexOf("stonex");
   assert.ok(bulkStart >= 0, result.summary);
   for (const name of notable) {
