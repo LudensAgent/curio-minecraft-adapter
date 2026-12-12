@@ -718,6 +718,182 @@ export async function descend(
     }
 
     const deadline = context.now() + maxDurationMs;
+    const evaluateLanding = (
+      snapshot: MinecraftObservationSnapshot
+    ): { readonly result: MinecraftDescendResult | null; readonly pos: MinecraftCapabilityVec3 | null; readonly grounded: boolean | null } => {
+      const pos = feetOf(snapshot);
+      const grounded = onGroundOf(snapshot);
+      if (pos === null) return { result: null, pos, grounded };
+      const inTargetColumn = Math.floor(pos.x) === target.x && Math.floor(pos.z) === target.z;
+      const measuredDrop = start.y - pos.y;
+      if (measuredDrop > maxDrop + 1e-6) {
+        return {
+          pos,
+          grounded,
+          result: finish(
+            "partial",
+            "exceeded_max_drop",
+            "the body descended beyond the authorized drop budget",
+            { startPosition: start, position: pos, onGround: grounded },
+            snapshot
+          ),
+        };
+      }
+      if (
+        grounded === true &&
+        measuredDrop > LANDING_HEIGHT_TOLERANCE &&
+        (inTargetColumn || Math.abs(pos.y - surfaceY) <= LANDING_HEIGHT_TOLERANCE)
+      ) {
+        const feetCell = {
+          x: Math.floor(pos.x),
+          y: Math.floor(pos.y),
+          z: Math.floor(pos.z),
+        };
+        const [landedAt, headAt, landedSupport] = deps.body.readBlocks([
+          feetCell,
+          { ...feetCell, y: Math.floor(pos.y + 1.8 - 1e-6) },
+          support.position,
+        ]).facts;
+        if (isLavaBlock(landedAt) || isLavaBlock(headAt)) {
+          return {
+            pos,
+            grounded,
+            result: finish(
+              "partial",
+              "landing_in_lava",
+              "the body landed in lava",
+              { startPosition: start, position: pos, onGround: grounded },
+              snapshot
+            ),
+          };
+        }
+        if (isWaterBlock(landedAt) || isWaterBlock(headAt)) {
+          return {
+            pos,
+            grounded,
+            result: finish(
+              "partial",
+              "landing_in_fluid",
+              "the body landed in water",
+              { startPosition: start, position: pos, onGround: grounded },
+              snapshot
+            ),
+          };
+        }
+        if (!inTargetColumn) {
+          return {
+            pos,
+            grounded,
+            result: finish(
+              "partial",
+              "landing_off_target",
+              `descend landed in (${feetCell.x},${feetCell.y},${feetCell.z}); requested (${target.x},${target.y},${target.z})`,
+              { startPosition: start, position: pos, onGround: true },
+              snapshot
+            ),
+          };
+        }
+        const observedY = standingSurfaceY(landedSupport, pos.x, pos.z);
+        if (observedY !== null && Math.abs(pos.y - observedY) <= LANDING_HEIGHT_TOLERANCE) {
+          confirmedSupport = landedSupport.block;
+          return {
+            pos,
+            grounded,
+            result: finish(
+              "completed",
+              null,
+              "descend measured the requested landing cell",
+              { startPosition: start, position: pos, onGround: grounded },
+              snapshot
+            ),
+          };
+        }
+      }
+      return { result: null, pos, grounded };
+    };
+
+    const adjacentDropColumn =
+      Math.abs(target.x - Math.floor(start.x)) <= 1 &&
+      Math.abs(target.z - Math.floor(start.z)) <= 1;
+    if (
+      typeof deps.body.actions.jumpTo === "function" &&
+      onGroundOf(before) === true &&
+      adjacentDropColumn
+    ) {
+      const blockedBeforeDrop = dispatchBlocker(context, request.signal, deadline, false);
+      if (blockedBeforeDrop !== null) {
+        return finish(
+          blockedBeforeDrop.status,
+          blockedBeforeDrop.stopReason,
+          "descend stopped before drop dispatch: the delegation is no longer current",
+          { startPosition: start, position: start, onGround: onGroundOf(before) },
+          before
+        );
+      }
+      const dropTimeoutMs = Math.max(100, Math.min(Math.floor(deadline - context.now()), 15_000));
+      const jump = await deps.body.actions.jumpTo({
+        target: targetCenter,
+        kind: "drop",
+        timeoutMs: dropTimeoutMs,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      actions.push(actionRef(jump));
+      const scopeCurrent = capabilityScopeCurrent(context);
+      if (!scopeCurrent || actionIsUnknown(jump)) {
+        return finish(
+          "unknown",
+          scopeCurrent ? jump.stopReason ?? "movement_unknown" : "scope_changed",
+          "the descent drop outcome could not be confirmed",
+          { startPosition: start, position: null, onGround: null },
+          null
+        );
+      }
+      const afterDrop = deps.body.captureSnapshot();
+      const postDrop = dispatchBlocker(context, request.signal, undefined, true);
+      if (postDrop !== null) {
+        return finish(
+          postDrop.status,
+          postDrop.stopReason,
+          "descend stopped after drop dispatch: the delegation is no longer current",
+          { startPosition: start, position: feetOf(afterDrop), onGround: onGroundOf(afterDrop) },
+          afterDrop
+        );
+      }
+      if (jump.status === "cancelled") {
+        return finish(
+          "cancelled",
+          jump.stopReason ?? "aborted",
+          "descend was cancelled during the controlled drop",
+          { startPosition: start, position: feetOf(afterDrop), onGround: onGroundOf(afterDrop) },
+          afterDrop
+        );
+      }
+      const evaluated = evaluateLanding(afterDrop);
+      if (evaluated.result !== null) {
+        return evaluated.result;
+      }
+      const posSummary =
+        evaluated.pos === null
+          ? "position=unknown"
+          : `position=(${evaluated.pos.x.toFixed(1)},${evaluated.pos.y.toFixed(1)},${evaluated.pos.z.toFixed(1)})`;
+      if (jump.status === "rejected" || jump.status === "failed") {
+        return finish(
+          evaluated.pos !== null && distance(start, evaluated.pos) > 0.05 ? "partial" : "blocked",
+          jump.stopReason ?? "movement_failed",
+          `descend stopped during controlled drop: ${jump.summary} (${posSummary})`,
+          { startPosition: start, position: evaluated.pos, onGround: evaluated.grounded },
+          afterDrop
+        );
+      }
+      return finish(
+        evaluated.grounded === true ? "partial" : "unknown",
+        "landing_not_confirmed",
+        `the descent ended without a measured landing on target (${target.x},${target.y},${target.z}) (${posSummary}, onGround=${String(evaluated.grounded)})`,
+        { startPosition: start, position: evaluated.pos, onGround: evaluated.grounded },
+        afterDrop
+      );
+    }
+
     const blockedBeforeLook = dispatchBlocker(context, request.signal, deadline, actions.length > 0);
     if (blockedBeforeLook !== null) {
       return finish(
@@ -786,12 +962,23 @@ export async function descend(
       const previousPosition = lastPosition;
       const remainingMs = Math.floor(deadline - context.now());
       const canPress = approaching && previousPosition !== null && remainingMs >= 50;
-      if (canPress) {
-        // Sample between pulses and leave forward released once above the landing column.
+      const shouldAirBrake =
+        !approaching &&
+        lastOnGround === false &&
+        previousPosition !== null &&
+        remainingMs >= 50 &&
+        drop >= 1.5 &&
+        ((targetCenter.x - previousPosition.x) * (targetCenter.x - start.x) +
+          (targetCenter.z - previousPosition.z) * (targetCenter.z - start.z) <= 0);
+      if (canPress || shouldAirBrake) {
+        // Sample between pulses, release forward above the landing column, and
+        // apply a bounded airborne brake pulse if horizontal momentum passes targetCenter.
         const remaining = horizontalDistance(previousPosition, targetCenter);
-        const durationMs = Math.min(remainingMs, 150, Math.max(50, Math.round(remaining / 4.3 * 1000)));
+        const durationMs = shouldAirBrake
+          ? Math.min(remainingMs, 50)
+          : Math.min(remainingMs, 150, Math.max(50, Math.round(remaining / 4.3 * 1000)));
         const press = await deps.body.actions.pressKeys({
-          keys: { forward: true },
+          keys: shouldAirBrake ? { back: true } : { forward: true },
           durationMs,
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
@@ -822,8 +1009,9 @@ export async function descend(
         );
       }
       last = candidate;
-      lastPosition = feetOf(last);
-      lastOnGround = onGroundOf(last);
+      const evaluated = evaluateLanding(last);
+      lastPosition = evaluated.pos;
+      lastOnGround = evaluated.grounded;
       if (lastPosition === null) {
         approaching = false;
         continue;
@@ -834,54 +1022,15 @@ export async function descend(
       const measuredDrop = start.y - lastPosition.y;
       const stillAboveLedge = lastOnGround === true && measuredDrop <= LANDING_HEIGHT_TOLERANCE;
       approaching &&= (!inTargetColumn || stillAboveLedge) && !passedTarget && lastPosition.y >= surfaceY - LANDING_HEIGHT_TOLERANCE;
-      if (measuredDrop > maxDrop + 1e-6) {
-        return finish(
-          "partial",
-          "exceeded_max_drop",
-          "the body descended beyond the authorized drop budget",
-          { startPosition: start, position: lastPosition, onGround: lastOnGround },
-          last
-        );
+      if (evaluated.result !== null) {
+        return evaluated.result;
       }
-      if (lastOnGround === true && measuredDrop > LANDING_HEIGHT_TOLERANCE &&
-        (inTargetColumn || Math.abs(lastPosition.y - surfaceY) <= LANDING_HEIGHT_TOLERANCE)) {
-        const feetCell = {
-          x: Math.floor(lastPosition.x),
-          y: Math.floor(lastPosition.y),
-          z: Math.floor(lastPosition.z),
-        };
-        const [landedAt, headAt, landedSupport] = deps.body.readBlocks([
-          feetCell,
-          { ...feetCell, y: Math.floor(lastPosition.y + 1.8 - 1e-6) },
-          support.position,
-        ]).facts;
-        if (isLavaBlock(landedAt) || isLavaBlock(headAt)) {
-          return finish("partial", "landing_in_lava", "the body landed in lava", {
-            startPosition: start,
-            position: lastPosition,
-            onGround: lastOnGround,
-          }, last);
-        }
-        if (isWaterBlock(landedAt) || isWaterBlock(headAt)) {
-          return finish("partial", "landing_in_fluid", "the body landed in water", {
-            startPosition: start,
-            position: lastPosition,
-            onGround: lastOnGround,
-          }, last);
-        }
-        if (!inTargetColumn) {
-          return finish("partial", "landing_off_target",
-            `descend landed in (${feetCell.x},${feetCell.y},${feetCell.z}); requested (${target.x},${target.y},${target.z})`,
-            { startPosition: start, position: lastPosition, onGround: true }, last);
-        }
-        const observedY = standingSurfaceY(landedSupport, lastPosition.x, lastPosition.z);
-        if (observedY === null || Math.abs(lastPosition.y - observedY) > LANDING_HEIGHT_TOLERANCE) break;
-        confirmedSupport = landedSupport.block;
-        return finish("completed", null, "descend measured the requested landing cell", {
-          startPosition: start,
-          position: lastPosition,
-          onGround: lastOnGround,
-        }, last);
+      if (
+        lastOnGround === true &&
+        measuredDrop > LANDING_HEIGHT_TOLERANCE &&
+        (inTargetColumn || Math.abs(lastPosition.y - surfaceY) <= LANDING_HEIGHT_TOLERANCE)
+      ) {
+        break;
       }
       if (
         lastOnGround === true &&
@@ -946,6 +1095,8 @@ interface RetreatHeadingChoice {
   readonly yaw: number;
   readonly needsJump: boolean;
   readonly cautious?: boolean;
+  /** Suppresses jump and sprint on 2–3 block zero-fall-damage ledge exits. */
+  readonly safeDrop?: boolean;
 }
 
 function chooseRetreatHeading(
@@ -1014,12 +1165,19 @@ function chooseRetreatHeading(
     readonly choice: RetreatHeadingChoice;
     readonly farX: number;
     readonly farZ: number;
+    readonly landingY: number;
+  }> = [];
+  const deepDropCandidates: Array<{
+    readonly candidate: (typeof candidates)[number];
+    readonly isNear: boolean;
+    readonly feetWater: boolean;
   }> = [];
 
   const recordCandidate = (
     tier: RetreatTier,
     choice: RetreatHeadingChoice,
-    yaw: number
+    yaw: number,
+    landingY = feetY
   ): void => {
     const fx = -Math.sin(yaw);
     const fz = -Math.cos(yaw);
@@ -1028,6 +1186,7 @@ function chooseRetreatHeading(
       choice,
       farX: Math.floor(feet.x + fx * 2.15),
       farZ: Math.floor(feet.z + fz * 2.15),
+      landingY,
     });
   };
 
@@ -1065,7 +1224,7 @@ function chooseRetreatHeading(
         recordCandidate("water", { yaw: candidate.yaw, needsJump: true }, candidate.yaw);
         continue;
       }
-      // Allow a bounded 1-block drop only when the block two below is solid or water.
+      // Allow a bounded 1-block drop when the block two below is solid or water.
       const dropCheck = deps.body.readBlocks([
         { x: candidate.stepX, y: feetY - 2, z: candidate.stepZ },
       ]).facts[0];
@@ -1078,6 +1237,8 @@ function chooseRetreatHeading(
           );
         } else if (isWaterBlock(dropCheck) || (feetWater && isSupportBlock(dropCheck))) {
           recordCandidate("water", { yaw: candidate.yaw, needsJump: true }, candidate.yaw);
+        } else if (isPassableBlock(below) && isPassableBlock(dropCheck)) {
+          deepDropCandidates.push({ candidate, isNear, feetWater });
         }
       }
       continue;
@@ -1093,19 +1254,67 @@ function chooseRetreatHeading(
     }
   }
 
+  // Fallback only when no 0–1 block retreat heading exists: allow Minecraft's
+  // zero-fall-damage 2–3 block drop onto confirmed solid non-lava or water support.
+  if (pass1.length === 0 && deepDropCandidates.length > 0) {
+    const deepProbeCells: MinecraftBlockPosition[] = [];
+    for (const { candidate } of deepDropCandidates) {
+      deepProbeCells.push(
+        { x: candidate.stepX, y: feetY - 3, z: candidate.stepZ },
+        { x: candidate.stepX, y: feetY - 4, z: candidate.stepZ }
+      );
+    }
+    const deepFacts = deps.body.readBlocks(deepProbeCells).facts;
+    for (let i = 0; i < deepDropCandidates.length; i += 1) {
+      const { candidate, isNear, feetWater } = deepDropCandidates[i]!;
+      const yMinus3 = deepFacts[i * 2];
+      const yMinus4 = deepFacts[i * 2 + 1];
+      if (isLavaBlock(yMinus3)) {
+        continue;
+      }
+      const dropChoice: RetreatHeadingChoice = {
+        yaw: candidate.yaw,
+        needsJump: false,
+        cautious: true,
+        safeDrop: true,
+      };
+      if (isSupportBlock(yMinus3) && !feetWater) {
+        recordCandidate(
+          isNear ? "nearDryFlat" : "wideDryFlat",
+          dropChoice,
+          candidate.yaw,
+          feetY - 2
+        );
+      } else if (isWaterBlock(yMinus3) || (feetWater && isSupportBlock(yMinus3))) {
+        recordCandidate("water", dropChoice, candidate.yaw, feetY - 2);
+      } else if (isPassableBlock(yMinus3) && !isLavaBlock(yMinus4)) {
+        if (isSupportBlock(yMinus4) && !feetWater) {
+          recordCandidate(
+            isNear ? "nearDryFlat" : "wideDryFlat",
+            dropChoice,
+            candidate.yaw,
+            feetY - 3
+          );
+        } else if (isWaterBlock(yMinus4) || (feetWater && isSupportBlock(yMinus4))) {
+          recordCandidate("water", dropChoice, candidate.yaw, feetY - 3);
+        }
+      }
+    }
+  }
+
   if (pass1.length === 0) {
     return null;
   }
 
-  // Probe the second block along every 1-block-safe heading (<= 32 cells total)
-  // so a sprint burst never lunges into lava or a 2+ block cliff 2 blocks ahead.
+  // Probe the second block along every candidate heading (<= 32 cells total)
+  // so a burst never lunges into lava or a cliff 2 blocks ahead.
   const farProbeCells: MinecraftBlockPosition[] = [];
   for (const entry of pass1) {
     farProbeCells.push(
-      { x: entry.farX, y: feetY - 2, z: entry.farZ },
-      { x: entry.farX, y: feetY - 1, z: entry.farZ },
-      { x: entry.farX, y: feetY, z: entry.farZ },
-      { x: entry.farX, y: feetY + 1, z: entry.farZ }
+      { x: entry.farX, y: entry.landingY - 2, z: entry.farZ },
+      { x: entry.farX, y: entry.landingY - 1, z: entry.farZ },
+      { x: entry.farX, y: entry.landingY, z: entry.farZ },
+      { x: entry.farX, y: entry.landingY + 1, z: entry.farZ }
     );
   }
   const farProbeFacts = deps.body.readBlocks(farProbeCells).facts;
@@ -1115,7 +1324,7 @@ function chooseRetreatHeading(
   const placePick = (target: TierPicks, tier: RetreatTier, choice: RetreatHeadingChoice): void => {
     if (isAvoided(choice.yaw)) {
       if (target.avoided === null) {
-        target.avoided = { ...choice, needsJump: true };
+        target.avoided = { ...choice, needsJump: choice.safeDrop ? false : true };
       }
       return;
     }
@@ -1136,6 +1345,11 @@ function chooseRetreatHeading(
       isLavaBlock(farBelow) ||
       isLavaBlock(farFeet) ||
       isLavaBlock(farHead);
+    // Horizontal momentum across a 2–3 block drop can carry into (farX, farZ);
+    // never step off a ledge directly toward observed lava.
+    if (entry.choice.safeDrop && hasFarLava) {
+      continue;
+    }
     const hasFarCliff =
       isPassableBlock(farFeet) &&
       !isSupportBlock(farBelow) &&
@@ -1157,7 +1371,7 @@ function chooseRetreatHeading(
     target.avoided;
 
   const chosen = pickBest(safePicks) ?? pickBest(cautiousPicks);
-  if (chosen === null || chosen.needsJump) {
+  if (chosen === null || chosen.needsJump || chosen.safeDrop) {
     return chosen;
   }
 
@@ -1517,11 +1731,13 @@ export async function retreat(
             Math.min(MAX_RETREAT_BURST_MS, (remainingDist / estSpeed) * 1_000)
           );
       const burstMs = Math.max(1, Math.round(Math.min(remainingMs, desiredBurstMs)));
+      const suppressJump = heading.safeDrop === true;
+      const useSprint = sprint && heading.safeDrop !== true;
       const press = await deps.body.actions.pressKeys({
         keys: {
           forward: true,
-          ...(sprint ? { sprint: true } : {}),
-          ...(heading.needsJump || inWaterNow || stalledBursts > 0 ? { jump: true } : {}),
+          ...(useSprint ? { sprint: true } : {}),
+          ...(!suppressJump && (heading.needsJump || inWaterNow || stalledBursts > 0) ? { jump: true } : {}),
         },
         durationMs: burstMs,
         ...(request.signal === undefined ? {} : { signal: request.signal }),

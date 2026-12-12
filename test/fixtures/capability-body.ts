@@ -27,6 +27,8 @@ export interface CapabilityEntityOption {
   name: string;
   readonly type: string;
   position: { x: number; y: number; z: number };
+  readonly height?: number;
+  readonly width?: number;
   item?: { name: string; count: number } | null;
 }
 
@@ -537,6 +539,24 @@ export function createCapabilityBody(options: CapabilityBodyOptions = {}): Capab
           unit: "block",
         }, "local_sensor", subject)
       );
+      if (entity.height !== undefined) {
+        observations.push(
+          observation(`entity.${entity.id}.height`, "entity.height", {
+            type: "number",
+            value: entity.height,
+            unit: "block",
+          }, "local_sensor", subject)
+        );
+      }
+      if (entity.width !== undefined) {
+        observations.push(
+          observation(`entity.${entity.id}.width`, "entity.width", {
+            type: "number",
+            value: entity.width,
+            unit: "block",
+          }, "local_sensor", subject)
+        );
+      }
       if (entity.item !== undefined && entity.item !== null) {
         observations.push(
           observation(`entity.${entity.id}.item`, "entity.item", {

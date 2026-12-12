@@ -557,3 +557,146 @@ test("retreat avoids 2-block-ahead lava/cliffs, uses cautious bursts when boxed 
   assert.equal(multiRes.status, "completed", multiRes.summary);
   assert.ok(multiBursts >= 8, `expected >= 8 bursts for 16-block retreat, got ${multiBursts}`);
 });
+
+test("retreat falls back to zero-fall-damage 2-3 block drops when perched and refuses damaging drops or lava", async (t) => {
+  const cases = [
+    {
+      label: "3-block pillar over flat grass retreats cautiously without jump or sprint on ledge exit",
+      startY: 81,
+      groundY: 77,
+      groundBlock: "grass_block",
+      farLava: false,
+      flatBridgeEast: false,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectNoJumpSprintOnFirstBurst: true,
+      expectFirstBurstMs: 200,
+    },
+    {
+      label: "2-block perch over flat grass retreats cautiously without jump or sprint on ledge exit",
+      startY: 80,
+      groundY: 77,
+      groundBlock: "grass_block",
+      farLava: false,
+      flatBridgeEast: false,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectNoJumpSprintOnFirstBurst: true,
+      expectFirstBurstMs: 200,
+    },
+    {
+      label: "3-block pillar over non-lava water retreats off the pillar",
+      startY: 81,
+      groundY: 77,
+      groundBlock: "water",
+      farLava: false,
+      flatBridgeEast: false,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectNoJumpSprintOnFirstBurst: true,
+      expectFirstBurstMs: 200,
+    },
+    {
+      label: "negative safety: 4-block damaging drop refuses retreat_path_blocked",
+      startY: 82,
+      groundY: 77,
+      groundBlock: "grass_block",
+      farLava: false,
+      flatBridgeEast: false,
+      expectStatus: "blocked" as const,
+      expectStopReason: "retreat_path_blocked",
+      expectNoJumpSprintOnFirstBurst: false,
+      expectFirstBurstMs: null,
+    },
+    {
+      label: "negative safety: 3-block drop onto lava refuses retreat_path_blocked",
+      startY: 81,
+      groundY: 77,
+      groundBlock: "lava",
+      farLava: false,
+      flatBridgeEast: false,
+      expectStatus: "blocked" as const,
+      expectStopReason: "retreat_path_blocked",
+      expectNoJumpSprintOnFirstBurst: false,
+      expectFirstBurstMs: null,
+    },
+    {
+      label: "negative safety: 3-block drop with lava 1 block beyond landing refuses retreat_path_blocked",
+      startY: 81,
+      groundY: 77,
+      groundBlock: "grass_block",
+      farLava: true,
+      flatBridgeEast: false,
+      expectStatus: "blocked" as const,
+      expectStopReason: "retreat_path_blocked",
+      expectNoJumpSprintOnFirstBurst: false,
+      expectFirstBurstMs: null,
+    },
+    {
+      label: "priority: 0-block flat bridge beats 3-block safe drop and keeps sprint enabled",
+      startY: 81,
+      groundY: 77,
+      groundBlock: "grass_block",
+      farLava: false,
+      flatBridgeEast: true,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectNoJumpSprintOnFirstBurst: false,
+      expectFirstBurstMs: null,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      let clockMs = 10_000;
+      const bursts: Array<{ keys: Record<string, boolean | undefined>; durationMs: number }> = [];
+      const body = createCapabilityBody({
+        position: { x: 164.5, y: row.startY, z: 45.5 },
+        entities: [{ id: 54373, name: "creeper", type: "hostile", position: { x: 164.5, y: row.groundY + 1, z: 46.4 } }],
+        blockAt: (x, y, z) => {
+          if (x === 164 && z === 45 && y >= row.groundY + 1 && y < row.startY) return "cobblestone";
+          if (row.flatBridgeEast && z === 45 && x >= 165 && y === row.startY - 1) return "cobblestone";
+          if (y === row.groundY) {
+            if (row.farLava && Math.hypot(x - 164, z - 45) >= 1.8) return "lava";
+            return row.groundBlock;
+          }
+          return "air";
+        },
+        press: (keys, durationMs, state) => {
+          bursts.push({ keys: { ...keys }, durationMs });
+          clockMs += durationMs;
+          const fx = -Math.sin(state.yaw);
+          const fz = -Math.cos(state.yaw);
+          const nextY = row.flatBridgeEast ? row.startY : row.groundY + 1;
+          const stepDist = bursts.length === 1 && !row.flatBridgeEast ? 1.5 : 5.5;
+          state.position = {
+            x: state.position.x + fx * stepDist,
+            y: nextY,
+            z: state.position.z + fz * stepDist,
+          };
+        },
+      });
+      const result = await createCaps(body, () => clockMs).retreat({
+        fromEntityId: 54373,
+        distance: 8,
+        maxDurationMs: 6_000,
+        sprint: true,
+      });
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectStopReason, result.summary);
+      if (row.expectNoJumpSprintOnFirstBurst) {
+        assert.ok(bursts.length >= 2, "expected ledge-exit burst followed by ground sprint burst");
+        assert.equal(bursts[0]!.keys.jump, undefined, "ledge exit must not jump on a 2-3 block drop");
+        assert.equal(bursts[0]!.keys.sprint, undefined, "ledge exit must not sprint off a 2-3 block drop");
+        assert.equal(bursts[0]!.durationMs, row.expectFirstBurstMs);
+        assert.equal(bursts[1]!.keys.sprint, true, "ground burst after landing resumes sprint");
+      } else if (row.flatBridgeEast) {
+        assert.ok(bursts.length >= 1);
+        assert.equal(bursts[0]!.keys.sprint, true, "flat bridge heading keeps sprint enabled");
+        assert.equal(result.position?.y, row.startY, "flat bridge heading avoids dropping off the pillar");
+      } else {
+        assert.equal(bursts.length, 0, "blocked retreat must not dispatch movement");
+      }
+    });
+  }
+});

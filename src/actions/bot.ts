@@ -36,6 +36,7 @@ export interface MinecraftActionBotEntity {
   readonly isValid?: unknown;
   readonly position?: unknown;
   readonly height?: unknown;
+  readonly width?: unknown;
 }
 
 export interface MinecraftActionBotInventory {

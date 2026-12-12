@@ -1850,3 +1850,217 @@ test("INC-068: descend keeps approaching past the 0.3m ledge hitbox lip while st
     });
   }
 });
+
+test("descend delegates adjacent grounded drops to closed-loop jumpTo while preserving strict landing contracts", async (t) => {
+  const cases = [
+    {
+      label: "adjacent 3-block pillar drop completes via jumpTo without open-loop pressKeys",
+      start: { x: 164.57, y: 81, z: 45.42 },
+      target: { x: 165, y: 78, z: 45 },
+      maxDrop: 3,
+      jumpStatus: "completed" as const,
+      jumpStopReason: null as string | null,
+      landPos: { x: 165.5, y: 78, z: 45.5 },
+      landOnGround: true,
+      landBlock: "grass_block",
+      expectJumpToCalls: 1,
+      expectPressCalls: 0,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+    {
+      label: "strict landing_off_target preserved when jumpTo lands one column past target",
+      start: { x: 164.57, y: 81, z: 45.42 },
+      target: { x: 165, y: 78, z: 45 },
+      maxDrop: 3,
+      jumpStatus: "partial" as const,
+      jumpStopReason: "deviation",
+      landPos: { x: 166.3, y: 78, z: 45.5 },
+      landOnGround: true,
+      landBlock: "grass_block",
+      expectJumpToCalls: 1,
+      expectPressCalls: 0,
+      expectStatus: "partial" as const,
+      expectStopReason: "landing_off_target",
+    },
+    {
+      label: "exceeded_max_drop reported when body drops past budget",
+      start: { x: 164.57, y: 81, z: 45.42 },
+      target: { x: 165, y: 78, z: 45 },
+      maxDrop: 3,
+      jumpStatus: "partial" as const,
+      jumpStopReason: "deviation",
+      landPos: { x: 165.5, y: 76, z: 45.5 },
+      landOnGround: true,
+      landBlock: "grass_block",
+      expectJumpToCalls: 1,
+      expectPressCalls: 0,
+      expectStatus: "partial" as const,
+      expectStopReason: "exceeded_max_drop",
+    },
+    {
+      label: "cancelled jumpTo propagates cancellation cleanly",
+      start: { x: 164.57, y: 81, z: 45.42 },
+      target: { x: 165, y: 78, z: 45 },
+      maxDrop: 3,
+      jumpStatus: "cancelled" as const,
+      jumpStopReason: "aborted",
+      landPos: { x: 164.57, y: 81, z: 45.42 },
+      landOnGround: true,
+      landBlock: "grass_block",
+      expectJumpToCalls: 1,
+      expectPressCalls: 0,
+      expectStatus: "cancelled" as const,
+      expectStopReason: "aborted",
+    },
+    {
+      label: "unknown jumpTo receipt returns unknown without claiming completion",
+      start: { x: 164.57, y: 81, z: 45.42 },
+      target: { x: 165, y: 78, z: 45 },
+      maxDrop: 3,
+      jumpStatus: "unknown" as const,
+      jumpStopReason: "landing_unconfirmed",
+      landPos: { x: 165.5, y: 78, z: 45.5 },
+      landOnGround: true,
+      landBlock: "grass_block",
+      expectJumpToCalls: 1,
+      expectPressCalls: 0,
+      expectStatus: "unknown" as const,
+      expectStopReason: "landing_unconfirmed",
+    },
+    {
+      label: "rejected jumpTo with no displacement returns blocked",
+      start: { x: 164.57, y: 81, z: 45.42 },
+      target: { x: 165, y: 78, z: 45 },
+      maxDrop: 3,
+      jumpStatus: "rejected" as const,
+      jumpStopReason: "not_grounded",
+      landPos: { x: 164.57, y: 81, z: 45.42 },
+      landOnGround: true,
+      landBlock: "grass_block",
+      expectJumpToCalls: 1,
+      expectPressCalls: 0,
+      expectStatus: "blocked" as const,
+      expectStopReason: "not_grounded",
+    },
+    {
+      label: "2-column horizontal drop skips adjacent jumpTo and uses fallback pressKeys loop",
+      start: { x: 164.5, y: 81, z: 45.5 },
+      target: { x: 166, y: 78, z: 45 },
+      maxDrop: 3,
+      jumpStatus: "completed" as const,
+      jumpStopReason: null as string | null,
+      landPos: { x: 166.5, y: 78, z: 45.5 },
+      landOnGround: true,
+      landBlock: "grass_block",
+      expectJumpToCalls: 0,
+      expectPressCalls: 1,
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      let jumpCalls = 0;
+      let pressCalls = 0;
+      let jumpKind: string | null = null;
+      const body = createCapabilityBody({
+        position: row.start,
+        onGround: true,
+        blockAt: (x, y, z) => {
+          if (x === 164 && z === 45 && y >= 78 && y <= 80) return "cobblestone";
+          if (y === 77) return row.landBlock;
+          return "air";
+        },
+        press: (_keys, _duration, state) => {
+          pressCalls += 1;
+          state.position = { ...row.landPos };
+          state.onGround = row.landOnGround;
+        },
+      });
+      const wrappedBody = {
+        ...body,
+        actions: {
+          ...body.actions,
+          jumpTo: async (request: {
+            readonly target: { readonly x: number; readonly y: number; readonly z: number };
+            readonly kind: "jump" | "step" | "drop";
+          }) => {
+            jumpCalls += 1;
+            jumpKind = request.kind;
+            body.state.position = { ...row.landPos };
+            body.state.onGround = row.landOnGround;
+            return {
+              actionId: `jump-${jumpCalls}`,
+              actionType: "jump_to" as const,
+              status: row.jumpStatus,
+              accepted: row.jumpStatus !== "rejected",
+              started: row.jumpStatus !== "rejected",
+              sdkOutcome: row.jumpStatus === "rejected" ? ("not_invoked" as const) : ("returned" as const),
+              observedOutcome: row.jumpStatus === "completed" ? ("confirmed" as const) : ("not_observed" as const),
+              attribution: row.jumpStatus === "completed" ? ("observed_after_action" as const) : ("not_observed" as const),
+              stopReason: row.jumpStopReason,
+              expectedEffects: [],
+              observedEffects: [],
+              resourceChanges: [],
+              evidenceRefs: [],
+              effectsKnown: row.jumpStatus !== "unknown",
+              startedAt: 1,
+              returnedAt: 2,
+              summary: `stub jumpTo ${row.jumpStatus}`,
+            };
+          },
+        },
+      };
+      const result = await capabilities(wrappedBody).descend({
+        target: row.target,
+        maxDrop: row.maxDrop,
+        maxDurationMs: 4_000,
+      });
+      assert.equal(jumpCalls, row.expectJumpToCalls, `${row.label}: jumpTo call count`);
+      if (row.expectJumpToCalls > 0) {
+        assert.equal(jumpKind, "drop");
+      }
+      assert.equal(pressCalls, row.expectPressCalls, `${row.label}: pressKeys call count`);
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectStopReason, result.summary);
+    });
+  }
+});
+
+test("descend fallback loop applies airborne back braking when momentum passes targetCenter on a multi-block drop", async () => {
+  const pressedKeys: Array<Record<string, boolean | undefined>> = [];
+  let step = 0;
+  const body = createCapabilityBody({
+    position: { x: 164.5, y: 81, z: 45.5 },
+    onGround: true,
+    blockAt: (x, y, z) => {
+      if (x === 164 && z === 45 && y >= 78 && y <= 80) return "cobblestone";
+      if (y === 77) return "grass_block";
+      return "air";
+    },
+    press: (keys, _duration, state) => {
+      pressedKeys.push({ ...keys });
+      step += 1;
+      if (step === 1) {
+        // Still airborne and drifted slightly past target center x=165.5.
+        state.position = { x: 165.7, y: 79.5, z: 45.5 };
+        state.onGround = false;
+      } else {
+        // Airborne back brake settles inside the requested landing column.
+        state.position = { x: 165.5, y: 78, z: 45.5 };
+        state.onGround = true;
+      }
+    },
+  });
+  const result = await capabilities(body).descend({
+    target: { x: 165, y: 78, z: 45 },
+    maxDrop: 3,
+    maxDurationMs: 4_000,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(pressedKeys.length, 2);
+  assert.equal(pressedKeys[0]?.forward, true);
+  assert.equal(pressedKeys[1]?.back, true);
+});

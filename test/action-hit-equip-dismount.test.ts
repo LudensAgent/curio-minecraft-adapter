@@ -841,3 +841,84 @@ test("equip clears the requested equipment destination with confirmed readback",
     });
   }
 });
+
+test("hit_entity samples observed AABB edges for steep pillar/ledge strikes and respects vanilla 3.0m surface reach", async (t) => {
+  const cases = [
+    {
+      label: "3-block pillar clears own cobblestone via far AABB face when centerline clips pillar",
+      playerPos: { x: 164.5, y: 81, z: 45.35 },
+      target: { id: 42, name: "zombie", type: "mob", isValid: true, position: { x: 164.5, y: 78, z: 46.3 }, height: 1.95, width: 0.6 },
+      blocks: [
+        block("cobblestone", { x: 164, y: 80, z: 45 }),
+        block("cobblestone", { x: 164, y: 79, z: 45 }),
+        block("cobblestone", { x: 164, y: 78, z: 45 }),
+        ...[45, 46, 47].flatMap((z) => [78, 79, 80, 81, 82].map((y) =>
+          z === 45 && y <= 80 ? null : block("air", { x: 164, y, z }, { boundingBox: "empty" })
+        )).filter((entry): entry is ReturnType<typeof block> => entry !== null),
+      ],
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectAttacks: 1,
+    },
+    {
+      label: "uphill target on 2-block ledge hits via near AABB face within 3.0m",
+      playerPos: { x: 0.5, y: 64, z: 0.5 },
+      target: { id: 42, name: "zombie", type: "mob", isValid: true, position: { x: 3.4, y: 66, z: 0.5 }, height: 1.95, width: 0.6 },
+      blocks: [0, 1, 2, 3].flatMap((x) => [64, 65, 66, 67].map((y) =>
+        block("air", { x, y, z: 0 }, { boundingBox: "empty" })
+      )),
+      expectStatus: "completed" as const,
+      expectStopReason: null as string | null,
+      expectAttacks: 1,
+    },
+    {
+      label: "negative boundary: 4-block pillar above creeper rejects out_of_reach beyond 3.0m AABB reach",
+      playerPos: { x: 164.5, y: 82, z: 45.5 },
+      target: { id: 42, name: "creeper", type: "mob", isValid: true, position: { x: 164.5, y: 78, z: 46.35 }, height: 1.7, width: 0.6 },
+      blocks: [45, 46].flatMap((z) => [78, 79, 80, 81, 82, 83].map((y) =>
+        block("air", { x: 164, y, z }, { boundingBox: "empty" })
+      )),
+      expectStatus: "rejected" as const,
+      expectStopReason: "out_of_reach",
+      expectAttacks: 0,
+    },
+    {
+      label: "negative boundary: fully walled entity still rejects occluded even with AABB width",
+      playerPos: { x: 0.5, y: 64, z: 0.5 },
+      target: { id: 42, name: "zombie", type: "mob", isValid: true, position: { x: 2.5, y: 64, z: 0.5 }, height: 1.95, width: 0.6 },
+      blocks: [
+        ...[64, 65, 66].flatMap((y) => [-1, 0, 1].map((z) => block("cobblestone", { x: 1, y, z }))),
+        ...[64, 65, 66].map((y) => block("air", { x: 0, y, z: 0 }, { boundingBox: "empty" })),
+        ...[64, 65, 66].map((y) => block("air", { x: 2, y, z: 0 }, { boundingBox: "empty" })),
+      ],
+      expectStatus: "rejected" as const,
+      expectStopReason: "occluded",
+      expectAttacks: 0,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = createActionTransport({
+        position: row.playerPos,
+        entities: [{ ...row.target }],
+        blocks: row.blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const attack = bot.attack.bind(bot);
+      bot.attack = (entity) => {
+        bot.emit("entityHurt", entity, bot.entity);
+        attack(entity);
+      };
+      const result = await adapter.actions.hitEntity({
+        entityId: row.target.id,
+        expectedName: row.target.name,
+      });
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectStopReason, result.summary);
+      assert.equal(methods(bot).filter((method) => method === "attack").length, row.expectAttacks);
+    });
+  }
+});

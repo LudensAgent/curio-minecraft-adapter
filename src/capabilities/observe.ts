@@ -464,6 +464,8 @@ export interface MinecraftEntityView {
   readonly name: string | null;
   readonly position: MinecraftCapabilityVec3 | null;
   readonly distance: number | null;
+  readonly height?: number;
+  readonly width?: number;
   readonly observedAt: number;
   readonly item: { readonly name: string; readonly count: number } | null;
   readonly uuid?: string;
@@ -485,6 +487,8 @@ export function entityViews(
       uuid?: string;
       position: MinecraftCapabilityVec3 | null;
       distance: number | null;
+      height?: number;
+      width?: number;
       observedAt: number;
       item: { name: string; count: number } | null;
       barrier?: MinecraftEntityPathBarrier;
@@ -517,6 +521,12 @@ export function entityViews(
     if (field === "position") entry.position = finiteVec3(observation.value?.value);
     if (field === "distance" && observation.value?.type === "number") {
       entry.distance = observation.value.value;
+    }
+    if (field === "height" && observation.value?.type === "number" && observation.value.value > 0) {
+      entry.height = observation.value.value;
+    }
+    if (field === "width" && observation.value?.type === "number" && observation.value.value > 0) {
+      entry.width = observation.value.value;
     }
     if (field === "item" && observation.value?.type === "json") {
       const raw = observation.value.value;

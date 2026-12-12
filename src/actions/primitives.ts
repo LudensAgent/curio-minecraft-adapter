@@ -244,6 +244,7 @@ export function defaultPlacedBlockForItem(item: string): string {
 const MINE_REACH = 4.5;
 const INTERACT_REACH = 4.5;
 export const MELEE_REACH = 3.2;
+export const AABB_MELEE_REACH = 3.0;
 
 const NON_COLLIDING_PLACE_ITEMS: ReadonlySet<string> = new Set([
   "torch",
@@ -9906,16 +9907,39 @@ export async function executeHitEntity(
     reject("target_unreadable", `entity ${request.entityId} position is unknown`);
   }
   const height = finiteNumber(entity.height) ?? 1.6;
+  const width = finiteNumber(entity.width);
+  const halfWidth = width !== null && width > 0.1 ? Math.min(width * 0.45, 1.5) : 0;
   const primaryY = Math.min(position.y + height, Math.max(position.y, eye.y));
-  const candidates = [primaryY, position.y + height * 0.85, position.y + height * 0.25]
-    .filter((y, i, heights) => !heights.slice(0, i).some((prior) => Math.abs(prior - y) <= 1e-3))
-    .map((y) => {
-      const aim = { ...position, y };
-      return { aim, reach: distance(eye, aim) };
-    });
-  const inRange = candidates.filter(({ reach }) => reach <= MELEE_REACH);
+  const sampleHeights = [primaryY, position.y + height * 0.85, position.y + height * 0.25]
+    .filter((y, i, heights) => !heights.slice(0, i).some((prior) => Math.abs(prior - y) <= 1e-3));
+  const centerlineCandidates = sampleHeights.map((y) => {
+    const aim = { ...position, y };
+    return { aim, reach: distance(eye, aim), limit: MELEE_REACH };
+  });
+  const edgeCandidates: Array<{ readonly aim: Point3D; readonly reach: number; readonly limit: number }> = [];
+  if (halfWidth > 0) {
+    const dx = position.x - eye.x;
+    const dz = position.z - eye.z;
+    const horiz = Math.hypot(dx, dz);
+    const alongX = horiz > 1e-4 ? (dx / horiz) * halfWidth : 0;
+    const alongZ = horiz > 1e-4 ? (dz / horiz) * halfWidth : 0;
+    const perpX = horiz > 1e-4 ? (-dz / horiz) * halfWidth : halfWidth;
+    const perpZ = horiz > 1e-4 ? (dx / horiz) * halfWidth : 0;
+    const offsets: readonly (readonly [number, number])[] = horiz > 1e-4
+      ? [[-alongX, -alongZ], [alongX, alongZ], [perpX, perpZ], [-perpX, -perpZ]]
+      : [[perpX, perpZ], [-perpX, -perpZ]];
+    for (const y of sampleHeights) {
+      for (const [ox, oz] of offsets) {
+        const aim = { x: position.x + ox, y, z: position.z + oz };
+        edgeCandidates.push({ aim, reach: distance(eye, aim), limit: AABB_MELEE_REACH });
+      }
+    }
+  }
+  const candidates = [...centerlineCandidates, ...edgeCandidates];
+  const inRange = candidates.filter(({ reach, limit }) => reach <= limit);
   if (inRange.length === 0) {
-    reject("out_of_reach", `entity ${request.entityId} is ${candidates[0].reach.toFixed(2)} blocks away`);
+    const nearest = Math.min(...candidates.map(({ reach }) => reach));
+    reject("out_of_reach", `entity ${request.entityId} is ${nearest.toFixed(2)} blocks away`);
   }
   let firstBlocker = "";
   const clearRay = inRange.find(({ aim, reach }) => {

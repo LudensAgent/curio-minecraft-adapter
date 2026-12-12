@@ -3399,6 +3399,38 @@ function entityObservations(
       )
     );
   }
+  const entityHeight = finiteNumberOrNull(sample.entity.height);
+  if (entityHeight !== null && entityHeight > 0) {
+    observations.push(
+      observation(
+        {
+          key: `${keyPrefix}.height`,
+          subject,
+          propertyName: "entity.height",
+          origin: "local_sensor",
+          method: "bot.entities",
+          value: { type: "number", value: entityHeight, unit: "block" },
+        },
+        observedAt
+      )
+    );
+  }
+  const entityWidth = finiteNumberOrNull(sample.entity.width);
+  if (entityWidth !== null && entityWidth > 0) {
+    observations.push(
+      observation(
+        {
+          key: `${keyPrefix}.width`,
+          subject,
+          propertyName: "entity.width",
+          origin: "local_sensor",
+          method: "bot.entities",
+          value: { type: "number", value: entityWidth, unit: "block" },
+        },
+        observedAt
+      )
+    );
+  }
   if (leashedTo !== null) {
     observations.push(observation({
       key: `${keyPrefix}.leashed_to`,

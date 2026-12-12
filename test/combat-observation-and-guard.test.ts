@@ -817,3 +817,81 @@ test("entity.engage retries an approach step that timed out after closing distan
     });
   }
 });
+
+test("entity.engage uses observed eye-to-AABB melee reach across vertical height offsets without unnecessary dismount or false swings", async (t) => {
+  const cases = [
+    {
+      label: "3-block pillar downhill strikes zombie (feet 3.23m > 3.2m, eye-to-AABB 2.82m <= 3.0m) without calling navigation",
+      playerPos: { x: 0.5, y: 67, z: 0.5 },
+      target: { id: 42, type: "hostile", name: "zombie", isValid: true, position: { x: 1.7, y: 64, z: 0.5 }, height: 1.95, width: 0.6 },
+      expectStatus: "partial" as const,
+      expectStopReason: "max_swings_reached",
+      expectHits: 1,
+      expectApproaches: 0,
+    },
+    {
+      label: "2.5-block ledge uphill strikes zombie (feet 3.20m, dy=+2.5 > 2.2, eye-to-AABB 1.94m <= 3.0m) without aborting out_of_reach",
+      playerPos: { x: 0.5, y: 64, z: 0.5 },
+      target: { id: 42, type: "hostile", name: "zombie", isValid: true, position: { x: 2.5, y: 66.5, z: 0.5 }, height: 1.95, width: 0.6 },
+      expectStatus: "partial" as const,
+      expectStopReason: "max_swings_reached",
+      expectHits: 1,
+      expectApproaches: 0,
+    },
+    {
+      label: "negative boundary: 4-block pillar downhill above creeper (eye-to-AABB 3.95m > 3.0m) blocks out_of_reach",
+      playerPos: { x: 0.5, y: 68, z: 0.5 },
+      target: { id: 42, type: "hostile", name: "creeper", isValid: true, position: { x: 1.3, y: 64, z: 0.5 }, height: 1.7, width: 0.6 },
+      expectStatus: "blocked" as const,
+      expectStopReason: "out_of_reach",
+      expectHits: 0,
+      expectApproaches: 0,
+    },
+    {
+      label: "negative boundary: 3-block pillar above short 0.3m silverfish (feet 3.01m <= 3.2m, eye-to-AABB 4.32m > 3.0m) blocks out_of_reach instead of whiffing",
+      playerPos: { x: 0.5, y: 67, z: 0.5 },
+      target: { id: 42, type: "hostile", name: "silverfish", isValid: true, position: { x: 0.8, y: 64, z: 0.5 }, height: 0.3, width: 0.4 },
+      expectStatus: "blocked" as const,
+      expectStopReason: "out_of_reach",
+      expectHits: 0,
+      expectApproaches: 0,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const blocks = [0, 1, 2, 3].flatMap((x) => [64, 65, 66, 67, 68, 69].map((y) =>
+        block("air", { x, y, z: 0 }, { boundingBox: "empty" })
+      ));
+      const transport = createActionTransport({
+        position: row.playerPos,
+        blocks,
+        entities: [{ ...row.target }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.attack = (entity) => { bot.emit("entityHurt", entity, bot.entity); };
+      let approaches = 0;
+      const navigation = {
+        travelTo: async () => {
+          approaches += 1;
+          throw new Error("unexpected navigation.travelTo call");
+        },
+      };
+      const result = await createMinecraftCapabilities({ body: adapter, navigation }).engageEntity({
+        delegationId: `vertical-aabb-${row.target.name}`,
+        entityId: row.target.id,
+        expectedName: row.target.name,
+        maxSwings: 1,
+      });
+      assert.equal(approaches, row.expectApproaches, result.summary);
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectStopReason, result.summary);
+      assert.equal(result.hitsConfirmed, row.expectHits, result.summary);
+      if (row.expectStopReason === "out_of_reach") {
+        assert.match(result.summary, /eye=\d+\.\dm/);
+      }
+    });
+  }
+});

@@ -63,6 +63,7 @@ import {
   healthOf,
   heldItemOf,
   inventoryCounts,
+  type MinecraftEntityView,
   jsonValue,
   numberValue,
   oxygenOf,
@@ -884,7 +885,61 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
 }
 
 const MELEE_ENGAGE_REACH = 3.2;
+const AABB_MELEE_ENGAGE_REACH = 3.0;
+const MELEE_PLAYER_EYE_HEIGHT = 1.62;
 const ENGAGE_APPROACH_RADIUS = 2.2;
+
+function evaluateMeleeReach(
+  feet: MinecraftCapabilityVec3,
+  target: Pick<MinecraftEntityView, "position" | "height" | "width">,
+  inWater: boolean,
+  eyeSubmerged: boolean
+): { readonly inRange: boolean; readonly reachDist: number } {
+  const targetPos = target.position!;
+  const feetDist = distance(feet, targetPos);
+  if (target.height !== undefined && target.height > 0) {
+    const eye = {
+      x: feet.x,
+      y: feet.y + (inWater && eyeSubmerged ? 0.4 : MELEE_PLAYER_EYE_HEIGHT),
+      z: feet.z,
+    };
+    const clampedY = Math.max(targetPos.y, Math.min(eye.y, targetPos.y + target.height));
+    const eyeCenterDist = distance(eye, { x: targetPos.x, y: clampedY, z: targetPos.z });
+    const halfWidth =
+      target.width !== undefined && target.width > 0.1
+        ? Math.min(target.width * 0.45, 1.5)
+        : 0;
+    if (halfWidth > 0) {
+      const cx = Math.max(targetPos.x - halfWidth, Math.min(eye.x, targetPos.x + halfWidth));
+      const cz = Math.max(targetPos.z - halfWidth, Math.min(eye.z, targetPos.z + halfWidth));
+      const eyeAabbDist = distance(eye, { x: cx, y: clampedY, z: cz });
+      return {
+        inRange: eyeCenterDist <= MELEE_ENGAGE_REACH || eyeAabbDist <= AABB_MELEE_ENGAGE_REACH,
+        reachDist: Math.min(eyeCenterDist, eyeAabbDist),
+      };
+    }
+    return { inRange: eyeCenterDist <= MELEE_ENGAGE_REACH, reachDist: eyeCenterDist };
+  }
+  let reachDist = feetDist;
+  if (inWater) {
+    if (!eyeSubmerged && targetPos.y < feet.y - 0.5) {
+      const surfaceEyeDist = distance(
+        { x: feet.x, y: feet.y + MELEE_PLAYER_EYE_HEIGHT, z: feet.z },
+        targetPos
+      );
+      reachDist = Math.max(feetDist, surfaceEyeDist);
+    } else if (targetPos.y > feet.y + 0.5) {
+      const waterEyeDist = distance(
+        { x: feet.x, y: feet.y + (eyeSubmerged ? 0.4 : 1.5), z: feet.z },
+        targetPos
+      );
+      if (waterEyeDist <= MELEE_ENGAGE_REACH - 0.15) {
+        reachDist = waterEyeDist;
+      }
+    }
+  }
+  return { inRange: reachDist <= MELEE_ENGAGE_REACH, reachDist };
+}
 const DIRECT_MELEE_CHASE_MAX_DIST = 5.5;
 const DIRECT_MELEE_CHASE_MAX_DY = 1.25;
 const DIRECT_MELEE_CHASE_STANDOFF = 1.9;
@@ -1978,39 +2033,30 @@ async function runEngageTarget(
       current,
       feet
     );
-    let reachDist = dist;
-    if (inWater) {
-      const eyeFact = deps.body.readBlocks([
-        { x: Math.floor(feet.x), y: Math.floor(feet.y + 1.62), z: Math.floor(feet.z) },
-      ]).facts[0];
-      const eyeSubmerged = eyeFact !== undefined && isWaterBlock(eyeFact);
-      if (!eyeSubmerged && target.position.y < feet.y - 0.5) {
-        const surfaceEyeDist = distance(
-          { x: feet.x, y: feet.y + 1.62, z: feet.z },
-          target.position
-        );
-        reachDist = Math.max(dist, surfaceEyeDist);
-      } else if (target.position.y > feet.y + 0.5) {
-        const waterEyeDist = distance(
-          { x: feet.x, y: feet.y + (eyeSubmerged ? 0.4 : 1.5), z: feet.z },
-          target.position
-        );
-        if (waterEyeDist <= MELEE_ENGAGE_REACH - 0.15) {
-          reachDist = waterEyeDist;
-        }
-      }
-    }
-    if (reachDist > MELEE_ENGAGE_REACH) {
+    const eyeSubmerged = inWater
+      ? (() => {
+          const eyeFact = deps.body.readBlocks([
+            { x: Math.floor(feet.x), y: Math.floor(feet.y + MELEE_PLAYER_EYE_HEIGHT), z: Math.floor(feet.z) },
+          ]).facts[0];
+          return eyeFact !== undefined && isWaterBlock(eyeFact);
+        })()
+      : false;
+    const reach = evaluateMeleeReach(feet, target, inWater, eyeSubmerged);
+    if (!reach.inRange) {
       const dy = target.position.y - feet.y;
       const horizontal = Math.hypot(target.position.x - feet.x, target.position.z - feet.z);
       const canAquaticChase =
         inWater && !run.useOffHandShield && deps.body.actions.blocking !== true;
       if (!canAquaticChase && horizontal <= ENGAGE_APPROACH_RADIUS && Math.abs(dy) > ENGAGE_APPROACH_RADIUS) {
+        const eyeNote =
+          target.height !== undefined && target.height > 0
+            ? `, eye=${reach.reachDist.toFixed(1)}m`
+            : "";
         return done(
           unfinishedStatus(true),
           "out_of_reach",
           `Target ${entityId} is ${dy > 0 ? "above" : "below"} melee reach ` +
-          `(dy=${dy.toFixed(1)}m, horiz=${horizontal.toFixed(1)}m, 3d=${dist.toFixed(1)}m > ${MELEE_ENGAGE_REACH}m)`,
+          `(dy=${dy.toFixed(1)}m, horiz=${horizontal.toFixed(1)}m, 3d=${dist.toFixed(1)}m${eyeNote} > ${MELEE_ENGAGE_REACH}m)`,
           false,
           current
         );
@@ -2218,7 +2264,10 @@ async function runEngageTarget(
             postDirectFeet === null
               ? Number.POSITIVE_INFINITY
               : distance(postDirectFeet, postDirectTarget.position);
-          if (postDirectDist <= MELEE_ENGAGE_REACH || postDirectDist < dist - 0.3) {
+          const postDirectInRange =
+            postDirectFeet !== null &&
+            evaluateMeleeReach(postDirectFeet, postDirectTarget, false, false).inRange;
+          if (postDirectInRange || postDirectDist < dist - 0.3) {
             continue;
           }
         }
@@ -2266,8 +2315,11 @@ async function runEngageTarget(
         continue;
       }
       const postDist = postFeet === null ? Number.POSITIVE_INFINITY : distance(postFeet, postTarget.position);
+      const postInRange =
+        postFeet !== null &&
+        evaluateMeleeReach(postFeet, postTarget, false, false).inRange;
       if (
-        postDist > MELEE_ENGAGE_REACH &&
+        !postInRange &&
         navResult.status !== "ARRIVED" &&
         navResult.status !== "PARTIAL"
       ) {
