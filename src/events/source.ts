@@ -201,6 +201,7 @@ export type MinecraftEventFacts =
       readonly lastHurtSource?: string;
       readonly oxygen?: number;
       readonly food?: number;
+      readonly preDeathInventory?: string;
     }
   | { readonly type: "player.respawned"; readonly dimension: string }
   | {
@@ -455,7 +456,9 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
         (value.oxygen === undefined ||
           (typeof value.oxygen === "number" && Number.isFinite(value.oxygen))) &&
         (value.food === undefined ||
-          (typeof value.food === "number" && Number.isFinite(value.food)))
+          (typeof value.food === "number" && Number.isFinite(value.food))) &&
+        (value.preDeathInventory === undefined ||
+          isNonEmptyString(value.preDeathInventory))
       );
     case "player.respawned":
       return typeof value.dimension === "string";
@@ -936,6 +939,9 @@ function summaryOf(facts: MinecraftEventFacts): string {
       }
       if (facts.oxygen !== undefined) details.push(`oxygen=${facts.oxygen}/20`);
       if (facts.food !== undefined) details.push(`food=${facts.food}/20`);
+      if (facts.preDeathInventory !== undefined) {
+        details.push(`pre_death_inventory=[${facts.preDeathInventory}]`);
+      }
       const suffix = details.length === 0 ? "" : ` [${details.join("; ")}]`;
       return `player died${suffix} (automatic respawn is disabled; manual respawn is available via player.respawn)`;
     }

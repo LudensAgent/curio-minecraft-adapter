@@ -3725,3 +3725,129 @@ test("self.status_summary reports factual 2x2 craftable mushroom_stew pool separ
     }
   }
 });
+
+test("status_summary surfaces last_death within 5-minute TTL and clears on disconnect", async () => {
+  for (const tc of [
+    {
+      label: "same-dimension distance, bearing, elapsed seconds, and pre-death inventory",
+      dimension: "overworld",
+      capturedAt: NOW + 45_000,
+      lastDeath: {
+        position: { x: 92, y: 82, z: 46 },
+        dimension: "overworld",
+        diedAt: NOW,
+        preDeathInventory: "stone_sword x1, cobblestone x32",
+      },
+      expected: "last_death=(92,82,46) ~59m (SE +11y) 45s ago [pre_death_inventory: stone_sword x1, cobblestone x32]",
+    },
+    {
+      label: "cross-dimension death reports dimension instead of Euclidean distance",
+      dimension: "overworld",
+      capturedAt: NOW + 300_000,
+      lastDeath: {
+        position: { x: 12, y: 64, z: -20 },
+        dimension: "the_nether",
+        diedAt: NOW,
+      },
+      expected: "last_death=(12,64,-20) in the_nether 300s ago",
+    },
+    {
+      label: "expired beyond 5-minute despawn window is omitted",
+      dimension: "overworld",
+      capturedAt: NOW + 300_001,
+      lastDeath: {
+        position: { x: 92, y: 82, z: 46 },
+        dimension: "overworld",
+        diedAt: NOW,
+        preDeathInventory: "stone_sword x1",
+      },
+      forbid: "last_death=",
+    },
+  ] as const) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        foodSaturation: 5,
+        isAlive: true,
+        entity: { position: { x: 55.5, y: 71, z: 2.5 } },
+      },
+      capturedAt: tc.capturedAt,
+      captureId: `last-death-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: tc.dimension,
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: 1,
+      lastDeath: tc.lastDeath,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.equal(status?.type, "string", tc.label);
+    if ("expected" in tc) {
+      assert.ok(status.value.includes(tc.expected), `${tc.label}: ${status.value}`);
+    }
+    if ("forbid" in tc) {
+      assert.equal(status.value.includes(tc.forbid), false, `${tc.label}: ${status.value}`);
+    }
+  }
+
+  // End-to-end adapter lifecycle: death -> respawn preserves lastDeath, disconnect clears it.
+  const emptySlots = () =>
+    Array.from<Record<string, unknown> | null>({ length: 46 }, () => null);
+  let clockMs = NOW;
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => clockMs });
+  await start(adapter, transport);
+  const bot = transport.bots[0]!;
+  const slots = emptySlots();
+  slots[36] = { name: "stone_sword", count: 1, maxDurability: 131, stackSize: 1 };
+  Object.assign(bot, {
+    health: 0,
+    food: 14,
+    entity: { position: { x: 92.4, y: 82, z: 46.2 } },
+    inventory: { slots },
+  });
+  bot.emit("death");
+  clockMs += 15_000;
+  bot.emit("respawn");
+  Object.assign(bot, {
+    health: 20,
+    food: 20,
+    entity: { position: { x: 55.5, y: 71, z: 2.5 } },
+    inventory: { slots: emptySlots() },
+  });
+  const afterRespawn = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterRespawn?.type, "string");
+  assert.ok(
+    afterRespawn.value.includes("last_death=(92,82,46) ~59m (SE +11y) 15s ago [pre_death_inventory: stone_sword x1]"),
+    afterRespawn.value
+  );
+
+  // Same adapter instance: a subsequent death without finite coordinates clears prior lastDeath,
+  // and disconnect transitions snapshot to offline without leaking stale status_summary.
+  Object.assign(bot, {
+    health: 0,
+    entity: { position: null },
+    inventory: { slots: emptySlots() },
+  });
+  clockMs += 5_000;
+  bot.emit("death");
+  bot.emit("respawn");
+  Object.assign(bot, {
+    health: 20,
+    entity: { position: { x: 55.5, y: 71, z: 2.5 } },
+  });
+  const afterPoslessDeath = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterPoslessDeath?.type, "string");
+  assert.equal(afterPoslessDeath.value.includes("last_death="), false, afterPoslessDeath.value);
+
+  bot.emit("end", "socket_closed");
+  const whileOffline = adapter.captureSnapshot();
+  assert.equal(whileOffline.onlineState, "offline");
+  assert.equal(byKey(whileOffline).get("self.status_summary"), undefined);
+});

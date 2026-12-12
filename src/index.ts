@@ -36,6 +36,7 @@ import {
   readOwnOxygenLevel,
   type CaptureMinecraftSnapshotInput,
   type MinecraftBlockPosition,
+  type MinecraftLastDeathFact,
   type MinecraftObservationSnapshot,
   type MinecraftSnapshotBotView,
   type MinecraftSnapshotOnlineState,
@@ -1251,6 +1252,7 @@ export function createMinecraftAdapter(
   let observedDimension = UNKNOWN_DIMENSION;
   let observedVersion: string | null = null;
   let personalRespawn: { readonly position: MinecraftBlockPosition; readonly dimension: string } | null = null;
+  let lastDeath: MinecraftLastDeathFact | null = null;
   let lastHealth: number | null = null;
   let lastFood: number | null = null;
   let lastOxygen: number | null = null;
@@ -1352,6 +1354,7 @@ export function createMinecraftAdapter(
     notifyBotLifecycle("detached", connection.bot);
     clearProximityTracking();
     personalRespawn = null;
+    lastDeath = null;
     active = null;
     retiredToken = connection.token;
     sourceEpoch += 1;
@@ -1950,21 +1953,70 @@ export function createMinecraftAdapter(
         end: (reason?: unknown) => handleEnd(connection, reason),
         death: () => {
           if (!isActive(connection) || eventsClosing) return;
+          const preDeathInventory = (() => {
+            const slots = bot.inventory?.slots;
+            if (!Array.isArray(slots)) return undefined;
+            const upper = Math.min(slots.length, 46);
+            const grouped = new Map<string, { count: number; equipmentLike: boolean }>();
+            for (let index = 5; index < upper; index += 1) {
+              const item = recordOrNull(slots[index]);
+              if (item === null || !isNonEmptyString(item.name)) continue;
+              const rawCount = finiteOrNull(item.count);
+              const count = rawCount !== null && rawCount > 0 ? Math.trunc(rawCount) : 0;
+              if (count <= 0) continue;
+              const equipmentLike =
+                (isDurability(item.maxDurability) && item.maxDurability > 0) ||
+                item.stackSize === 1;
+              const existing = grouped.get(item.name);
+              if (existing !== undefined) {
+                existing.count += count;
+                existing.equipmentLike = existing.equipmentLike || equipmentLike;
+              } else {
+                grouped.set(item.name, { count, equipmentLike });
+              }
+            }
+            if (grouped.size === 0) return undefined;
+            const sorted = [...grouped.entries()].sort(
+              ([leftName, left], [rightName, right]) =>
+                Number(right.equipmentLike) - Number(left.equipmentLike) ||
+                right.count - left.count ||
+                (leftName < rightName ? -1 : leftName > rightName ? 1 : 0)
+            );
+            const head = sorted.slice(0, 6).map(([name, info]) => `${name} x${info.count}`);
+            if (sorted.length > head.length) {
+              head.push(`+${sorted.length - head.length} more`);
+            }
+            return head.join(", ");
+          })();
           resetEquipment();
           connection.dimensionPoseSettled = false;
           leashTracker.handleEntityGone(selfEntityIdOf(bot));
           const buildDeathFacts = () => {
+            const diedAt = now();
             const entity = recordOrNull(bot.entity);
             const pos = recordOrNull(entity?.position);
             const px = finiteOrNull(pos?.x);
             const py = finiteOrNull(pos?.y);
             const pz = finiteOrNull(pos?.z);
-            const position =
+            const blockPos =
               px !== null && py !== null && pz !== null
-                ? `(${Math.floor(px)},${Math.floor(py)},${Math.floor(pz)})`
+                ? { x: Math.floor(px), y: Math.floor(py), z: Math.floor(pz) }
+                : null;
+            const position =
+              blockPos !== null
+                ? `(${blockPos.x},${blockPos.y},${blockPos.z})`
                 : undefined;
+            lastDeath =
+              blockPos === null
+                ? null
+                : {
+                    position: blockPos,
+                    dimension: observedDimension,
+                    diedAt,
+                    ...(preDeathInventory === undefined ? {} : { preDeathInventory }),
+                  };
             const recentHurt =
-              lastHurtSource !== null && now() - lastHurtAt <= 15_000
+              lastHurtSource !== null && diedAt - lastHurtAt <= 15_000
                 ? lastHurtSource
                 : undefined;
             const oxygen = normalizedOxygenOf(bot) ?? lastOxygen;
@@ -1975,6 +2027,7 @@ export function createMinecraftAdapter(
               ...(recentHurt === undefined ? {} : { lastHurtSource: recentHurt }),
               ...(oxygen !== null && oxygen <= 10 ? { oxygen } : {}),
               ...(food !== null && food <= 0 ? { food } : {}),
+              ...(preDeathInventory === undefined ? {} : { preDeathInventory }),
             };
           };
           if (state === "starting") {
@@ -2512,7 +2565,7 @@ export function createMinecraftAdapter(
       ...(bot === null ? {} : { shieldBlocking: actionRuntime.port.blocking }),
       ...(bot === null ? {} : { floating: actionRuntime.port.floating, deflecting: actionRuntime.port.deflecting }),
       ...(bot === null ? {} : { leashHolders: leashTracker.snapshot() }),
-      ...(bot === null ? {} : { personalRespawn }),
+      ...(bot === null ? {} : { personalRespawn, lastDeath }),
       ...(onlineState === "online" ? {} : { unavailableReason }),
       ...(options === undefined ? {} : { options }),
     };
@@ -2889,6 +2942,7 @@ export function createMinecraftAdapter(
       observedDimension = UNKNOWN_DIMENSION;
       observedVersion = null;
       personalRespawn = null;
+      lastDeath = null;
       lastHealth = null;
       lastFood = null;
       // Mineflayer exposes `_syncWindow` and `_client.write`; the B07 window

@@ -978,16 +978,39 @@ test("player.death carries observed factual context and clears stale hurt source
   assert.match(signal.summary, /oxygen=0\/20/);
   assert.match(signal.summary, /food=0\/20/);
 
-  // Respawn clears stale lastHurtSource and oxygen.
+  // Respawn clears stale lastHurtSource and oxygen; carried items at death are summarized.
   bot.emit("respawn");
-  Object.assign(bot, { health: 20, food: 20, oxygenLevel: 20 });
+  const deathSlots: Array<Record<string, unknown> | null> = Array.from({ length: 46 }, () => null);
+  deathSlots[9] = { name: "cobblestone", count: 32, stackSize: 64 };
+  deathSlots[10] = { name: "cobblestone", count: 16, stackSize: 64 };
+  deathSlots[11] = { name: "torch", count: 8, stackSize: 64 };
+  deathSlots[12] = { name: "dirt", count: 12, stackSize: 64 };
+  deathSlots[13] = { name: "rotten_flesh", count: 3, stackSize: 64 };
+  deathSlots[14] = { name: "stick", count: 5, stackSize: 64 };
+  deathSlots[15] = { name: "raw_iron", count: 2, stackSize: 64 };
+  deathSlots[36] = { name: "stone_sword", count: 1, maxDurability: 131, stackSize: 1 };
+  deathSlots[37] = { name: "stone_pickaxe", count: 1, maxDurability: 131, stackSize: 1 };
+  Object.assign(bot, {
+    health: 20,
+    food: 20,
+    oxygenLevel: 20,
+    inventory: { ...bot.inventory, slots: deathSlots },
+  });
   clockMs += 2_000;
   bot.emit("death");
   const secondDeath = source.events.filter((e) => e.facts.type === "player.death")[1];
   assert.deepEqual(secondDeath?.facts, {
     type: "player.death",
     position: "(-1161,61,399)",
+    preDeathInventory:
+      "stone_pickaxe x1, stone_sword x1, cobblestone x48, dirt x12, torch x8, stick x5, +2 more",
   });
+  const secondSignal = normalizer.normalize(secondDeath!);
+  assert.ok(secondSignal && !Array.isArray(secondSignal));
+  assert.match(
+    secondSignal.summary,
+    /pre_death_inventory=\[stone_pickaxe x1, stone_sword x1, cobblestone x48, dirt x12, torch x8, stick x5, \+2 more\]/
+  );
 
   const closing = adapter.shutdown();
   bot.emit("end");

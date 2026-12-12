@@ -241,6 +241,13 @@ export interface MinecraftSnapshotBotView {
   entityAtCursor?(maxDistance?: number): unknown;
 }
 
+export interface MinecraftLastDeathFact {
+  readonly position: MinecraftBlockPosition;
+  readonly dimension: string;
+  readonly diedAt: number;
+  readonly preDeathInventory?: string;
+}
+
 export interface CaptureMinecraftSnapshotInput {
   readonly bot: MinecraftSnapshotBotView | null;
   readonly onlineState: MinecraftSnapshotOnlineState;
@@ -262,6 +269,8 @@ export interface CaptureMinecraftSnapshotInput {
     readonly position: MinecraftBlockPosition;
     readonly dimension: string;
   } | null;
+  /** Most recent observed death in the current online connection, surfaced for a bounded 5-minute TTL. */
+  readonly lastDeath?: MinecraftLastDeathFact | null;
   /**
    * Owner-tracked sustained shield guard posture when connected:
    * `true` = raised/blocking, `false` = lowered, `null` = unconfirmed after a failed release,
@@ -283,6 +292,7 @@ const MAX_ENTITIES = 128;
 const MAX_INVENTORY_SLOTS = 46;
 const MAX_OBSERVATIONS = 2_000;
 const MAX_NAVIGATION_SAMPLES = 1_500;
+const LAST_DEATH_TTL_MS = 300_000;
 const STANDING_TARGET_SNAPSHOT = Symbol("standing target snapshot");
 // A radius of 2.5 cells spans five columns per axis and up to seven floor/body/head layers.
 const MAX_STANDING_TARGET_SAMPLES = 5 * 5 * 7;
@@ -1437,7 +1447,7 @@ function selfStatusSummaryObservation(
   entity: Record<string, unknown> | null,
   position: MinecraftVec3 | null,
   observedAt: number,
-  { selfEntityId, leashHolders, deflecting, personalRespawn }: Pick<CaptureMinecraftSnapshotInput, "selfEntityId" | "leashHolders" | "deflecting" | "personalRespawn">,
+  { selfEntityId, leashHolders, deflecting, personalRespawn, lastDeath }: Pick<CaptureMinecraftSnapshotInput, "selfEntityId" | "leashHolders" | "deflecting" | "personalRespawn" | "lastDeath">,
   targetBlock?: MinecraftObservation,
   includeNotableBlocks = true,
   observedNotables?: ObservedNotableBlock[],
@@ -1581,6 +1591,36 @@ function selfStatusSummaryObservation(
       parts.push(`bed_carried=${carriedBed ? "yes" : "no"}`);
     } else if (dimension === "the_nether" && carriedRespawnAnchor) {
       parts.push("respawn_anchor_carried=yes");
+    }
+  }
+  if (lastDeath != null) {
+    const deathAgeMs = observedAt - lastDeath.diedAt;
+    if (Number.isFinite(deathAgeMs) && deathAgeMs >= 0 && deathAgeMs <= LAST_DEATH_TTL_MS) {
+      const coords = `(${lastDeath.position.x},${lastDeath.position.y},${lastDeath.position.z})`;
+      let locationTag = "";
+      if (lastDeath.dimension === dimension && position !== null) {
+        const deathCenter = {
+          x: lastDeath.position.x + 0.5,
+          y: lastDeath.position.y,
+          z: lastDeath.position.z + 0.5,
+        };
+        const dist = Math.round(
+          Math.hypot(
+            deathCenter.x - position.x,
+            deathCenter.y - position.y,
+            deathCenter.z - position.z
+          )
+        );
+        const bearing = relativeBearingTag(position, deathCenter);
+        locationTag = ` ~${dist}m${bearing.length > 0 ? ` (${bearing})` : ""}`;
+      } else if (lastDeath.dimension !== "unknown" && lastDeath.dimension !== dimension) {
+        locationTag = ` in ${lastDeath.dimension}`;
+      }
+      const invSuffix =
+        lastDeath.preDeathInventory !== undefined
+          ? ` [pre_death_inventory: ${lastDeath.preDeathInventory}]`
+          : "";
+      parts.push(`last_death=${coords}${locationTag} ${Math.floor(deathAgeMs / 1_000)}s ago${invSuffix}`);
     }
   }
   if (selfEntityId !== null && leashHolders !== undefined) {
@@ -3754,7 +3794,13 @@ export function captureMinecraftSnapshot(
       entity,
       position,
       observedAt,
-      { selfEntityId, leashHolders, deflecting: input.deflecting, personalRespawn: input.personalRespawn },
+      {
+        selfEntityId,
+        leashHolders,
+        deflecting: input.deflecting,
+        personalRespawn: input.personalRespawn,
+        lastDeath: input.lastDeath,
+      },
       targetBlockObs,
       includeNotableBlocks,
       observedNotables,
