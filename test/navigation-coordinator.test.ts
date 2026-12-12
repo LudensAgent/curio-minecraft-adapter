@@ -4634,3 +4634,214 @@ test("INC-066: travel_to surfaces edit-assist refusal diagnostics in summary det
     });
   }
 });
+
+test("travel_to settles stale onGround=true over open air on descending stairs before replanning", async () => {
+  // Exact 3-high descending staircase + flat tunnel geometry from live run:
+  // x=0: floor y=70 (feet y=71, air 71..73, ceiling stone 74)
+  // x=1: floor y=69 (feet y=70, air 70..72, ceiling stone 73)
+  // x=2: floor y=68 (feet y=69, air 69..71, ceiling stone 72)
+  // x=3: stair bottom floor y=67 (feet y=68, air 68..70, ceiling stone 71)
+  // x=4..5: flat tunnel floor y=67 (feet y=68, air 68..69, ceiling stone 70)
+  const blockAt = (x: number, y: number, z: number): string => {
+    if (z !== 0) return "stone";
+    if (x === 0) return y >= 71 && y <= 73 ? "air" : "stone";
+    if (x === 1) return y >= 70 && y <= 72 ? "air" : "stone";
+    if (x === 2) return y >= 69 && y <= 71 ? "air" : "stone";
+    if (x === 3) return y >= 68 && y <= 70 ? "air" : "stone";
+    if (x >= 4 && x <= 5) return y >= 68 && y <= 69 ? "air" : "stone";
+    return "stone";
+  };
+
+  const stairObservations = () => {
+    const out = [];
+    for (let x = -1; x <= 6; x += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        for (let y = 66; y <= 75; y += 1) {
+          out.push(blockStateObservation({ x, y, z }, blockAt(x, y, z)));
+        }
+      }
+    }
+    return out;
+  };
+
+  const cases = [
+    {
+      label: "post-walk stale onGround=true over open air on descending stair settles onto real tread and arrives",
+      mode: "post-walk-stale" as const,
+      expectedStatus: "ARRIVED" as const,
+      expectedReason: "arrived",
+      minSleeps: 2,
+      maxSleeps: 3,
+      forbidSummary: /collision with stone at \(2, 72, 0\)/,
+    },
+    {
+      label: "mid-route drift onto open air with stale onGround=true settles in runLoop and arrives",
+      mode: "mid-route-stale" as const,
+      expectedStatus: "ARRIVED" as const,
+      expectedReason: "arrived",
+      minSleeps: 1,
+      maxSleeps: 2,
+      forbidSummary: /collision with stone at \(2, 72, 0\)/,
+    },
+    {
+      label: "persistent unsupported onGround=true over open air waits once without double-waiting",
+      mode: "persistent-unsupported" as const,
+      expectedStatus: "NO_PATH" as const,
+      expectedReason: "no_path_geometry",
+      minSleeps: 5,
+      maxSleeps: 5,
+      forbidSummary: null,
+    },
+    {
+      label: "straddled stair lip supported by adjacent tread settles with 0 sleeps",
+      mode: "straddled-lip" as const,
+      expectedStatus: "ARRIVED" as const,
+      expectedReason: "arrived",
+      minSleeps: 0,
+      maxSleeps: 0,
+      forbidSummary: null,
+    },
+    {
+      label: "unobserved cell below feet does not falsely trigger open-air settle wait",
+      mode: "unobserved-below" as const,
+      expectedStatus: "NO_PATH" as const,
+      expectedReason: "no_path_geometry",
+      minSleeps: 0,
+      maxSleeps: 0,
+      forbidSummary: null,
+    },
+  ];
+
+  for (const tc of cases) {
+    const harness = await createNavigationHarness();
+    try {
+      await harness.observe(stairObservations());
+      let clock = NAVIGATION_NOW + 20;
+      let captures = 0;
+      let sleeps = 0;
+      let walks = 0;
+      let walkEndCapture = Number.POSITIVE_INFINITY;
+      const base = createFakeBody({
+        position: { x: 0.5, y: 71, z: 0.5 },
+        solid: (x, y, z) => blockAt(x, y, z) !== "air",
+        ignoreSampleCells: true,
+      });
+      const wrappedBody: typeof base = {
+        ...base,
+        readBlocks(positions) {
+          return Object.freeze({
+            dimension: "overworld",
+            observedAt: clock,
+            facts: Object.freeze(
+              positions.map((pos) => {
+                if (tc.mode === "unobserved-below" && pos.x === 1 && pos.y === 70 && pos.z === 0) {
+                  return Object.freeze({
+                    position: Object.freeze({ ...pos }),
+                    status: "unobserved" as const,
+                    block: null,
+                    observedAt: clock,
+                  });
+                }
+                return Object.freeze({
+                  position: Object.freeze({ ...pos }),
+                  status: "observed" as const,
+                  block: blockAt(pos.x, pos.y, pos.z),
+                  observedAt: clock,
+                });
+              })
+            ),
+          });
+        },
+        actions: {
+          ...base.actions,
+          async walkWaypoints(req) {
+            walks += 1;
+            const shortened =
+              walks === 1 && req.waypoints.length > 1
+                ? { ...req, waypoints: [req.waypoints[0]!], continueWindow: undefined }
+                : req;
+            const receipt = await base.actions.walkWaypoints(shortened);
+            if (walks === 1) {
+              walkEndCapture = captures;
+              if (tc.mode === "post-walk-stale" || tc.mode === "persistent-unsupported" || tc.mode === "unobserved-below") {
+                // Bot stepped off tread x=0 into column x=1 at y=71 before gravity ticked.
+                base.setPosition({ x: 1.38, y: 71, z: 0.49 });
+              } else if (tc.mode === "mid-route-stale") {
+                // Walk 1 ends still supported on tread x=0; drift happens before loop 2 search.
+                base.setPosition({ x: 0.9, y: 71, z: 0.5 });
+              } else if (tc.mode === "straddled-lip") {
+                // 1.2 - 0.3 = 0.9 < 1.0: footprint still straddles solid tread (0,70,0).
+                base.setPosition({ x: 1.2, y: 71, z: 0.5 });
+              }
+            }
+            return receipt;
+          },
+        },
+        captureSnapshot(request) {
+          captures += 1;
+          let onGround = true;
+          if (tc.mode === "post-walk-stale" && captures >= walkEndCapture + 1) {
+            if (sleeps === 0) {
+              onGround = true;
+              base.setPosition({ x: 1.38, y: 71, z: 0.49 });
+            } else if (sleeps === 1) {
+              onGround = false;
+              base.setPosition({ x: 1.5, y: 70.8, z: 0.5 });
+            } else if (walks === 1) {
+              onGround = true;
+              base.setPosition({ x: 1.5, y: 70, z: 0.5 });
+            }
+          } else if (tc.mode === "mid-route-stale" && captures >= walkEndCapture + 2 && walks === 1) {
+            if (sleeps === 0) {
+              onGround = true;
+              base.setPosition({ x: 1.38, y: 71, z: 0.49 });
+            } else {
+              onGround = true;
+              base.setPosition({ x: 1.5, y: 70, z: 0.5 });
+            }
+          }
+          const snap = base.captureSnapshot(request);
+          const observations = snap.observations.map((obs) =>
+            obs.key === "self.on_ground"
+              ? Object.freeze({ ...obs, value: Object.freeze({ type: "boolean" as const, value: onGround }) })
+              : obs
+          );
+          return Object.freeze({
+            ...snap,
+            captureId: `stale-air-stair-${captures}`,
+            capturedAt: clock,
+            observations: Object.freeze(observations),
+          });
+        },
+      };
+      const nav = createMinecraftNavigation({
+        body: wrappedBody,
+        spatial: harness.memory,
+        continuousElevation: true,
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps += 1;
+          clock += ms;
+        },
+      });
+      const res = await nav.travelTo({
+        delegationId: `stale-air-stair-${tc.label}`,
+        target: { kind: "feet", position: { x: 5, y: 68, z: 0 } },
+        arrival: { kind: "near", radius: 1 },
+        allowedModes: ["walk", "step", "drop", "jump"],
+        budget: { perSegmentTimeoutMs: 500 },
+      });
+      assert.equal(res.status, tc.expectedStatus, `${tc.label}: ${res.summary}`);
+      assert.equal(res.stopReason, tc.expectedReason, `${tc.label}: ${res.summary}`);
+      if (tc.forbidSummary !== null) {
+        assert.doesNotMatch(res.summary, tc.forbidSummary, `${tc.label}: ${res.summary}`);
+      }
+      assert.ok(
+        sleeps >= tc.minSleeps && sleeps <= tc.maxSleeps,
+        `${tc.label}: expected sleeps in [${tc.minSleeps}, ${tc.maxSleeps}], got ${sleeps}; summary=${res.summary}; trace=${JSON.stringify(res.trace)}`
+      );
+    } finally {
+      await harness.dispose();
+    }
+  }
+});

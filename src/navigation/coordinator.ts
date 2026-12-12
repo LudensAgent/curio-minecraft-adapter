@@ -1118,6 +1118,8 @@ interface RunState {
   readonly searchRuns: MinecraftNavigationEvidence["spatialSearchRuns"][number][];
   readonly diagnostics: string[];
   lastMeasure: MinecraftNavigationMeasure | null;
+  /** True when the most recent settle poll returned without grounded solid support. */
+  lastSettleUnresolved: boolean;
   startPose: MinecraftNavigationVec3 | null;
   entryHeldDigTool: string | null;
   mainInventoryToolMoved: boolean;
@@ -2084,6 +2086,27 @@ export function createMinecraftNavigation(
     );
   }
 
+  function isMeasuredOverOpenAir(
+    feet: MinecraftNavigationVec3 | null,
+    snapshot?: MinecraftObservationSnapshot
+  ): boolean {
+    if (feet === null || typeof body.readBlocks !== "function") return false;
+    if (snapshot !== undefined && isInFluid(snapshot)) return false;
+    const cellY = feetCellY(feet.y);
+    const cells = standingFootprintCells(feet).flatMap(({ x, z }): MinecraftBlockPosition[] => [
+      { x, y: cellY - 1, z },
+      { x, y: cellY, z },
+    ]);
+    const { facts } = body.readBlocks(cells);
+    if (facts.length !== cells.length) return false;
+    return facts.every(
+      (fact) =>
+        fact.status === "observed" &&
+        fact.block !== null &&
+        AIR_BLOCKS.has(fact.block.replace(/^minecraft:/, ""))
+    );
+  }
+
   async function measureAfterMovement(
     state: RunState,
     signal: AbortSignal,
@@ -2091,6 +2114,7 @@ export function createMinecraftNavigation(
     allowClimbableUnsettled = false
   ): Promise<{ snapshot: MinecraftObservationSnapshot; measure: MinecraftNavigationMeasure } | null> {
     const settled = (value: {
+      readonly snapshot: MinecraftObservationSnapshot;
       readonly measure: MinecraftNavigationMeasure;
     }): boolean => {
       if (
@@ -2107,6 +2131,7 @@ export function createMinecraftNavigation(
       }
       return (
         value.measure.onGround === true &&
+        !isMeasuredOverOpenAir(value.measure.feet, value.snapshot) &&
         (expected === undefined ||
           (value.measure.feet !== null &&
             landingReached(value.measure.feet, expected)))
@@ -2122,7 +2147,10 @@ export function createMinecraftNavigation(
       return null;
     }
     if (latest === null) return null;
-    if (settled(latest)) return latest;
+    if (settled(latest)) {
+      state.lastSettleUnresolved = false;
+      return latest;
+    }
     const deadline =
       now() +
       Math.min(
@@ -2142,8 +2170,16 @@ export function createMinecraftNavigation(
         break;
       }
       if (latest === null) return null;
-      if (settled(latest) || (expected === undefined && isInFluid(latest.snapshot))) return latest;
+      if (settled(latest)) {
+        state.lastSettleUnresolved = false;
+        return latest;
+      }
+      if (expected === undefined && isInFluid(latest.snapshot)) {
+        state.lastSettleUnresolved = true;
+        return latest;
+      }
     }
+    state.lastSettleUnresolved = true;
     return latest;
   }
 
@@ -2829,9 +2865,17 @@ export function createMinecraftNavigation(
       {
         const settleDeadline = now() + Math.min(350, scheduleRemaining(state));
         for (let poll = 0; !signal.aborted; poll += 1) {
-          state.lastMeasure = measureOf(body.captureSnapshot({}));
+          const snap = body.captureSnapshot({});
+          state.lastMeasure = measureOf(snap);
           const remaining = settleDeadline - now();
-          if (state.lastMeasure.onGround === true || poll === 7 || remaining <= 0) break;
+          if (
+            (state.lastMeasure.onGround === true &&
+              !isMeasuredOverOpenAir(state.lastMeasure.feet, snap)) ||
+            poll === 7 ||
+            remaining <= 0
+          ) {
+            break;
+          }
           await sleep(Math.min(50, remaining), signal);
         }
         assertDispatchAllowed(state, signal);
@@ -5089,6 +5133,7 @@ export function createMinecraftNavigation(
       searchRuns: [],
       diagnostics: [],
       lastMeasure: null,
+      lastSettleUnresolved: false,
       startPose: null,
       entryHeldDigTool: null,
       mainInventoryToolMoved: false,
@@ -5711,11 +5756,19 @@ export function createMinecraftNavigation(
       const maybeSettleAirborne = async (
         current: { snapshot: MinecraftObservationSnapshot; measure: MinecraftNavigationMeasure }
       ): Promise<{ snapshot: MinecraftObservationSnapshot; measure: MinecraftNavigationMeasure }> => {
+        const unsupportedStance =
+          current.measure.onGround === true &&
+          isMeasuredOverOpenAir(current.measure.feet, current.snapshot);
+        const needsSettle = current.measure.onGround === false || unsupportedStance;
+        if (!needsSettle) {
+          state.lastSettleUnresolved = false;
+          return current;
+        }
         if (
           settledThisIteration ||
           delegatedIntent.kind !== "travel" ||
+          state.lastSettleUnresolved ||
           state.lastMeasure?.onGround === false ||
-          current.measure.onGround !== false ||
           isInFluid(current.snapshot)
         ) {
           return current;
