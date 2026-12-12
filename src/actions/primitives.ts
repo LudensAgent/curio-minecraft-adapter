@@ -6514,7 +6514,7 @@ export async function executePillarStep(
       "headroom_blocked",
       isFluidHeadroom
         ? `headroom cell (${cellKey(headroom)}) is ${headroomName} (fluid overhead — seal it with block.place or move laterally before pillaring up)`
-        : `headroom cell (${cellKey(headroom)}) is blocked by ${headroomName ?? "unknown"}; mine it before pillaring up`
+        : `headroom cell (${cellKey(headroom)}) is blocked by ${headroomName ?? "unknown"} (block.pillar requires air at y+2)`
     );
   }
   for (const dx of [-0.305, 0.305]) {

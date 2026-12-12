@@ -2527,3 +2527,200 @@ test("excavate reports objective four-direction localProfile when missing suppor
     result.summary
   );
 });
+
+test("excavate classifies descending_stair behind stairs_up, front-loads undercut/sealed notices before exposed, and reports pillar headroom context", async (t) => {
+  await t.test("stairs_up stopped mid-flight reports behind=descending_stair instead of drop_or_cavern", async () => {
+    // Player at (0,55,2) after climbing stairs_up S from (0,53,0) -> (0,54,1) -> (0,55,2),
+    // with gravel ahead at (0,56,3) stopping the next S step.
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 55, z: 2.5 },
+      heldItem: { name: "stone_pickaxe", count: 1 },
+      slots: [{ name: "stone_pickaxe", count: 1, slot: 36 }],
+      blockAt: (x, y, z) => {
+        if (x !== 0) return "stone";
+        if (z === 2) return y >= 55 && y <= 57 ? "air" : "stone";
+        if (z === 1) return y >= 54 && y <= 56 ? "air" : "stone";
+        if (z === 0) return y >= 53 && y <= 55 ? "air" : "stone";
+        if (z === 3 && y === 56) return "gravel";
+        return "stone";
+      },
+    });
+    const result = await capabilities(body).excavate({
+      direction: "S",
+      mode: "stairs_up",
+      length: 4,
+      authorization: { edit: true, maxActions: 24 },
+      tool: { item: "stone_pickaxe", inventorySlot: 36 },
+    });
+    assert.equal(result.stopReason, "gravity_block", result.summary);
+    assert.equal(result.localProfile?.behind.direction, "N", result.summary);
+    assert.equal(result.localProfile?.behind.classification, "descending_stair", result.summary);
+    assert.match(result.summary, /behind=N\(descending_stair\)/, result.summary);
+  });
+
+  await t.test("stairs_up with floorBlock reversing over a descending staircase honors heading and front-loads sealed_passage_notice", async () => {
+    const world = new Map<string, string>();
+    const defaultBlock = (x: number, y: number, z: number): string => {
+      if (x !== 0) return "stone";
+      if (z === 2) return y >= 55 && y <= 57 ? "air" : "stone";
+      if (z === 1) return y >= 54 && y <= 56 ? "air" : "stone";
+      if (z === 0) return y >= 53 && y <= 55 ? "air" : "stone";
+      if (z === 1 && y === 58) return "iron_ore";
+      return "stone";
+    };
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 55, z: 2.5 },
+      heldItem: { name: "iron_pickaxe", count: 1 },
+      slots: [
+        { name: "iron_pickaxe", count: 1, slot: 36 },
+        { name: "cobblestone", count: 16, slot: 37 },
+      ],
+      blockAt: (x, y, z) => world.get(`${x},${y},${z}`) ?? defaultBlock(x, y, z),
+    });
+    const origMine = body.actions.mineCell;
+    body.actions.mineCell = async (req) => {
+      const receipt = await origMine(req);
+      if (receipt.status === "completed") {
+        world.set(`${req.position.x},${req.position.y},${req.position.z}`, "air");
+      }
+      return receipt;
+    };
+    const origPlace = body.actions.placeCell;
+    body.actions.placeCell = async (req) => {
+      const receipt = await origPlace(req);
+      if (receipt.status === "completed") {
+        world.set(`${req.position.x},${req.position.y},${req.position.z}`, req.item);
+      }
+      return receipt;
+    };
+    const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+    body.actions.walkWaypoints = async ({ waypoints }) => {
+      for (const wp of waypoints) body.setPosition(wp);
+      return { ...movementReceipt, actionType: "walk_waypoints" };
+    };
+    const result = await capabilities(body).excavate({
+      direction: "N",
+      mode: "stairs_up",
+      length: 1,
+      floorBlock: { item: "cobblestone", inventorySlot: 37 },
+      authorization: { edit: true, maxActions: 12 },
+      tool: { item: "iron_pickaxe", inventorySlot: 36 },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.match(result.summary, /sealed_passage_notice: placed floor support at \(0,55,1\) above an open descending staircase/, result.summary);
+    const sealedIdx = result.summary.indexOf("sealed_passage_notice:");
+    const profileIdx = result.summary.indexOf("localProfile:");
+    assert.ok(sealedIdx > 0 && sealedIdx < profileIdx, `sealed_passage_notice must precede localProfile: ${result.summary}`);
+  });
+
+  await t.test("undercut_notice precedes exposed=[...] and localProfile so summary truncation cannot drop it", async () => {
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 61, z: -3.5 },
+      heldItem: { name: "iron_pickaxe", count: 1 },
+      slots: [{ name: "iron_pickaxe", count: 1, slot: 36 }],
+      blockAt: (x, y, z) => {
+        if (x === 1 && y === 61 && z === -2) return "copper_ore";
+        if (x !== 0) return "stone";
+        const floor = z === -1 ? 62 : z === -2 ? 61 : z <= -3 ? 60 : 63;
+        if (y <= floor) return "stone";
+        return y <= floor + 3 ? "air" : "stone";
+      },
+    });
+    const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+    body.actions.walkWaypoints = async ({ waypoints }) => {
+      for (const wp of waypoints) body.setPosition(wp);
+      return { ...movementReceipt, actionType: "walk_waypoints" };
+    };
+    const result = await capabilities(body).excavate({
+      direction: "S",
+      mode: "tunnel",
+      length: 2,
+      authorization: { edit: true, maxActions: 12 },
+      tool: { item: "iron_pickaxe", inventorySlot: 36 },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    const undercutIdx = result.summary.indexOf("undercut_notice:");
+    const profileIdx = result.summary.indexOf("localProfile:");
+    assert.ok(undercutIdx > 0 && undercutIdx < profileIdx, `undercut_notice must precede localProfile: ${result.summary}`);
+    const exposedIdx = result.summary.indexOf("exposed=[");
+    if (exposedIdx >= 0) {
+      assert.ok(undercutIdx < exposedIdx, `undercut_notice must precede exposed=[...]: ${result.summary}`);
+    }
+  });
+
+  await t.test("pillar headroom_blocked reports overhead solid thickness and neutral 4-way localProfile without urging blind ceiling mining", async (t) => {
+    for (const tc of [
+      {
+        name: "continuous solid rock overhead reports overhead_solid>=4 and descending_stair in localProfile",
+        overheadAirAt: null as number | null,
+        expectOverhead: /overhead_solid>=4 blocks above \(0,55,2\)/,
+      },
+      {
+        name: "1-block ceiling with air above omits overhead_solid>= and still includes localProfile",
+        overheadAirAt: 58,
+        expectOverhead: null,
+      },
+    ]) {
+      await t.test(tc.name, async () => {
+        const body = createCapabilityBody({
+          position: { x: 0.5, y: 55, z: 2.5 },
+          slots: [{ slot: 36, name: "cobblestone", count: 8 }],
+          blockAt: (x, y, z) => {
+            if (x === 0 && z === 2 && tc.overheadAirAt !== null && y >= tc.overheadAirAt) return "air";
+            if (x !== 0) return "stone";
+            if (z === 2) return y === 55 || y === 56 ? "air" : "stone";
+            if (z === 1) return y >= 54 && y <= 56 ? "air" : "stone";
+            if (z === 0) return y >= 53 && y <= 55 ? "air" : "stone";
+            return "stone";
+          },
+        });
+        body.actions.pillarStep = async () => ({
+          actionId: "pillar-headroom",
+          actionType: "pillar_step",
+          status: "rejected",
+          acceptedAt: 1,
+          startedAt: 1,
+          returnedAt: 1,
+          sourceEpoch: 3,
+          environmentRevision: "capability-env:3:overworld",
+          worldIdentity: "ludens:world",
+          worldGeneration: "generation-1",
+          ownerId: "owner-1",
+          dimension: "overworld",
+          target: {},
+          inputs: {},
+          sdkOutcome: "not_invoked",
+          observedOutcome: "not_observed",
+          expectedEffects: [],
+          observedEffects: [],
+          effectsKnown: true,
+          attribution: "not_observed",
+          beforeCaptureId: null,
+          afterCaptureId: null,
+          sourceEventIds: [],
+          eventSequences: [],
+          evidenceRefs: [],
+          resourceChanges: [],
+          controlState: null,
+          diagnostics: [],
+          stopReason: "headroom_blocked",
+          summary: "headroom cell (0,57,2) is blocked by stone (block.pillar requires air at y+2)",
+        });
+        const res = await capabilities(body).pillar({
+          item: "cobblestone",
+          inventorySlot: 36,
+          steps: 2,
+          authorization: { edit: true, maxActions: 4 },
+        });
+        assert.equal(res.stopReason, "headroom_blocked", res.summary);
+        assert.doesNotMatch(res.summary, /mine it before pillaring up/i, res.summary);
+        assert.match(res.summary, /localProfile: N\(descending_stair\), E\(solid\), S\(solid\), W\(solid\)/, res.summary);
+        if (tc.expectOverhead !== null) {
+          assert.match(res.summary, tc.expectOverhead, res.summary);
+        } else {
+          assert.doesNotMatch(res.summary, /overhead_solid/, res.summary);
+        }
+      });
+    }
+  });
+});

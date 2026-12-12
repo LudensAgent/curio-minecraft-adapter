@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "block.excavate",
-    "version": "1.0.6",
+    "version": "1.0.7",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Excavate with held item ({item:\"empty\"}); pass floorBlock over air/water or support_missing. N(-z)/E(+x)/S(+z)/W(-x). Up to 32 steps: level tunnel clears (y, y+1) ahead; cardinal stairs_down (-1 Y/step) clears (y+1, y, y-1) ahead; cardinal stairs_up (+1 Y/step) clears y+2 overhead on step 1 and (y+1, y+2, y+3) ahead; shaft_down (-1 Y/step, direction optional) digs straight down beneath feet (for tree canopies, pillars, or vertical columns; stops on fluid, gravity blocks, stopOnBlocks, or >=4-block open drops once visible). stairs_down needs solid support beneath each step, as in an adjacent rock face; open air below a cliff edge or narrow bridge leaves the first step unsupported. Digging tunnel or stairs_down toward an existing ascending staircase removes its lower tread support. floorBlock bridges air/water. Non-matching swords cost 2 durability/block.",
+    "description": "Excavate with held item ({item:\"empty\"}); pass floorBlock over air/water or support_missing. N(-z)/E(+x)/S(+z)/W(-x). Up to 32 steps: level tunnel clears (y, y+1) ahead; cardinal stairs_down (-1 Y/step) clears (y+1, y, y-1) ahead; cardinal stairs_up (+1 Y/step) clears y+2 overhead on step 1 and (y+1, y+2, y+3) ahead; shaft_down (-1 Y/step, direction optional) digs straight down beneath feet (for tree canopies, pillars, or vertical columns; stops on fluid, gravity blocks, stopOnBlocks, or >=4-block open drops once visible). stairs_down needs solid support beneath each step, as in an adjacent rock face; open air below a cliff edge or narrow bridge leaves the first step unsupported. Digging tunnel or stairs_down toward an existing ascending staircase removes its lower tread support; running stairs_up with floorBlock directly back over a descending staircase places blocks across the lower stairwell headroom (shifting laterally out of the same 1-block plane avoids overlapping the prior flight). floorBlock bridges air/water. Non-matching swords cost 2 durability/block.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.block.excavate.input",
       "version": "1"

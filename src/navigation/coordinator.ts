@@ -353,6 +353,27 @@ function isHighSignalEditDiagnostic(diagnostic: string): boolean {
   );
 }
 
+/** Caller-recoverable tool omission refusal (not a blocked corridor geometry). */
+function isCallerToolRefusalDiagnostic(diagnostic: string | null): boolean {
+  return (
+    diagnostic !== null &&
+    diagnostic.startsWith("refused to mine ") &&
+    diagnostic.includes("pass editAuthorization.tool:")
+  );
+}
+
+/** Concrete per-boundary refusal that takes precedence over heuristic terrain probes. */
+function isSpecificEditRefusalDiagnostic(diagnostic: string | null): boolean {
+  return (
+    diagnostic !== null &&
+    (diagnostic.startsWith("refused to mine ") ||
+      diagnostic.startsWith("2-block vertical step ") ||
+      diagnostic.startsWith("no authorized bridgeItems ") ||
+      diagnostic.startsWith("descent_tread_protection:") ||
+      diagnostic.startsWith("self_support_protection:"))
+  );
+}
+
 function truncateDetail(detail: string): string {
   return detail.length <= MAX_STOP_DETAIL_CHARS
     ? detail
@@ -1098,6 +1119,10 @@ interface RunState {
   relaySource: "corridor" | "shaft" | null;
   /** A proactive or reactive relay resolution was already tried in this run. */
   relayAttempted: boolean;
+  /** Pre-warm check for complete measured corridors before walking a partial prefix already ran. */
+  prefixCorridorPrewarmChecked: boolean;
+  /** Caller-recoverable tool refusal encountered on a corridor relay, cleared on forward progress. */
+  preservedRelayToolRefusal: string | null;
   /**
    * A stalled corridor relay plan was already reported and replanned once after
    * `route_oscillation`; a second oscillation stops instead of replanning.
@@ -5122,6 +5147,8 @@ export function createMinecraftNavigation(
       relayBucketKeys: null,
       relaySource: null,
       relayAttempted: false,
+      prefixCorridorPrewarmChecked: false,
+      preservedRelayToolRefusal: null,
       corridorOscillationReplanned: false,
       corridorBlockedReplans: 0,
       editAssistActive: false,
@@ -6368,14 +6395,14 @@ export function createMinecraftNavigation(
         // leaves >MAX_NO_PATH_PREFIX_REMAINING_DISTANCE to the final target
         // (e.g., walking 80 steps into a dead-end branch while detour/escape
         // sections off the straight line were still cold), check whether a
-        // measured corridor exists and pre-warm its sections. If pre-warming
-        // unlocks a complete FOUND voxel route, take that directly; otherwise
-        // prefer the measured corridor over an unverified partial prefix.
+        // complete measured corridor exists and pre-warm its sections. This
+        // also runs under `allowFrontier: true` so a known shaft/corridor beats
+        // wandering into a dead-end frontier prefix.
         if (
           intent.kind === "travel" &&
           shaftWaypoint === undefined &&
-          intent.arrival.allowFrontier !== true &&
           !state.relayAttempted &&
+          !state.prefixCorridorPrewarmChecked &&
           state.shaftWaypoints === null &&
           executableTransitions.length > 0 &&
           (search.status === "INSUFFICIENT_EVIDENCE" ||
@@ -6386,7 +6413,7 @@ export function createMinecraftNavigation(
           exhaustedSearchField(state.limits, state.used) === null &&
           scheduleRemaining(state) > 0
         ) {
-          state.relayAttempted = true;
+          state.prefixCorridorPrewarmChecked = true;
           const corridorPlan = await prepareAndResolveCorridorRelayPlan(
             state,
             feet,
@@ -6394,6 +6421,9 @@ export function createMinecraftNavigation(
             false,
             signal
           );
+          if (corridorPlan !== null || intent.arrival.allowFrontier !== true) {
+            state.relayAttempted = true;
+          }
           if (corridorPlan !== null) {
             let unlockedFound: MinecraftRouteSearchResult | null = null;
             if (
@@ -6646,13 +6676,21 @@ export function createMinecraftNavigation(
               )) {
                 unreachableShaftWaypoints = 0;
                 state.lastStopDetail = null;
+                state.preservedRelayToolRefusal = null;
                 continue;
+              }
+              const relayEditDiagnostic = state.lastEditDiagnostic;
+              const relayBlockedByToolOmission = isCallerToolRefusalDiagnostic(relayEditDiagnostic);
+              if (relayBlockedByToolOmission && relayEditDiagnostic !== null) {
+                state.preservedRelayToolRefusal ??= relayEditDiagnostic;
               }
               // A refused or inapplicable edit must not leak its diagnostic
               // into the later stop reason for a different destination.
               state.lastEditDiagnostic = null;
-            }
-            if (state.relaySource === "corridor") {
+              if (state.relaySource === "corridor" && !relayBlockedByToolOmission) {
+                reportCorridorBlockedSegment(state, shaftWaypoint, search);
+              }
+            } else if (state.relaySource === "corridor") {
               reportCorridorBlockedSegment(state, shaftWaypoint, search);
             }
             const relayLabel = state.relaySource === "corridor"
@@ -6942,6 +6980,13 @@ export function createMinecraftNavigation(
           if (executableTransitions.length === 0) {
             if (
               intent.kind === "travel" &&
+              state.preservedRelayToolRefusal !== null &&
+              !isSpecificEditRefusalDiagnostic(state.lastEditDiagnostic)
+            ) {
+              state.lastEditDiagnostic = state.preservedRelayToolRefusal;
+            }
+            if (
+              intent.kind === "travel" &&
               state.lastEditDiagnostic?.startsWith("solid_terrain_ahead:")
             ) {
               throw new NavigationStop("NO_PATH", "solid_terrain_ahead");
@@ -7000,8 +7045,9 @@ export function createMinecraftNavigation(
             }
             if (intent.kind === "travel" && intent.arrival.allowFrontier === true &&
                 !state.displacementUnknown && search.status !== "INVALIDATED" &&
+                state.segments.length > 0 &&
                 (failure.status === "NO_PATH" ||
-                  (failure.status === "BUDGET_EXHAUSTED" && state.segments.length > 0) ||
+                  failure.status === "BUDGET_EXHAUSTED" ||
                   failure.status === "BLOCKED" ||
                   failure.status === "INSUFFICIENT_EVIDENCE")) {
               assertDispatchAllowed(state, signal);
@@ -7019,6 +7065,7 @@ export function createMinecraftNavigation(
         }
         if (shaftWaypoint !== undefined) unreachableShaftWaypoints = 0;
         state.lastEditDiagnostic = null;
+        state.preservedRelayToolRefusal = null;
         state.route = { transitions: executableTransitions, nextIndex: 0 };
         state.routeIsComplete = !searchReturnedPrefix;
         state.prefixTransitions = executableTransitions;
@@ -8475,6 +8522,7 @@ export function createMinecraftNavigation(
       }
       if (outcome.applied) {
         state.lastEditDiagnostic = null;
+        state.preservedRelayToolRefusal = null;
         if (
           landingFeetSolid &&
           outcome.actions.some(
@@ -8495,11 +8543,23 @@ export function createMinecraftNavigation(
         );
         state.previousStepDy = nextPreviousStepDy(state.previousStepDy, editStepDy);
       } else if (outcome.diagnostic !== null) {
+        if (isCallerToolRefusalDiagnostic(outcome.diagnostic)) {
+          // Do not blacklist a real passable boundary across relay/fallback
+          // passes when the only refusal was caller tool omission; otherwise a
+          // later fallback drops the boundary and probes synthetic solid rock.
+          state.triedEditKeys.delete(key);
+        }
         state.diagnostics.push(outcome.diagnostic);
         const isActionFailure = outcome.actions.length > 0;
+        const replacesTerrainProbe =
+          !hasActionFailure &&
+          isSpecificEditRefusalDiagnostic(outcome.diagnostic) &&
+          (state.lastEditDiagnostic?.startsWith("solid_terrain_ahead:") === true ||
+            state.lastEditDiagnostic?.startsWith("open_water_ahead:") === true);
         if (
           state.lastEditDiagnostic === null ||
           (isActionFailure && !hasActionFailure) ||
+          replacesTerrainProbe ||
           (!hasActionFailure &&
             !isHighSignalEditDiagnostic(state.lastEditDiagnostic) &&
             isHighSignalEditDiagnostic(outcome.diagnostic))

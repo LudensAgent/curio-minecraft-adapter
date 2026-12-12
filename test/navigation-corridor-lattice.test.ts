@@ -1828,90 +1828,137 @@ test("resolveCorridorRelayPlan rejects regressive and dead-end truncated corrido
   }
 });
 
-test("frontier_arrived preserves edit_assist refusal detail when authorized digging could not run", async (t) => {
-  const world = new Map<string, string>();
-  for (let x = 44; x <= 48; x += 1) {
-    for (let z = -85; z <= -83; z += 1) {
-      for (let y = -2; y <= 3; y += 1) {
-        world.set(`${x},${y},${z}`, "stone");
+test("allowFrontier preserves edit_assist refusal detail and requires >=1 segment to report frontier_arrived", async (t) => {
+  const cases = [
+    {
+      name: "advancing 1 segment to the blocked frontier completes as frontier_arrived with edit_assist detail",
+      start: point(44.5, -1, -83.5),
+      advanceOneStepFirst: true,
+      expectStatus: "ARRIVED" as const,
+      expectStopReason: "frontier_arrived",
+    },
+    {
+      name: "0 segments moved immediately blocked at start returns NO_PATH instead of false frontier_arrived",
+      start: point(45.5, -1, -83.5),
+      advanceOneStepFirst: false,
+      expectStatus: "NO_PATH" as const,
+      expectStopReason: "no_path_geometry",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.name, async (t) => {
+      const world = new Map<string, string>();
+      for (let x = 44; x <= 48; x += 1) {
+        for (let z = -85; z <= -83; z += 1) {
+          for (let y = -2; y <= 3; y += 1) {
+            world.set(`${x},${y},${z}`, "stone");
+          }
+        }
       }
-    }
-  }
-  // Carve the 1-wide staircase along z=-84 with a 2-block cobblestone plug at (45..46,1,-84).
-  for (const [x, y] of [
-    [44, -1], [44, 0],
-    [45, -1], [45, 0],
-    [46, 0],
-    [47, 2], [47, 3],
-    [48, 2], [48, 3],
-  ] as const) {
-    world.set(`${x},${y},-84`, "air");
-  }
-  world.set("45,1,-84", "cobblestone");
-  world.set("46,1,-84", "cobblestone");
-  world.set("47,1,-84", "cobblestone");
+      // Carve the 1-wide staircase along z=-84 with a 2-block cobblestone plug at (45..46,1,-84).
+      for (const [x, y] of [
+        [44, -1], [44, 0],
+        [45, -1], [45, 0],
+        [46, 0],
+        [47, 2], [47, 3],
+        [48, 2], [48, 3],
+      ] as const) {
+        world.set(`${x},${y},-84`, "air");
+      }
+      world.set("45,1,-84", "cobblestone");
+      world.set("46,1,-84", "cobblestone");
+      world.set("47,1,-84", "cobblestone");
 
-  const blockAt = (x: number, y: number, z: number): string => world.get(`${x},${y},${z}`) ?? "air";
-  const start = point(45.5, -1, -83.5);
-  const live = createCapabilityBody({
-    position: start,
-    slots: [{ slot: 36, name: "cobblestone", count: 32 }],
-    blockAt,
-  });
-  const walker = createFakeBody({
-    position: start,
-    solid: (x, y, z) => {
-      const block = blockAt(x, y, z);
-      return !AIR_BLOCKS.has(block) && !FLUID_BLOCKS.has(block);
-    },
-  });
-  const body: MinecraftNavigationBody = {
-    ...walker,
-    readBlocks: live.readBlocks,
-    actions: {
-      ...walker.actions,
-      mineCell: live.actions.mineCell,
-    },
-    captureSnapshot(request) {
-      const snapshot = walker.captureSnapshot(request);
-      const inventory = live.captureSnapshot().observations.filter((fact) => fact.key.startsWith("inventory."));
-      return { ...snapshot, observations: [...snapshot.observations, ...inventory] };
-    },
-  };
-
-  const { navigation } = await createCorridorNavigation(t, {
-    body,
-    search(request) {
-      return resultFor(request, {
-        status: "NO_PATH_IN_MEMORY",
-        transitions: [],
-        points: [request.body.feet],
-        boundaries: [
-          {
-            status: "BLOCKED",
-            from: point(45, -1, -84),
-            to: point(46, 0, -84),
-            reason: "BLOCKED: collision with cobblestone at (45, 1, -84) on step ((45,-1,-84)->(46,0,-84))",
-          },
-        ],
-        reason: "no_path_geometry",
+      const blockAt = (x: number, y: number, z: number): string => world.get(`${x},${y},${z}`) ?? "air";
+      const live = createCapabilityBody({
+        position: row.start,
+        slots: [{ slot: 36, name: "cobblestone", count: 32 }],
+        blockAt,
       });
-    },
-  });
+      const walker = createFakeBody({
+        position: row.start,
+        solid: (x, y, z) => {
+          const block = blockAt(x, y, z);
+          return !AIR_BLOCKS.has(block) && !FLUID_BLOCKS.has(block);
+        },
+      });
+      const body: MinecraftNavigationBody = {
+        ...walker,
+        readBlocks: live.readBlocks,
+        actions: {
+          ...walker.actions,
+          mineCell: live.actions.mineCell,
+        },
+        captureSnapshot(request) {
+          const snapshot = walker.captureSnapshot(request);
+          const inventory = live.captureSnapshot().observations.filter((fact) => fact.key.startsWith("inventory."));
+          return { ...snapshot, observations: [...snapshot.observations, ...inventory] };
+        },
+      };
 
-  const result = await navigation.travelTo({
-    delegationId: "frontier-edit-diagnostic",
-    target: { kind: "feet", position: point(4, 69, -14) },
-    arrival: { kind: "near", radius: 4, allowFrontier: true },
-    allowedModes: ["walk", "step", "drop", "jump"],
-    editAuthorization: { dig: true, maxEdits: 8 },
-    budget: { maxSearchRuns: 4, maxSegments: 4 },
-  });
+      let calls = 0;
+      const { navigation } = await createCorridorNavigation(t, {
+        body,
+        search(request) {
+          calls += 1;
+          if (row.advanceOneStepFirst && calls === 1) {
+            const next = point(45.5, -1, -83.5);
+            return resultFor(request, {
+              status: "NO_PATH_IN_MEMORY",
+              transitions: [],
+              points: [request.body.feet],
+              boundaries: [
+                {
+                  status: "BLOCKED",
+                  from: point(45, -1, -84),
+                  to: point(46, 0, -84),
+                  reason: "BLOCKED: collision with cobblestone at (45, 1, -84) on step ((45,-1,-84)->(46,0,-84))",
+                },
+              ],
+              prefix: {
+                points: [request.body.feet, next],
+                transitions: [{ kind: "walk", from: request.body.feet, to: next, cost: 1, hazards: [] }],
+                endpoint: next,
+                distanceToTarget: 107.15,
+                atTarget: false,
+                atStart: false,
+              },
+              reason: "no_path_geometry",
+            });
+          }
+          return resultFor(request, {
+            status: "NO_PATH_IN_MEMORY",
+            transitions: [],
+            points: [request.body.feet],
+            boundaries: [
+              {
+                status: "BLOCKED",
+                from: point(45, -1, -84),
+                to: point(46, 0, -84),
+                reason: "BLOCKED: collision with cobblestone at (45, 1, -84) on step ((45,-1,-84)->(46,0,-84))",
+              },
+            ],
+            reason: "no_path_geometry",
+          });
+        },
+      });
 
-  assert.equal(result.status, "ARRIVED", result.summary);
-  assert.equal(result.stopReason, "frontier_arrived", result.summary);
-  assert.match(result.summary, /collision with cobblestone at \(45, 1, -84\)/, result.summary);
-  assert.match(result.summary, /edit_assist: refused to mine cobblestone/, result.summary);
+      const result = await navigation.travelTo({
+        delegationId: `frontier-edit-diagnostic-${row.advanceOneStepFirst ? "moved" : "stuck"}`,
+        target: { kind: "feet", position: point(4, 69, -14) },
+        arrival: { kind: "near", radius: 4, allowFrontier: true },
+        allowedModes: ["walk", "step", "drop", "jump"],
+        editAuthorization: { dig: true, maxEdits: 8 },
+        budget: { maxSearchRuns: 4, maxSegments: 4 },
+      });
+
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectStopReason, result.summary);
+      assert.match(result.summary, /collision with cobblestone at \(45, 1, -84\)/, result.summary);
+      assert.match(result.summary, /edit_assist: refused to mine cobblestone/, result.summary);
+    });
+  }
 });
 
 test("travel_to summary surfaces oneWayDrops only when executed segments include drops >= 2 blocks", async (t) => {
@@ -2807,4 +2854,196 @@ test("route_oscillation catches medium-distance round-trips (>12 trace points) a
     assert.equal(result.stopReason, "route_oscillation", `${result.summary} diag=${JSON.stringify(result.diagnostics)}`);
     assert.equal(result.segments.length, 4, result.summary);
   });
+});
+
+test("corridor relay tool refusal preserves exact refusal without cooling corridor or misreporting solid_terrain_ahead, and allowFrontier pre-warms complete corridors", async (t) => {
+  await t.test("tool omission on 1-block corridor relay obstruction preserves tool refusal and keeps corridor uncooled", async (t) => {
+    const world = new Map<string, string>();
+    for (let x = 136; x <= 148; x += 1) {
+      for (let z = 86; z <= 90; z += 1) {
+        for (let y = 14; y <= 23; y += 1) {
+          world.set(`${x},${y},${z}`, "stone");
+        }
+      }
+    }
+    // Lower shaft up to (142,16,88) with single headroom cobblestone at (143,18,88)
+    // blocking step ((142,16,88)->(143,17,88)), while straight-line (-1,+1,-1) toward
+    // the surface target (90,72,56) is continuous solid rock.
+    for (const [x, y] of [
+      [142, 16], [142, 17], [142, 18],
+      [143, 17],
+      [144, 18], [144, 19],
+    ] as const) {
+      world.set(`${x},${y},88`, "air");
+    }
+    world.set("143,18,88", "cobblestone");
+
+    const blockAt = (x: number, y: number, z: number): string => world.get(`${x},${y},${z}`) ?? "stone";
+    const start = point(142.5, 16, 88.5);
+    const live = createCapabilityBody({
+      position: start,
+      heldItem: { name: "torch", count: 8 },
+      slots: [
+        { slot: 36, name: "torch", count: 8 },
+        { slot: 37, name: "cobblestone", count: 64 },
+      ],
+      blockAt,
+    });
+    const walker = createFakeBody({
+      position: start,
+      solid: (x, y, z) => {
+        const block = blockAt(x, y, z);
+        return !AIR_BLOCKS.has(block) && !FLUID_BLOCKS.has(block);
+      },
+    });
+    const body: MinecraftNavigationBody = {
+      ...walker,
+      readBlocks: live.readBlocks,
+      actions: {
+        ...walker.actions,
+        mineCell: live.actions.mineCell,
+      },
+      captureSnapshot(request) {
+        const snapshot = walker.captureSnapshot(request);
+        const extras = live
+          .captureSnapshot()
+          .observations.filter((fact) => fact.key.startsWith("inventory.") || fact.key === "self.held_item");
+        return { ...snapshot, observations: [...snapshot.observations, ...extras] };
+      },
+    };
+
+    const { harness, navigation } = await createCorridorNavigation(t, {
+      body,
+      search(request) {
+        return resultFor(request, {
+          status: "NO_PATH_IN_MEMORY",
+          transitions: [],
+          points: [request.body.feet],
+          boundaries: [
+            {
+              status: "BLOCKED",
+              from: point(142, 16, 88),
+              to: point(143, 17, 88),
+              reason: "BLOCKED: collision with cobblestone at (143, 18, 88) on step ((142,16,88)->(143,17,88))",
+            },
+          ],
+          reason: "no_path_geometry",
+        });
+      },
+    });
+
+    // Seed a complete measured corridor from (142,16,88) up to (90,72,56).
+    const shaft: MinecraftNavigationVec3[] = [
+      point(142, 16, 88),
+      point(144, 18, 88),
+      point(142, 20, 88),
+    ];
+    for (let i = 1; i <= 52; i += 1) {
+      shaft.push(point(142 - i, 20 + i, Math.round(88 - (32 * i) / 52)));
+    }
+    seedCorridor(harness.memory, shaft, "old-shaft");
+
+    const beforePlan = harness.memory.resolveCorridorRelays({
+      dim: NAVIGATION_DIM,
+      from: start,
+      to: point(90, 72, 56),
+      allowFluid: false,
+    });
+    assert.ok(beforePlan !== null && beforePlan.waypoints.length >= 2, "seeded old shaft must resolve");
+
+    const result = await navigation.travelTo({
+      delegationId: "relay-tool-omission-no-false-solid-rock",
+      target: { kind: "feet", position: point(90, 72, 56) },
+      arrival: { kind: "near", radius: 3, allowFrontier: true },
+      allowedModes: ["walk", "step", "drop", "jump"],
+      editAuthorization: { dig: true, place: true, placeItem: "cobblestone", maxEdits: 32 },
+      budget: { maxSearchRuns: 8, maxSegments: 4 },
+    });
+
+    assert.equal(result.status, "NO_PATH", result.summary);
+    assert.notEqual(result.stopReason, "solid_terrain_ahead", result.summary);
+    assert.match(result.summary, /refused to mine cobblestone at \(143,18,88\) with torch/, result.summary);
+    assert.match(result.summary, /pass editAuthorization\.tool:/, result.summary);
+
+    const afterPlan = harness.memory.resolveCorridorRelays({
+      dim: NAVIGATION_DIM,
+      from: start,
+      to: point(90, 72, 56),
+      allowFluid: false,
+    });
+    assert.ok(
+      afterPlan !== null && afterPlan.bucketKeys.length === beforePlan.bucketKeys.length,
+      `healthy corridor must not be cooled by caller tool omission: before=${beforePlan.bucketKeys.length} after=${afterPlan?.bucketKeys.length ?? "null"}`
+    );
+  });
+
+  for (const allowFrontier of [false, true] as const) {
+    await t.test(`allowFrontier=${allowFrontier} pre-warms complete measured corridor before marching down a dead-end partial prefix`, async (t) => {
+      const start = point(0, 10, 0);
+      const target = point(0, 30, -20);
+      const deadEnd = point(0, 10, -8);
+      const corridor: MinecraftNavigationVec3[] = [];
+      for (let x = 0; x <= 10; x += 1) corridor.push(point(x, 10, 0));
+      for (let step = 1; step <= 20; step += 1) corridor.push(point(10, 10 + step, -step));
+      for (let x = 9; x >= 0; x -= 1) corridor.push(point(x, 30, -20));
+
+      const body = createFakeBody({ position: start, solid: (_x, y) => y <= 9 || y === 29 });
+      let sawRelayTarget = false;
+      const { harness, navigation } = await createCorridorNavigation(t, {
+        body,
+        search(request) {
+          if (Math.abs(request.target.x - target.x) < 1 && Math.abs(request.target.y - target.y) < 1) {
+            const prefixSteps = stepRoute(request.body.feet, deadEnd);
+            return resultFor(request, {
+              status: "INSUFFICIENT_EVIDENCE",
+              transitions: [],
+              points: [request.body.feet],
+              boundaries: [
+                {
+                  status: "UNKNOWN",
+                  from: deadEnd,
+                  to: point(0, 10, -9),
+                  reason: "unobserved frontier cell",
+                },
+              ],
+              prefix: {
+                points: [request.body.feet, ...prefixSteps.map((s) => s.to)],
+                transitions: prefixSteps,
+                endpoint: deadEnd,
+                distanceToTarget: 23.32,
+                atTarget: false,
+                atStart: false,
+              },
+              reason: "unobserved_frontier",
+            });
+          }
+          sawRelayTarget = true;
+          return resultFor(request, {
+            status: "FOUND",
+            transitions: stepRoute(request.body.feet, request.target),
+            points: [request.body.feet, request.target],
+          });
+        },
+      });
+      seedCorridor(harness.memory, corridor, "complete-return-shaft");
+      const seededPlan = harness.memory.resolveCorridorRelays({
+        dim: NAVIGATION_DIM,
+        from: start,
+        to: target,
+        allowFluid: false,
+      });
+      assert.ok(seededPlan !== null && seededPlan.waypoints.length >= 2, "seeded return shaft must resolve");
+
+      const result = await navigation.travelTo({
+        delegationId: `prefix-prewarm-allowFrontier-${allowFrontier}`,
+        target: { kind: "feet", position: target },
+        arrival: { kind: "near", radius: 2, ...(allowFrontier ? { allowFrontier: true } : {}) },
+        allowedModes: ["walk", "step", "drop"],
+        budget: { maxSearchRuns: 10, maxSegments: 4 },
+      });
+
+      assert.equal(sawRelayTarget, true, `expected complete corridor to preempt dead-end prefix; diag=${JSON.stringify(result.diagnostics)}`);
+      assert.match(result.diagnostics.join("\n"), /preferred measured corridor over unverified INSUFFICIENT_EVIDENCE partial prefix/);
+    });
+  }
 });

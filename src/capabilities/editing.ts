@@ -195,6 +195,11 @@ function buildExcavateLocalProfile(
     readonly floor: MinecraftBlockPosition;
     readonly nextBody: MinecraftBlockPosition;
     readonly nextHead: MinecraftBlockPosition;
+    readonly lowerFloor: MinecraftBlockPosition;
+    readonly nextDownHead: MinecraftBlockPosition;
+    readonly nextDownUpper: MinecraftBlockPosition;
+    readonly nextDownFeet: MinecraftBlockPosition;
+    readonly nextDownFloor: MinecraftBlockPosition;
   };
   const probeFor = (dx: number, dz: number): Probe => ({
     body: { x: origin.x + dx, y: origin.y, z: origin.z + dz },
@@ -202,6 +207,11 @@ function buildExcavateLocalProfile(
     floor: { x: origin.x + dx, y: origin.y - 1, z: origin.z + dz },
     nextBody: { x: origin.x + dx * 2, y: origin.y + 1, z: origin.z + dz * 2 },
     nextHead: { x: origin.x + dx * 2, y: origin.y + 2, z: origin.z + dz * 2 },
+    lowerFloor: { x: origin.x + dx, y: origin.y - 2, z: origin.z + dz },
+    nextDownHead: { x: origin.x + dx * 2, y: origin.y, z: origin.z + dz * 2 },
+    nextDownUpper: { x: origin.x + dx * 2, y: origin.y - 1, z: origin.z + dz * 2 },
+    nextDownFeet: { x: origin.x + dx * 2, y: origin.y - 2, z: origin.z + dz * 2 },
+    nextDownFloor: { x: origin.x + dx * 2, y: origin.y - 3, z: origin.z + dz * 2 },
   });
   const probes: ReadonlyArray<{
     readonly key: "ahead" | "behind" | "left" | "right";
@@ -213,18 +223,50 @@ function buildExcavateLocalProfile(
     { key: "left", label: compassLabelOf(sz, -sx), probe: probeFor(sz, -sx) },
     { key: "right", label: compassLabelOf(-sz, sx), probe: probeFor(-sz, sx) },
   ];
-  const uniqueCells = new Map<string, MinecraftBlockPosition>();
+  const baseCells = new Map<string, MinecraftBlockPosition>();
   for (const { probe } of probes) {
     for (const cell of [probe.body, probe.head, probe.floor, probe.nextBody, probe.nextHead]) {
-      uniqueCells.set(`${cell.x},${cell.y},${cell.z}`, cell);
+      baseCells.set(`${cell.x},${cell.y},${cell.z}`, cell);
     }
   }
-  const factsByKey = new Map(
-    readBlocks([...uniqueCells.values()]).facts.map(fact => [
+  const factsByKey = new Map<string, MinecraftBlockReadFact>(
+    readBlocks([...baseCells.values()]).facts.map(fact => [
       `${fact.position.x},${fact.position.y},${fact.position.z}`,
       fact,
-    ] as const)
+    ])
   );
+  // Second bounded read (<=20 cells, always <=MAX_BLOCK_READS=32): only probe
+  // descending-stair contour cells for directions whose body/head/floor are open air.
+  const descendingCells = new Map<string, MinecraftBlockPosition>();
+  for (const { probe } of probes) {
+    const body = factsByKey.get(`${probe.body.x},${probe.body.y},${probe.body.z}`);
+    const head = factsByKey.get(`${probe.head.x},${probe.head.y},${probe.head.z}`);
+    const floor = factsByKey.get(`${probe.floor.x},${probe.floor.y},${probe.floor.z}`);
+    if (
+      body !== undefined && body.status === "observed" && body.block !== null && isPassableBlock(body) &&
+      head !== undefined && head.status === "observed" && head.block !== null && isPassableBlock(head) &&
+      floor !== undefined && floor.status === "observed" && floor.block !== null &&
+      AIR_BLOCKS.has(stripBlockNamespace(floor.block))
+    ) {
+      for (const cell of [
+        probe.lowerFloor,
+        probe.nextDownHead,
+        probe.nextDownUpper,
+        probe.nextDownFeet,
+        probe.nextDownFloor,
+      ]) {
+        const cellKey = `${cell.x},${cell.y},${cell.z}`;
+        if (!factsByKey.has(cellKey)) {
+          descendingCells.set(cellKey, cell);
+        }
+      }
+    }
+  }
+  if (descendingCells.size > 0) {
+    for (const fact of readBlocks([...descendingCells.values()]).facts) {
+      factsByKey.set(`${fact.position.x},${fact.position.y},${fact.position.z}`, fact);
+    }
+  }
   const classify = (probe: Probe): MinecraftExcavateLocalClassification => {
     const body = factsByKey.get(`${probe.body.x},${probe.body.y},${probe.body.z}`);
     if (body === undefined || body.status !== "observed" || body.block === null) return "unloaded";
@@ -245,8 +287,25 @@ function buildExcavateLocalProfile(
     if (!isPassableBlock(head)) return "solid";
     const floor = factsByKey.get(`${probe.floor.x},${probe.floor.y},${probe.floor.z}`);
     if (floor === undefined || floor.status !== "observed" || floor.block === null) return "unloaded";
-    if (FLUID_BLOCKS.has(stripBlockNamespace(floor.block))) return "liquid";
-    return isSupportBlock(floor) ? "open_air" : "drop_or_cavern";
+    const floorName = stripBlockNamespace(floor.block);
+    if (FLUID_BLOCKS.has(floorName)) return "liquid";
+    if (isSupportBlock(floor)) return "open_air";
+    if (AIR_BLOCKS.has(floorName)) {
+      const lowerFloor = factsByKey.get(`${probe.lowerFloor.x},${probe.lowerFloor.y},${probe.lowerFloor.z}`);
+      const nextDownHead = factsByKey.get(`${probe.nextDownHead.x},${probe.nextDownHead.y},${probe.nextDownHead.z}`);
+      const nextDownUpper = factsByKey.get(`${probe.nextDownUpper.x},${probe.nextDownUpper.y},${probe.nextDownUpper.z}`);
+      const nextDownFeet = factsByKey.get(`${probe.nextDownFeet.x},${probe.nextDownFeet.y},${probe.nextDownFeet.z}`);
+      const nextDownFloor = factsByKey.get(`${probe.nextDownFloor.x},${probe.nextDownFloor.y},${probe.nextDownFloor.z}`);
+      const descendingContour =
+        lowerFloor !== undefined && lowerFloor.status === "observed" && isSupportBlock(lowerFloor) &&
+        nextDownHead !== undefined && nextDownHead.status === "observed" && isPassableBlock(nextDownHead) &&
+        nextDownUpper !== undefined && nextDownUpper.status === "observed" && isPassableBlock(nextDownUpper) &&
+        nextDownFeet !== undefined && nextDownFeet.status === "observed" && nextDownFeet.block !== null &&
+        AIR_BLOCKS.has(stripBlockNamespace(nextDownFeet.block)) &&
+        nextDownFloor !== undefined && nextDownFloor.status === "observed" && isSupportBlock(nextDownFloor);
+      if (descendingContour) return "descending_stair";
+    }
+    return "drop_or_cavern";
   };
   const entry = (probe: Probe, label: string): MinecraftExcavateDirectionProfile =>
     Object.freeze({ direction: label, classification: classify(probe) });
@@ -263,6 +322,17 @@ function formatLocalProfile(profile: MinecraftExcavateLocalProfile): string {
   const part = (entry: MinecraftExcavateDirectionProfile): string =>
     `${entry.direction}(${entry.classification})`;
   return `ahead=${part(profile.ahead)}, behind=${part(profile.behind)}, left=${part(profile.left)}, right=${part(profile.right)}`;
+}
+
+function formatCardinalLocalProfile(profile: MinecraftExcavateLocalProfile): string {
+  const byDir = new Map(
+    [profile.ahead, profile.behind, profile.left, profile.right].map(
+      (entry) => [entry.direction, entry.classification] as const
+    )
+  );
+  return (["N", "E", "S", "W"] as const)
+    .map((dir) => `${dir}(${byDir.get(dir) ?? "unloaded"})`)
+    .join(", ");
 }
 
 /** Blocks that yield no drop and take >7s/block without a pickaxe. */
@@ -620,6 +690,7 @@ export async function excavate(
   let displacedTool: (Record<string, unknown> & { name: string }) | undefined;
   let mainInventoryToolMoved = false;
   let undercutStairTread: MinecraftBlockPosition | null = null;
+  let sealedStairPassage: MinecraftBlockPosition | null = null;
   const visitedExcavateCells = new Set<string>();
   let overTierWearCount = 0;
   let overTierBlocksCount = 0;
@@ -664,6 +735,26 @@ export async function excavate(
   ): MinecraftExcavateResult {
     const exposedList = [...exposedByKey.values()];
     let fullSummary = summary;
+    if (
+      undercutStairTread !== null &&
+      cells.some(
+        (c) =>
+          c.x === undercutStairTread!.x &&
+          c.y === undercutStairTread!.y &&
+          c.z === undercutStairTread!.z
+      )
+    ) {
+      fullSummary =
+        `${fullSummary}; undercut_notice: mined stair tread support at ` +
+        `(${undercutStairTread.x},${undercutStairTread.y},${undercutStairTread.z}) ` +
+        `beneath an open ascending passage`;
+    }
+    if (sealedStairPassage !== null) {
+      fullSummary =
+        `${fullSummary}; sealed_passage_notice: placed floor support at ` +
+        `(${sealedStairPassage.x},${sealedStairPassage.y},${sealedStairPassage.z}) ` +
+        `above an open descending staircase, reducing lower headroom to 1 block`;
+    }
     if (exposedList.length > 0 && !summary.includes("exposed=[")) {
       const refFeet = after === null ? null : feetOf(after);
       const sorted =
@@ -684,22 +775,28 @@ export async function excavate(
         .slice(0, 6)
         .map((entry) => formatExposedBlock(entry, refFeet))
         .join(", ");
-      fullSummary = `${summary}; exposed=[${shown}]`;
+      fullSummary = `${fullSummary}; exposed=[${shown}]`;
     }
     // Objective four-direction geometry, read once after excavation finishes
-    // or stops so the caller observes adjacent passages and ascending stairs.
-    const localProfile = status === "completed" || status === "blocked" || status === "partial"
-      ? (() => {
-          const profileFeet = after === null ? null : feetOf(after);
-          return profileFeet === null
-            ? undefined
-            : buildExcavateLocalProfile(
-                (cells) => deps.body.readBlocks(cells),
-                profileFeet,
-                request.direction ?? "N"
-              );
-        })()
-      : undefined;
+    // or stops so the caller observes adjacent passages and ascending/descending stairs.
+    const localProfile =
+      status === "completed" ||
+      status === "blocked" ||
+      status === "partial" ||
+      (status === "rejected" &&
+        stopReason !== "edit_authorization_required" &&
+        stopReason !== "invalid_input")
+        ? (() => {
+            const profileFeet = after === null ? null : feetOf(after);
+            return profileFeet === null
+              ? undefined
+              : buildExcavateLocalProfile(
+                  (cells) => deps.body.readBlocks(cells),
+                  profileFeet,
+                  request.direction ?? "N"
+                );
+          })()
+        : undefined;
     if (localProfile !== undefined) {
       fullSummary = `${fullSummary}; localProfile: ${formatLocalProfile(localProfile)}`;
       if (typeof deps.spatial?.queryNearestCorridor === "function") {
@@ -735,20 +832,6 @@ export async function excavate(
           fullSummary = `${fullSummary}; nearbyKnownCorridor=${bestNearby.dir}:(${bestNearby.point.x},${bestNearby.point.y},${bestNearby.point.z})`;
         }
       }
-    }
-    if (
-      undercutStairTread !== null &&
-      cells.some(
-        (c) =>
-          c.x === undercutStairTread!.x &&
-          c.y === undercutStairTread!.y &&
-          c.z === undercutStairTread!.z
-      )
-    ) {
-      fullSummary =
-        `${fullSummary}; undercut_notice: mined stair tread support at ` +
-        `(${undercutStairTread.x},${undercutStairTread.y},${undercutStairTread.z}) ` +
-        `beneath an open ascending passage`;
     }
     if (
       overTierWearCount > 0 &&
@@ -2334,6 +2417,28 @@ export async function excavate(
           displacedTool = { ...held, name: held.name };
         }
         const resolvedFloorSlot = activeFloorBlock.inventorySlot ?? resolveExcavationSlot(beforeFloor, activeFloorBlock.item);
+        let wouldSealDescendingStair = false;
+        if (request.mode === "stairs_up" && sealedStairPassage === null) {
+          const sx = unit.x > 0.1 ? 1 : unit.x < -0.1 ? -1 : 0;
+          const sz = unit.z > 0.1 ? 1 : unit.z < -0.1 ? -1 : 0;
+          if (sx !== 0 || sz !== 0) {
+            const [below1, below2, next1, next2, nextFloor] = deps.body.readBlocks([
+              { x: support.x, y: support.y - 1, z: support.z },
+              { x: support.x, y: support.y - 2, z: support.z },
+              { x: support.x + sx, y: support.y - 1, z: support.z + sz },
+              { x: support.x + sx, y: support.y - 2, z: support.z + sz },
+              { x: support.x + sx, y: support.y - 3, z: support.z + sz },
+            ]).facts;
+            const isObsAir = (fact: MinecraftBlockReadFact | undefined): boolean =>
+              fact?.status === "observed" && fact.block !== null && AIR_BLOCKS.has(stripBlockNamespace(fact.block));
+            wouldSealDescendingStair =
+              isObsAir(below1) &&
+              below2 !== undefined && below2.status === "observed" && isSupportBlock(below2) &&
+              isObsAir(next1) &&
+              isObsAir(next2) &&
+              nextFloor !== undefined && nextFloor.status === "observed" && isSupportBlock(nextFloor);
+          }
+        }
         const floorRequest = {
           position: support,
           item: activeFloorBlock.item,
@@ -2410,6 +2515,9 @@ export async function excavate(
           );
         }
         floorBlocksPlaced += 1;
+        if (wouldSealDescendingStair && sealedStairPassage === null) {
+          sealedStairPassage = Object.freeze({ ...support });
+        }
         if (
           activeFloorBlock.inventorySlot !== undefined &&
           (activeFloorBlock.inventorySlot < 36 ||
@@ -3855,10 +3963,46 @@ export async function pillar(
             receipt.stopReason === "support_not_solid")
             ? '; note: player is floating in water — block.pillar requires solid footing; use move.swim (mode: "surface" | "dry_shore") to surface'
             : "";
+        let headroomContextNote = "";
+        if (receipt.stopReason === "headroom_blocked" && endPos !== null) {
+          const fx = Math.floor(endPos.x);
+          const fy = Math.floor(endPos.y);
+          const fz = Math.floor(endPos.z);
+          const overheadFacts = deps.body.readBlocks([
+            { x: fx, y: fy + 2, z: fz },
+            { x: fx, y: fy + 3, z: fz },
+            { x: fx, y: fy + 4, z: fz },
+            { x: fx, y: fy + 5, z: fz },
+          ]).facts;
+          let solidOverhead = 0;
+          for (const fact of overheadFacts) {
+            if (fact.status === "observed" && fact.block !== null && !isPassableBlock(fact) && !FLUID_BLOCKS.has(stripBlockNamespace(fact.block))) {
+              solidOverhead += 1;
+            } else {
+              break;
+            }
+          }
+          const overheadPart =
+            solidOverhead >= 4
+              ? `; overhead_solid>=4 blocks above (${fx},${fy},${fz})`
+              : solidOverhead >= 2
+                ? `; overhead_solid=${solidOverhead} block(s) above (${fx},${fy},${fz})`
+                : "";
+          const pillarProfile = buildExcavateLocalProfile(
+            (cells) => deps.body.readBlocks(cells),
+            endPos,
+            "N"
+          );
+          const profilePart =
+            pillarProfile === undefined
+              ? ""
+              : `; localProfile: ${formatCardinalLocalProfile(pillarProfile)}`;
+          headroomContextNote = `${overheadPart}${profilePart}`;
+        }
         return finish(
           failStatus,
           receipt.stopReason ?? "pillar_failed",
-          `${receipt.summary || `pillar failed on step ${step}/${steps}`}${waterPillarNote}`,
+          `${receipt.summary || `pillar failed on step ${step}/${steps}`}${waterPillarNote}${headroomContextNote}`,
           { item, requestedSteps: steps, endPosition: endPos },
           lastSnap
         );

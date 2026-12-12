@@ -127,13 +127,15 @@ test("committed Base declarations parse and match the manifest summary", async (
   const upgradedTo102 = new Set(["block.mine", "interact", "shield.guard"]);
   const upgradedTo103 = new Set(["block.gather", "move.explore_toward", "build.apply_batch", "item.use"]);
   const upgradedTo105 = new Set(["spatial.query"]);
-  const upgradedTo106 = new Set(["entity.engage", "block.excavate"]);
+  const upgradedTo106 = new Set(["entity.engage"]);
+  const upgradedTo107 = new Set(["block.excavate"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
     assert.equal(asset.declaration.definition.namespace, "minecraft.java");
     assert.equal(
       asset.declaration.definition.version,
       asset.declaration.definition.skillId === "projectile.deflect" ? "2.0.1"
+        : upgradedTo107.has(asset.declaration.definition.skillId) ? "1.0.7"
         : upgradedTo106.has(asset.declaration.definition.skillId) ? "1.0.6"
         : upgradedTo105.has(asset.declaration.definition.skillId) ? "1.0.5"
         : upgradedTo103.has(asset.declaration.definition.skillId) ? "1.0.3"
