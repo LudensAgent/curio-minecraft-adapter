@@ -3966,6 +3966,126 @@ test("self.status_summary propagates live setBlock torch light on real prismarin
   assert.equal(directPaletteSummary, "light=13/15 (block=13, sky=15, night)");
 });
 
+test("self.status_summary reports nearby visible torches concisely without consuming nearby_blocks slots", () => {
+  const stone = { name: "stone", light: 0, skyLight: 0 };
+  const air = { name: "air", light: 0, skyLight: 15 };
+  const makeWorld = (overrides: ReadonlyArray<readonly [number, number, number, string]>) => {
+    const map = new Map<string, string>();
+    for (const [x, y, z, name] of overrides) map.set(`${x},${y},${z}`, name);
+    return (pos: { x: number; y: number; z: number }) => {
+      const bx = Math.floor(pos.x);
+      const by = Math.floor(pos.y);
+      const bz = Math.floor(pos.z);
+      const name = map.get(`${bx},${by},${bz}`);
+      if (name !== undefined) return { name, light: 0, skyLight: 15 };
+      return by <= 63 ? stone : air;
+    };
+  };
+
+  const cases = [
+    {
+      label: "single visible torch 2m east emits compact nearby_torches without entering nearby_blocks",
+      overrides: [
+        [12, 64, 20, "torch"],
+        [11, 64, 21, "crafting_table"],
+      ] as const,
+      includeNotableBlocks: true,
+      expected: "nearby_torches=1[@(12,64,20) 2m E]",
+      forbidInNearbyBlocks: "torch",
+    },
+    {
+      label: "multiple visible torch variants report count, nearest, and farthest without displacing nearby_blocks",
+      overrides: [
+        [11, 64, 20, "torch"],
+        [12, 64, 20, "wall_torch"],
+        [10, 64, 22, "soul_torch"],
+        [8, 64, 20, "soul_wall_torch"],
+        [6, 64, 24, "torch"],
+        [10, 64, 19, "crafting_table"],
+        [11, 64, 19, "furnace"],
+      ] as const,
+      includeNotableBlocks: true,
+      expected: "nearby_torches=5[nearest @(11,64,20) 1m E, farthest @(6,64,24) 6m SW]",
+      forbidInNearbyBlocks: "torch",
+    },
+    {
+      label: "torch at player feet cell counts as visible at 0m",
+      overrides: [[10, 64, 20, "torch"]] as const,
+      includeNotableBlocks: true,
+      expected: "nearby_torches=1[@(10,64,20) 0m]",
+    },
+    {
+      label: "torches occluded behind an opaque wall stay hidden (zero-xray)",
+      overrides: [
+        [11, 64, 20, "stone"],
+        [11, 65, 20, "stone"],
+        [11, 66, 20, "stone"],
+        [11, 64, 19, "stone"],
+        [11, 65, 19, "stone"],
+        [11, 64, 21, "stone"],
+        [11, 65, 21, "stone"],
+        [12, 64, 20, "torch"],
+      ] as const,
+      includeNotableBlocks: true,
+      forbid: "nearby_torches=",
+    },
+    {
+      label: "no torches nearby omits nearby_torches",
+      overrides: [[11, 64, 20, "crafting_table"]] as const,
+      includeNotableBlocks: true,
+      forbid: "nearby_torches=",
+    },
+    {
+      label: "includeNotableBlocks=false omits nearby_torches",
+      overrides: [[11, 64, 20, "torch"]] as const,
+      includeNotableBlocks: false,
+      forbid: "nearby_torches=",
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const snapshot = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        time: { timeOfDay: 6_000 },
+        entity: { position: { x: 10.5, y: 64, z: 20.5 } },
+        blockAt: makeWorld(tc.overrides),
+      },
+      options: { includeNotableBlocks: tc.includeNotableBlocks },
+      capturedAt: NOW,
+      captureId: `nearby-torches-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: "overworld",
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: null,
+    });
+    const status = byKey(snapshot).get("self.status_summary")?.value;
+    assert.ok(status?.type === "string", tc.label);
+    if ("expected" in tc) {
+      assert.ok(status.value.includes(tc.expected), `${tc.label}: got ${status.value}`);
+    }
+    if ("forbid" in tc) {
+      assert.equal(status.value.includes(tc.forbid), false, `${tc.label}: got ${status.value}`);
+    }
+    if ("forbidInNearbyBlocks" in tc) {
+      const nearbyMatch = status.value.match(/nearby_blocks=\[[^\]]*\]/);
+      assert.ok(nearbyMatch !== null, `${tc.label}: expected nearby_blocks in ${status.value}`);
+      assert.equal(
+        nearbyMatch[0].includes(tc.forbidInNearbyBlocks),
+        false,
+        `${tc.label}: torch must not occupy nearby_blocks slot (${nearbyMatch[0]})`
+      );
+    }
+  }
+});
+
 test("self.status_summary annotates active regeneration and hunger cap headroom only when injured at food >= 18", () => {
   const cases = [
     { label: "injured at food=18 shows regen_active and +2 to cap", health: 16, food: 18, sat: 0, isAlive: true, expected: "food=18/20, sat=0.0 (regen_active; +2 to cap)" },

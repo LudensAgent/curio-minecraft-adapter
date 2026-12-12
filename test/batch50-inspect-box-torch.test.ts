@@ -198,6 +198,59 @@ test("world.inspect_box samples spatially dispersed floor coordinates while pres
   }
 });
 
+test("world.inspect_box prioritizes placed torches and lanterns over bulk terrain and disperses truncated block coordinates", async (t) => {
+  const blocks: ReturnType<typeof block>[] = [];
+  for (let x = 0; x <= 6; x += 1) {
+    for (let z = 0; z <= 6; z += 1) {
+      blocks.push(block("grass_block", { x, y: 63, z }));
+      blocks.push(block("air", { x, y: 64, z }));
+      blocks.push(block("air", { x, y: 65, z }));
+    }
+  }
+  const setBlock = (name: string, x: number, y: number, z: number) => {
+    const idx = blocks.findIndex((b) => b.position.x === x && b.position.y === y && b.position.z === z);
+    const next = block(name, { x, y, z });
+    if (idx >= 0) blocks[idx] = next;
+    else blocks.push(next);
+  };
+  // Add 6 torches across the floor (4 clustered near origin + 2 at far corners), 2 wall_torches, 1 lantern.
+  for (const [x, z] of [[0, 0], [1, 0], [0, 1], [1, 1], [6, 0], [6, 6]] as const) {
+    setBlock("torch", x, 64, z);
+  }
+  setBlock("wall_torch", 3, 64, 0);
+  setBlock("wall_torch", 3, 64, 6);
+  setBlock("lantern", 0, 64, 6);
+
+  const transport = createActionTransport({ blocks, position: { x: 3.5, y: 64, z: 3.5 } });
+  const adapter = createActionAdapter(transport);
+  t.after(() => adapter.shutdown());
+  await startActionAdapter(adapter, transport);
+
+  const result = createMinecraftCapabilities({ body: adapter }).inspectBox({
+    min: { x: 0, y: 63, z: 0 },
+    max: { x: 6, y: 65, z: 6 },
+    includeEmpty: false,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  const summary = result.summary;
+  const grassIdx = summary.indexOf("grass_blockx49");
+  assert.ok(grassIdx >= 0, summary);
+  for (const label of ["torchx6", "wall_torchx2", "lanternx1"]) {
+    const idx = summary.indexOf(label);
+    assert.ok(idx >= 0 && idx < grassIdx, `${label} must outrank grass_block in ${summary}`);
+  }
+  // Truncated torchx6 (limit 4) must include the far corners (6,64,6) and (6,64,0), not just the 4 origin-adjacent torches.
+  const torchGroup = summary.match(/torchx6\[[^\]]+\]@[^;]+/)?.[0] ?? "";
+  assert.ok(torchGroup.includes("(6,64,6)"), `expected far torch corner in ${torchGroup}`);
+  assert.ok(torchGroup.includes("(6,64,0)"), `expected east torch corner in ${torchGroup}`);
+  assert.ok(torchGroup.includes(",+2"), `expected +2 remainder in ${torchGroup}`);
+
+  // Truncated grass_blockx49 (limit 4) must show dispersed corners across the 7x7 grid, not 4 adjacent scan cells.
+  const grassGroup = summary.match(/grass_blockx49\[[^\]]+\]@[^;\]]+/)?.[0] ?? "";
+  assert.ok(grassGroup.includes("(3,63,3)"), `expected nearest grass anchor in ${grassGroup}`);
+  assert.ok(grassGroup.includes("(0,63,0)") && grassGroup.includes("(6,63,6)"), `expected opposite corners in ${grassGroup}`);
+});
+
 test("world.inspect_box reports visible supported openings on the cardinal faces", async (t) => {
   const straight = ["##..#", "##..#", "##..#", "##..#", "##..#"];
   for (const {

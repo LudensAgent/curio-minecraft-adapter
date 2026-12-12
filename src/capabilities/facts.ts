@@ -2051,7 +2051,7 @@ export function formatInspectBoxSwapHint(min: MinecraftBlockPosition, max: Minec
 }
 
 const MAX_VERIFIED_VIEW_CELLS = 128;
-const INSPECT_NOTABLE_BLOCKS = /(?:_ore|_planks|_fence|_fence_gate|_stairs|_door)$|^(?:ancient_debris|obsidian|crying_obsidian|lava|water|spawner|rail|powered_rail|detector_rail|activator_rail|cobweb|ladder|scaffolding|nether_wart|bookshelf|chiseled_bookshelf|bee_nest|beehive|tnt|powder_snow)$/;
+const INSPECT_NOTABLE_BLOCKS = /(?:_ore|_planks|_fence|_fence_gate|_stairs|_door)$|^(?:ancient_debris|obsidian|crying_obsidian|lava|water|spawner|rail|powered_rail|detector_rail|activator_rail|cobweb|ladder|scaffolding|nether_wart|bookshelf|chiseled_bookshelf|bee_nest|beehive|tnt|powder_snow|torch|wall_torch|soul_torch|soul_wall_torch|lantern|soul_lantern)$/;
 
 function isInspectNotableBlock(rawName: string): boolean {
   const name = rawName.toLowerCase().replace(/^minecraft:/, "");
@@ -2122,25 +2122,26 @@ function summarizeBlockSpan(coords: readonly MinecraftBlockPosition[]) {
 }
 
 /**
- * Selects up to `limit` representative floor cells from an already distance-sorted
- * list using greedy farthest-point sampling seeded by the nearest floor cell.
+ * Selects up to `limit` representative positions from an already distance-sorted
+ * list using greedy farthest-point sampling seeded by the nearest item.
  * Preserves the nearest anchor first while spreading subsequent samples across
- * the inspected region instead of clustering adjacent cells around the player.
+ * the inspected region instead of clustering adjacent cells.
  */
-function selectDispersedFloorSamples<T extends { readonly position: MinecraftBlockPosition }>(
-  sortedFloors: readonly T[],
+function selectDispersedPositionSamples<T extends { readonly position: MinecraftBlockPosition }>(
+  sortedItems: readonly T[],
   limit: number
 ): readonly T[] {
-  if (sortedFloors.length <= limit) return sortedFloors;
-  const selected: T[] = [sortedFloors[0]!];
+  if (limit <= 0) return [];
+  if (sortedItems.length <= limit) return sortedItems;
+  const selected: T[] = [sortedItems[0]!];
   const chosen = new Set<number>([0]);
   while (selected.length < limit) {
     let bestIndex = -1;
     let bestMinDistSq = -1;
     let bestSumDistSq = -1;
-    for (let index = 1; index < sortedFloors.length; index += 1) {
+    for (let index = 1; index < sortedItems.length; index += 1) {
       if (chosen.has(index)) continue;
-      const candidate = sortedFloors[index]!.position;
+      const candidate = sortedItems[index]!.position;
       let minDistSq = Infinity;
       let sumDistSq = 0;
       for (const picked of selected) {
@@ -2162,7 +2163,7 @@ function selectDispersedFloorSamples<T extends { readonly position: MinecraftBlo
     }
     if (bestIndex < 0) break;
     chosen.add(bestIndex);
-    selected.push(sortedFloors[bestIndex]!);
+    selected.push(sortedItems[bestIndex]!);
   }
   return selected;
 }
@@ -2394,6 +2395,8 @@ export function inspectBox(
     const emptyCount = visibleAir.size;
     const maxCoordsPerBlock = observedCount - emptyCount <= 18 ? 18 : 4;
     const coordinateLabel = ({ x, y, z }: MinecraftBlockPosition) => `(${x},${y},${z})`;
+    const distanceToCell = ({ x, y, z }: MinecraftBlockPosition) =>
+      distance(eye, { x: x + 0.5, y: y + 0.5, z: z + 0.5 });
     const topSolids = [...solidCoordsByBlock.entries()]
       .sort(
         (left, right) =>
@@ -2403,7 +2406,22 @@ export function inspectBox(
       )
       .filter(([, group], index) => group.notable || index < 6)
       .map(([name, { coords }]) => {
-        const shown = coords.slice(0, maxCoordsPerBlock).map(coordinateLabel).join(",");
+        const sampledCoords =
+          coords.length <= maxCoordsPerBlock
+            ? coords
+            : selectDispersedPositionSamples(
+                coords
+                  .map((position) => ({ position, distance: distanceToCell(position) }))
+                  .sort(
+                    (left, right) =>
+                      left.distance - right.distance ||
+                      left.position.y - right.position.y ||
+                      left.position.x - right.position.x ||
+                      left.position.z - right.position.z
+                  ),
+                maxCoordsPerBlock
+              ).map(({ position }) => position);
+        const shown = sampledCoords.map(coordinateLabel).join(",");
         const more =
           coords.length > maxCoordsPerBlock
             ? `,+${coords.length - maxCoordsPerBlock}`
@@ -2415,8 +2433,6 @@ export function inspectBox(
         return `${name}x${coords.length}[${text}${clipped}]@${shown}${more}`;
       })
       .join("; ");
-    const distanceToCell = ({ x, y, z }: MinecraftBlockPosition) =>
-      distance(eye, { x: x + 0.5, y: y + 0.5, z: z + 0.5 });
     const stairs = stairCells.map((position) => ({ position, distance: distanceToCell(position) }))
       .sort((left, right) =>
         left.position.y - right.position.y ||
@@ -2462,7 +2478,7 @@ export function inspectBox(
       airSummary = ` air_y=${minEmptyY}..${maxEmptyY}`;
       floorsSummary = ` floors=${floors.length}`;
       if (floors.length > 0) {
-        const sampledFloors = selectDispersedFloorSamples(floors, 3);
+        const sampledFloors = selectDispersedPositionSamples(floors, 3);
         floorsSummary += `@${sampledFloors.map(({ position }) => coordinateLabel(position)).join(",")}`;
         if (dx >= 2 || dz >= 2) {
           // Each floor already has visible air immediately above it.

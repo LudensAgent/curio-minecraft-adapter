@@ -1792,6 +1792,14 @@ const ARMOR_SLOTS = [
 
 const NOTABLE_OBSERVATION_BUDGET = 20;
 const NEARBY_SUMMARY_BUDGET = 8;
+const MAX_TORCH_LOS_CHECKS = 32;
+
+const PLACED_TORCH_BLOCKS: ReadonlySet<string> = new Set([
+  "torch",
+  "wall_torch",
+  "soul_torch",
+  "soul_wall_torch",
+]);
 
 const NOTABLE_EXACT_BLOCKS: ReadonlySet<string> = new Set([
   ...STATION_BLOCKS,
@@ -2495,6 +2503,15 @@ function selfStatusSummaryObservation(
         string,
         Array<{ readonly x: number; readonly y: number; readonly z: number; readonly distSq: number }>
       >();
+      const torchCandidates: Array<{
+        readonly x: number;
+        readonly y: number;
+        readonly z: number;
+        readonly distSq: number;
+      }> = [];
+      if (feetBlockName !== null && PLACED_TORCH_BLOCKS.has(feetBlockName)) {
+        torchCandidates.push({ x: bx, y: by, z: bz, distSq: 0 });
+      }
       const distinctSampledNames = new Set<string>();
       for (let dy = -6; dy <= 5; dy += 1) {
         const y = by + dy;
@@ -2507,6 +2524,10 @@ function selfStatusSummaryObservation(
             const bName = readName(tx, y, tz);
             if (bName === null) continue;
             if (distinctSampledNames.size < 3) distinctSampledNames.add(bName);
+            if (PLACED_TORCH_BLOCKS.has(bName)) {
+              torchCandidates.push({ x: tx, y, z: tz, distSq });
+              continue;
+            }
             if (!isNotableSnapshotBlock(bName)) continue;
             let list = notableCandidates.get(bName);
             if (list === undefined) {
@@ -2514,6 +2535,55 @@ function selfStatusSummaryObservation(
               notableCandidates.set(bName, list);
             }
             list.push({ x: tx, y, z: tz, distSq });
+          }
+        }
+      }
+      if (torchCandidates.length > 0) {
+        torchCandidates.sort(
+          (left, right) =>
+            left.distSq - right.distSq ||
+            left.y - right.y ||
+            left.x - right.x ||
+            left.z - right.z
+        );
+        const checkedLimit = Math.min(torchCandidates.length, MAX_TORCH_LOS_CHECKS);
+        const visibleTorches: Array<{
+          readonly x: number;
+          readonly y: number;
+          readonly z: number;
+          readonly distSq: number;
+        }> = [];
+        for (let i = 0; i < checkedLimit; i += 1) {
+          const candidate = torchCandidates[i]!;
+          if (isBlockVisuallyObserved(readName, eye, candidate, readProperties)) {
+            visibleTorches.push(candidate);
+          }
+        }
+        if (visibleTorches.length > 0) {
+          const formatTorch = (t: {
+            readonly x: number;
+            readonly y: number;
+            readonly z: number;
+            readonly distSq: number;
+          }): string => {
+            const rel =
+              t.distSq === 0
+                ? ""
+                : relativeBearingTag(position, { x: t.x + 0.5, y: t.y, z: t.z + 0.5 });
+            return `@(${t.x},${t.y},${t.z}) ${Math.sqrt(t.distSq).toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
+          };
+          if (visibleTorches.length === 1) {
+            parts.push(`nearby_torches=1[${formatTorch(visibleTorches[0]!)}]`);
+          } else {
+            const countLabel =
+              torchCandidates.length > MAX_TORCH_LOS_CHECKS
+                ? `${visibleTorches.length}+`
+                : `${visibleTorches.length}`;
+            const nearest = visibleTorches[0]!;
+            const farthest = visibleTorches[visibleTorches.length - 1]!;
+            parts.push(
+              `nearby_torches=${countLabel}[nearest ${formatTorch(nearest)}, farthest ${formatTorch(farthest)}]`
+            );
           }
         }
       }
