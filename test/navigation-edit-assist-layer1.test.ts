@@ -1558,6 +1558,184 @@ test("horizontal bridge assist never fills a walkable 1-block descending stair s
   }
 });
 
+test("safe column-landing invariant prevents unnecessary bridging across 1..3-block drops and decouples head-clearance digging", async (t) => {
+  const auth = normalizeNavigationEditAuthorization({
+    dig: true,
+    place: true,
+    placeItem: "cobblestone",
+    tool: { item: "empty" },
+    maxEdits: 6,
+  });
+  assert.ok(typeof auth === "object" && auth !== null);
+
+  const cases = [
+    {
+      label: "stepDy=-1 with head blocker above open 2-block descending stair digs ONLY the head blocker without bridging (exec_ed811eca regression)",
+      feet: { x: 183.5, y: -19, z: 72.5 },
+      to: { x: 183.5, y: -20, z: 73.5 },
+      descendingTarget: true,
+      allowStepDown: true,
+      blockAt: (x: number, y: number, z: number) => {
+        if (x !== 183) return "tuff";
+        if (z === 72) return y === -20 ? "cobblestone" : y <= -21 ? "tuff" : y >= -16 ? "tuff" : "air";
+        if (z === 73) return y === -22 ? "tuff" : y <= -22 ? "tuff" : y >= -18 ? "tuff" : "air";
+        if (z === 74) return y <= -23 ? "tuff" : y >= -19 ? "tuff" : "air";
+        return "tuff";
+      },
+      expectedApplied: true,
+      expectedDigs: ["mine:183,-18,73"],
+      expectedPlaces: [] as string[],
+    },
+    {
+      label: "stepDy=0 with head blocker and solid stair ceiling ahead above open 2-block descending stair digs ONLY head blocker without bridging",
+      feet: { x: 183.5, y: -20, z: 73.5 },
+      to: { x: 183.5, y: -20, z: 74.5 },
+      descendingTarget: false,
+      allowStepDown: true,
+      blockAt: (x: number, y: number, z: number) => {
+        if (x !== 183) return "tuff";
+        if (z === 73) return y === -21 ? "cobblestone" : y <= -22 ? "tuff" : y >= -17 ? "tuff" : "air";
+        if (z === 74) return y <= -23 ? "tuff" : y >= -19 ? "tuff" : "air";
+        if (z === 75) return y <= -24 ? "tuff" : y >= -20 ? "tuff" : "air";
+        return "tuff";
+      },
+      expectedApplied: true,
+      expectedDigs: ["mine:183,-19,74"],
+      expectedPlaces: [] as string[],
+    },
+    {
+      label: "stepDy=-1 descending target above open 2-block drop with no blocker refuses bridging",
+      feet: { x: 51.5, y: 66, z: 123.5 },
+      to: { x: 52.5, y: 65, z: 123.5 },
+      descendingTarget: true,
+      allowStepDown: true,
+      blockAt: (x: number, y: number, z: number) => {
+        if (z === 123 && x === 51 && y === 65) return "stone";
+        if (z === 123 && x === 52 && y === 63) return "stone";
+        return y <= 62 ? "stone" : "air";
+      },
+      expectedApplied: false,
+      expectedDigs: [] as string[],
+      expectedPlaces: [] as string[],
+      expectedReason: /^stair_step_bridge_protection:/,
+    },
+    {
+      label: "stepDy=0 level target with solid stair ceiling ahead above open 3-block safe drop refuses bridging",
+      feet: { x: 51.5, y: 66, z: 123.5 },
+      to: { x: 52.5, y: 66, z: 123.5 },
+      descendingTarget: false,
+      allowStepDown: true,
+      blockAt: (x: number, y: number, z: number) => {
+        if (z === 123 && x === 51 && y === 65) return "stone";
+        if (z === 123 && x === 52 && y <= 62) return "stone";
+        if (z === 123 && x === 53 && y >= 67) return "stone";
+        return y <= 61 ? "stone" : "air";
+      },
+      expectedApplied: false,
+      expectedDigs: [] as string[],
+      expectedPlaces: [] as string[],
+      expectedReason: /^stair_step_bridge_protection:/,
+    },
+    {
+      label: "stepDy=-1 descending target over 4-block unsafe drop still allows bridging",
+      feet: { x: 51.5, y: 66, z: 123.5 },
+      to: { x: 52.5, y: 65, z: 123.5 },
+      descendingTarget: true,
+      allowStepDown: true,
+      blockAt: (x: number, y: number, z: number) => {
+        if (z === 123 && x === 51 && y === 65) return "stone";
+        return y <= 60 ? "stone" : "air";
+      },
+      expectedApplied: true,
+      expectedDigs: [] as string[],
+      expectedPlaces: ["place:52,64,123"],
+    },
+    {
+      label: "stepDy=-1 with head blocker above open 2-block descending stair succeeds even when place is unauthorized",
+      feet: { x: 183.5, y: -19, z: 72.5 },
+      to: { x: 183.5, y: -20, z: 73.5 },
+      descendingTarget: true,
+      allowStepDown: true,
+      placeAuthorized: false,
+      blockAt: (x: number, y: number, z: number) => {
+        if (x !== 183) return "tuff";
+        if (z === 72) return y === -20 ? "cobblestone" : y <= -21 ? "tuff" : y >= -16 ? "tuff" : "air";
+        if (z === 73) return y <= -22 ? "tuff" : y >= -18 ? "tuff" : "air";
+        if (z === 74) return y <= -23 ? "tuff" : y >= -19 ? "tuff" : "air";
+        return "tuff";
+      },
+      expectedApplied: true,
+      expectedDigs: ["mine:183,-18,73"],
+      expectedPlaces: [] as string[],
+    },
+    {
+      label: "stepDy=-1 descending target over lava inside 2-block drop column still allows bridging",
+      feet: { x: 51.5, y: 66, z: 123.5 },
+      to: { x: 52.5, y: 65, z: 123.5 },
+      descendingTarget: true,
+      allowStepDown: true,
+      blockAt: (x: number, y: number, z: number) => {
+        if (z === 123 && x === 51 && y === 65) return "stone";
+        if (z === 123 && x === 52 && y === 63) return "lava";
+        return y <= 62 ? "stone" : "air";
+      },
+      expectedApplied: true,
+      expectedDigs: [] as string[],
+      expectedPlaces: ["place:52,64,123"],
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const live = createCapabilityBody({
+        position: row.feet,
+        slots: [{ slot: 36, name: "cobblestone", count: 16 }],
+        blockAt: row.blockAt,
+      });
+      const { body } = mergeBodies(live, row.feet);
+      const rowAuth =
+        "placeAuthorized" in row && row.placeAuthorized === false
+          ? normalizeNavigationEditAuthorization({
+              dig: true,
+              place: false,
+              tool: { item: "empty" },
+              maxEdits: 6,
+            })
+          : auth;
+      assert.ok(typeof rowAuth === "object" && rowAuth !== null);
+      const outcome = await attemptAuthorizedLocalEdit({
+        body,
+        snapshot: live.captureSnapshot(),
+        feet: row.feet,
+        boundary: {
+          from: row.feet,
+          to: row.to,
+          status: "BLOCKED",
+          reason: "blocked",
+        },
+        mode: "walk",
+        ascendingTarget: false,
+        descendingTarget: row.descendingTarget,
+        allowStepDown: row.allowStepDown,
+        auth: rowAuth,
+        remainingEdits: 6,
+      });
+      assert.equal(outcome.applied, row.expectedApplied, outcome.diagnostic ?? undefined);
+      assert.deepEqual(
+        live.calls.filter((call) => call.startsWith("mine:")),
+        row.expectedDigs,
+      );
+      assert.deepEqual(
+        live.calls.filter((call) => call.startsWith("place:")),
+        row.expectedPlaces,
+      );
+      if ("expectedReason" in row && row.expectedReason !== undefined) {
+        assert.match(outcome.diagnostic ?? "", row.expectedReason);
+      }
+    });
+  }
+});
+
 test("coordinator never plugs an open descending staircase when search stalls mid-shaft", async (t) => {
   const stairFeet: MinecraftNavigationVec3 = { x: 51.35, y: 66, z: 123.5 };
   const isAirInStair = (x: number, y: number, z: number): boolean => {

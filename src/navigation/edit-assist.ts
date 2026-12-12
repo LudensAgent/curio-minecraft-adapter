@@ -865,7 +865,35 @@ function isSafeWalkableFooting(fact: BlockReadFact | undefined): boolean {
  * a walkable 1-block-lower step (such as a descending staircase tread) instead
  * of bridging a genuine multi-block drop, fluid, or hazard.
  */
-export function isWalkableStepDownBridgeCell(input: {
+export interface WalkableStepDownLanding {
+  readonly landingY: number;
+  readonly footingY: number;
+  readonly dropDepth: number;
+  readonly ceilingAheadSolid: boolean;
+}
+
+/**
+ * Column-level safe-landing invariant for dry air cells at `(tx, ty - 1, tz)`.
+ *
+ * Scans downward along `(tx, tz)` up to `MAX_SAFE_DROP_EDIT_DEPTH` blocks below
+ * `feet.y` for an existing safe walkable footing (`landingY = footingY + 1`).
+ * Works uniformly for both `stepDy === 0` and `stepDy === -1` and across all
+ * safe drop depths (`1..MAX_SAFE_DROP_EDIT_DEPTH`), returning the natural
+ * landing whenever bridging at `ty - 1` would be unnecessary or would seal a
+ * descending passage:
+ * - Always refuses bridging when a solid ceiling sits immediately ahead at
+ *   `(tx + ux, ty + 1, tz + uz)` (bridging would walk into the ceiling and plug
+ *   the passage below).
+ * - Refuses bridging when `descendingTarget` is true (unless `dropDepth >= 2`
+ *   and the caller explicitly disabled drop steps via `allowStepDown: false`).
+ * - Refuses bridging on a reversible 1-block descent (`dropDepth === 1`) when
+ *   `allowStepDown !== false`, unless `ascendingTarget` is crossing onto a
+ *   climbable `+1` far ledge (`risingStepAhead`).
+ * - Allows bridging across an open-sky 2..3-block drop when the target is not
+ *   descending and no ceiling sits ahead, or whenever fluids/hazards occupy the
+ *   drop column.
+ */
+export function findWalkableStepDownLanding(input: {
   readonly readBlocks: NonNullable<MinecraftNavigationBody["readBlocks"]>;
   readonly feet: MinecraftNavigationVec3;
   readonly to: MinecraftNavigationVec3;
@@ -873,7 +901,7 @@ export function isWalkableStepDownBridgeCell(input: {
   readonly ascendingTarget?: boolean;
   readonly descendingTarget?: boolean;
   readonly allowStepDown?: boolean;
-}): boolean {
+}): WalkableStepDownLanding | null {
   const fx = Math.floor(input.feet.x);
   const fy = Math.floor(input.feet.y);
   const fz = Math.floor(input.feet.z);
@@ -883,17 +911,27 @@ export function isWalkableStepDownBridgeCell(input: {
   const stepDx = Math.abs(tx - fx);
   const stepDz = Math.abs(tz - fz);
   const span = stepDx + stepDz;
-  if (ty !== fy || span === 0 || stepDx > 1 || stepDz > 1) return false;
+  const stepDy = ty - fy;
+  if ((stepDy !== 0 && stepDy !== -1) || span === 0 || stepDx > 1 || stepDz > 1) {
+    return null;
+  }
   if (
     FLUID_BLOCKS.has(input.toFloorBlock) ||
     DROP_ENTRY_HAZARD_BLOCKS.has(bareBlockName(input.toFloorBlock))
   ) {
-    return false;
+    return null;
   }
   const axial = span === 1;
   const ux = tx - fx;
   const uz = tz - fz;
-  const probeCells: MinecraftBlockPosition[] = [{ x: tx, y: ty - 2, z: tz }];
+  const minFootingY = fy - MAX_SAFE_DROP_EDIT_DEPTH - 1;
+  const columnCells: MinecraftBlockPosition[] = [];
+  for (let y = ty - 2; y >= minFootingY; y -= 1) {
+    columnCells.push({ x: tx, y, z: tz });
+  }
+  if (columnCells.length === 0) return null;
+
+  const probeCells: MinecraftBlockPosition[] = [...columnCells];
   if (axial) {
     probeCells.push(
       { x: tx + ux, y: ty, z: tz + uz },
@@ -901,8 +939,38 @@ export function isWalkableStepDownBridgeCell(input: {
       { x: tx + ux, y: ty + 2, z: tz + uz },
     );
   }
-  const [belowFact, aheadFeet, aheadHead, aheadHeadroom] = input.readBlocks(probeCells).facts;
-  if (!isSafeWalkableFooting(belowFact)) return false;
+  const facts = input.readBlocks(probeCells).facts;
+  let footingFact: BlockReadFact | undefined;
+  let footingY: number | undefined;
+  for (let i = 0; i < columnCells.length; i += 1) {
+    const fact = facts[i];
+    if (fact === undefined || fact.status !== "observed" || fact.block === null) {
+      return null;
+    }
+    if (
+      FLUID_BLOCKS.has(fact.block) ||
+      DROP_ENTRY_HAZARD_BLOCKS.has(bareBlockName(fact.block))
+    ) {
+      return null;
+    }
+    if (!AIR_BLOCKS.has(fact.block) && !REPLACEABLE_BLOCKS.has(fact.block)) {
+      footingFact = fact;
+      footingY = columnCells[i]!.y;
+      break;
+    }
+  }
+  if (footingFact === undefined || footingY === undefined || !isSafeWalkableFooting(footingFact)) {
+    return null;
+  }
+  const landingY = footingY + 1;
+  const dropDepth = fy - landingY;
+  if (dropDepth < 1 || dropDepth > MAX_SAFE_DROP_EDIT_DEPTH) {
+    return null;
+  }
+
+  const aheadFeet = axial ? facts[columnCells.length] : undefined;
+  const aheadHead = axial ? facts[columnCells.length + 1] : undefined;
+  const aheadHeadroom = axial ? facts[columnCells.length + 2] : undefined;
 
   const isObservedSolid = (fact: BlockReadFact | undefined): boolean =>
     fact?.status === "observed" &&
@@ -916,14 +984,40 @@ export function isWalkableStepDownBridgeCell(input: {
     AIR_BLOCKS.has(fact.block);
 
   const ceilingAheadSolid = axial && isObservedSolid(aheadHead);
-  if (ceilingAheadSolid || input.descendingTarget === true) return true;
-  const risingStepAhead =
-    input.ascendingTarget === true &&
-    axial &&
-    isObservedSolid(aheadFeet) &&
-    isObservedAir(aheadHead) &&
-    isObservedAir(aheadHeadroom);
-  return input.allowStepDown !== false && !risingStepAhead;
+  if (ceilingAheadSolid) {
+    return { landingY, footingY, dropDepth, ceilingAheadSolid };
+  }
+  if (input.descendingTarget === true && (dropDepth === 1 || input.allowStepDown !== false)) {
+    return { landingY, footingY, dropDepth, ceilingAheadSolid };
+  }
+  if (dropDepth === 1) {
+    const risingStepAhead =
+      input.ascendingTarget === true &&
+      axial &&
+      isObservedSolid(aheadFeet) &&
+      isObservedAir(aheadHead) &&
+      isObservedAir(aheadHeadroom);
+    if (input.allowStepDown !== false && !risingStepAhead) {
+      return { landingY, footingY, dropDepth, ceilingAheadSolid };
+    }
+  }
+  return null;
+}
+
+/**
+ * Reports whether bridging dry air at `(tx, ty - 1, tz)` would cover a safe
+ * natural step-down / descending passage landing in column `(tx, tz)`.
+ */
+export function isWalkableStepDownBridgeCell(input: {
+  readonly readBlocks: NonNullable<MinecraftNavigationBody["readBlocks"]>;
+  readonly feet: MinecraftNavigationVec3;
+  readonly to: MinecraftNavigationVec3;
+  readonly toFloorBlock: string;
+  readonly ascendingTarget?: boolean;
+  readonly descendingTarget?: boolean;
+  readonly allowStepDown?: boolean;
+}): boolean {
+  return findWalkableStepDownLanding(input) !== null;
 }
 
 export interface LocalPillarReconnectPlan {
@@ -1432,10 +1526,39 @@ export async function attemptAuthorizedLocalEdit(input: {
   }
 
   // 2. Check if floor needs bridging.
-  const needsBridge =
+  const rawNeedsBridge =
     (REPLACEABLE_BLOCKS.has(floorFact.block) && !FLUID_BLOCKS.has(floorFact.block)) ||
     (FLUID_BLOCKS.has(floorFact.block) &&
       (auth.placeItem === undefined || (stepDy === 0 && !jump) || (jump && span === 2) || safeDrop));
+
+  // Column-level safe-landing invariant: before bridging dry air at `(tx, ty-1, tz)`,
+  // check whether column `(tx, tz)` already has a safe natural walkable floor within
+  // `MAX_SAFE_DROP_EDIT_DEPTH`. When it does, decouple clearance from bridging:
+  // - If blocking headroom/body cells exist and step-down is permitted, skip bridging
+  //   and execute only `digTargets` so the planner steps/drops onto the natural floor.
+  // - Otherwise refuse the unnecessary bridge without mutating terrain.
+  const stepDownLanding =
+    rawNeedsBridge && !jump && (stepDy === 0 || stepDy === -1)
+      ? findWalkableStepDownLanding({
+          readBlocks: body.readBlocks.bind(body),
+          feet,
+          to: boundary.to,
+          toFloorBlock: floorFact.block,
+          ascendingTarget: input.ascendingTarget,
+          descendingTarget: input.descendingTarget,
+          allowStepDown: input.allowStepDown,
+        })
+      : null;
+  if (stepDownLanding !== null && (digTargets.length === 0 || input.allowStepDown === false)) {
+    return Object.freeze({
+      applied: false,
+      editsSpent: 0,
+      actions: Object.freeze([]),
+      budgetExhausted: false,
+      diagnostic: `stair_step_bridge_protection: refused to bridge walkable ${stepDownLanding.dropDepth}-block descent at (${toFloor.x},${toFloor.y},${toFloor.z}) above solid footing (${toFloor.x},${stepDownLanding.footingY},${toFloor.z})`,
+    });
+  }
+  const needsBridge = rawNeedsBridge && stepDownLanding === null;
 
   // Check that the landing can be supported before clearing its headroom.
   let placeBridge: (() => Promise<MinecraftActionResult>) | undefined;
@@ -1462,24 +1585,6 @@ export async function attemptAuthorizedLocalEdit(input: {
     if (cellDistanceFromEye(feet, toFloor) > MAX_EDIT_REACH_BLOCKS) {
       return Object.freeze({
         ...noEdit, diagnostic: `bridge cell (${toFloor.x},${toFloor.y},${toFloor.z}) is outside edit reach`,
-      });
-    }
-    if (
-      !jump &&
-      stepDy === 0 &&
-      isWalkableStepDownBridgeCell({
-        readBlocks: body.readBlocks.bind(body),
-        feet,
-        to: boundary.to,
-        toFloorBlock: floorFact.block,
-        ascendingTarget: input.ascendingTarget,
-        descendingTarget: input.descendingTarget,
-        allowStepDown: input.allowStepDown,
-      })
-    ) {
-      return Object.freeze({
-        ...noEdit,
-        diagnostic: `stair_step_bridge_protection: refused to bridge walkable 1-block descent at (${toFloor.x},${toFloor.y},${toFloor.z}) above solid footing (${toFloor.x},${toFloor.y - 1},${toFloor.z})`,
       });
     }
     // Stop on solid footing before a wide fluid or dry gap exhausts the block
