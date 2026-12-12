@@ -14,7 +14,7 @@
           "farthest",
           "coverage"
         ],
-        "description": "query mode: anchors (default, observed landmarks), deepest (lowest visited points), farthest (along direction), or coverage (2D observed voxel coverage & blank gaps)"
+        "description": "query mode: anchors (default, landmarks & remembered animals/villagers), deepest (lowest points), farthest (along bearing), or coverage (2D blank gaps)"
       },
       "bounds": {
         "type": "object",
@@ -43,11 +43,11 @@
           "resource",
           "place"
         ],
-        "description": "anchor category filter for anchors mode (default all)"
+        "description": "anchor category filter for anchors mode (default all; place includes waypoints and remembered animals/villagers/iron golems)"
       },
       "query": {
         "type": "string",
-        "description": "optional substring filter on block or place label in anchors mode (e.g. crafting_table, furnace, iron_ore, chest)"
+        "description": "optional substring filter on block, place, or tracked mob species in anchors mode (e.g. crafting_table, iron_ore, chest, sheep, cow, villager, animals)"
       },
       "minCount": {
         "type": "number",

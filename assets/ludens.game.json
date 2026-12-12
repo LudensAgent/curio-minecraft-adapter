@@ -1361,7 +1361,7 @@
         {
           "path": "skills/base/entity-observe.skill.json",
           "skillId": "entity.observe",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/entity_observe",
           "implementationId": "minecraft.base.entity_observe",
           "implementationVersion": "1.0.0"
@@ -1617,7 +1617,7 @@
         {
           "path": "skills/base/spatial-query.skill.json",
           "skillId": "spatial.query",
-          "version": "1.0.4",
+          "version": "1.0.5",
           "bindingKey": "minecraft-mineflayer/base/spatial_query",
           "implementationId": "minecraft.base.spatial_query",
           "implementationVersion": "1.0.0"
@@ -2148,8 +2148,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
-        "sha256": "sha256:3087eb1866ac67017808d1d59cf8e1a327554af3cd6b119c0b464a34ab4a563c",
-        "bytes": 4986
+        "sha256": "sha256:4a2d4dedc890aa197465957d9e3a84c00dac66bc3fe4bd2e117e6eb22e5e6935",
+        "bytes": 5081
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json",
@@ -2548,8 +2548,8 @@
       },
       {
         "path": "skills/base/entity-observe.skill.json",
-        "sha256": "sha256:dfb01a10d4113f026d63662768d68e32e31535f9fefeabb7c446767acc657e2c",
-        "bytes": 1130
+        "sha256": "sha256:48447a4c12bab09591c6a57af8bba8dc034495aeef807cee9b1419997de390fb",
+        "bytes": 1217
       },
       {
         "path": "skills/base/equip.skill.json",
@@ -2698,8 +2698,8 @@
       },
       {
         "path": "skills/base/spatial-query.skill.json",
-        "sha256": "sha256:3e1f5992618cc7687327999c2593da9359e516e975346f1681b243aeac574d65",
-        "bytes": 1181
+        "sha256": "sha256:f574de98fe2440c534f847b028a5d42299dfc6e4894e0de76b17ca654b9f74eb",
+        "bytes": 1328
       },
       {
         "path": "skills/base/swim.skill.json",

@@ -3635,7 +3635,7 @@ export function createCapabilityTemplates(
     capabilityTemplate(body, {
       bindingKey: "minecraft-mineflayer/base/spatial_query",
       implementationId: "minecraft.base.spatial_query",
-      operationName: "Query remembered stations, beds, containers and resources",
+      operationName: "Query remembered stations, beds, containers, resources, and passive animals/villagers",
       noun: "spatial query",
       seam: "capabilities",
       readOnly: true,
@@ -3645,8 +3645,8 @@ export function createCapabilityTemplates(
       ],
       inputConstraints: {
         mode: "anchors (default) | deepest (nearby lowest visited grounded points) | farthest (farthest visited points along caller-chosen direction) | coverage (2D observed voxel chunk coverage, largest unobserved blank regions, and compact ASCII map)",
-        category: "all | station | container | resource | place (default all, anchors mode)",
-        query: "optional non-empty substring filter on block/place label (anchors mode)",
+        category: "all | station | container | resource | place (default all, anchors mode; place includes waypoints and remembered passive animals/villagers/iron golems)",
+        query: "optional non-empty substring filter on block, place, or tracked mob species label in anchors mode (e.g. crafting_table, iron_ore, sheep, villager, animals)",
         minCount: "optional minimum observed block count per anchor, integer 1–4096 (anchors mode)",
         maxDistance: "optional maximum 3D distance 1–512 blocks from center (or current feet)",
         limit: "optional maximum anchors, points, or blank gaps 1–32 (default 16 for anchors, 5 for deepest/farthest/coverage; coverage caps at 16)",

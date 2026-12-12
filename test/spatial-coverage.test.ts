@@ -354,7 +354,7 @@ test("spatial.query surfaces coverage (2D blank map) in the 95-char preview and 
     input: { fields: Record<string, unknown> };
   };
 
-  assert.equal(skill.definition.version, "1.0.4");
+  assert.equal(skill.definition.version, "1.0.5");
   const preview = skill.definition.description.slice(0, 95);
   assert.match(preview, /coverage \(2D blank map\)/, `preview was: ${preview}`);
   const topFields = Object.keys(inputContract.input.fields).slice(0, 7);

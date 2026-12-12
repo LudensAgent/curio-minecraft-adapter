@@ -110,12 +110,12 @@ test("committed Base declarations parse and match the manifest summary", async (
   );
   const upgradedTo101 = new Set([
     "block.place_torch",
+    "entity.observe",
     "furnace.operate",
     "item.equip",
     "item.toss",
     "look",
     "move.travel_to",
-    "spatial.query",
     "move.retreat",
     "item.use_hold",
     "player.status",
@@ -126,6 +126,7 @@ test("committed Base declarations parse and match the manifest summary", async (
   ]);
   const upgradedTo102 = new Set(["block.mine", "interact", "shield.guard"]);
   const upgradedTo103 = new Set(["block.gather", "move.explore_toward", "build.apply_batch", "item.use"]);
+  const upgradedTo105 = new Set(["spatial.query"]);
   const upgradedTo106 = new Set(["entity.engage", "block.excavate"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");
@@ -134,6 +135,7 @@ test("committed Base declarations parse and match the manifest summary", async (
       asset.declaration.definition.version,
       asset.declaration.definition.skillId === "projectile.deflect" ? "2.0.1"
         : upgradedTo106.has(asset.declaration.definition.skillId) ? "1.0.6"
+        : upgradedTo105.has(asset.declaration.definition.skillId) ? "1.0.5"
         : upgradedTo103.has(asset.declaration.definition.skillId) ? "1.0.3"
         : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
         : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0",

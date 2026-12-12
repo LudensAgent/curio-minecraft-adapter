@@ -606,3 +606,122 @@ test("entity.engage invokes markTrackedMobGone on kill, entityId fallback remove
     target: { uuid: "uuid-engage-sheep", entityId: "12" },
   });
 });
+
+test("entity.observe surfaces remembered tracked mobs outside live matches in summary while keeping entities[] strictly live", async () => {
+  const trackedCounts = [
+    { category: "place" as const, label: "pig", count: 4 },
+    { category: "place" as const, label: "cow", count: 2 },
+    { category: "place" as const, label: "villager", count: 2 },
+    { category: "place" as const, label: "sheep", count: 1 },
+    { category: "place" as const, label: "chicken", count: 1 },
+    { category: "place" as const, label: "horse", count: 1 },
+    { category: "place" as const, label: "wolf", count: 1 },
+  ] as const;
+  const spatial: MinecraftCapabilitySpatialPort = {
+    ingestSnapshot: async () => ({ ok: true }),
+    summarizeTrackedMobs: (dim) => (dim === "overworld" ? trackedCounts : []),
+  };
+  const body = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [
+      { id: 10, type: "hostile", name: "zombie", position: { x: 5.5, y: 64, z: 0.5 } },
+      { id: 11, type: "animal", name: "cow", position: { x: 3.5, y: 64, z: 0.5 } },
+      { id: 12, type: "animal", name: "sheep", position: { x: 4.5, y: 64, z: 0.5 } },
+    ],
+  });
+  const caps = createMinecraftCapabilities({ body, spatial });
+
+  const cases = [
+    {
+      label: "passive scan subtracts live cow & sheep, keeps entities[] live, caps summary at 6 + overflow",
+      request: { filterType: "passive" as const },
+      expectedLiveNames: ["cow", "sheep"],
+      expectedRemembered:
+        "; remembered_mobs (spatial memory outside live matches; query coords via spatial.query): [pig=4, cow=1, villager=2, chicken=1, horse=1, wolf=1]",
+    },
+    {
+      label: "nameContains=sheep omits remembered_mobs when the only remembered sheep is already live",
+      request: { filterType: "passive" as const, nameContains: "sheep" },
+      expectedLiveNames: ["sheep"],
+      expectedRemembered: null,
+    },
+    {
+      label: "nameContains=pig surfaces remembered pigs even when 0 pigs are live",
+      request: { filterType: "passive" as const, nameContains: "pig" },
+      expectedLiveNames: [],
+      expectedRemembered:
+        "; remembered_mobs (spatial memory outside live matches; query coords via spatial.query): [pig=4]",
+    },
+    {
+      label: "overview alias nameContains=animals surfaces all remembered mobs outside live matches",
+      request: { nameContains: "animals" },
+      expectedLiveNames: [],
+      expectedRemembered:
+        "; remembered_mobs (spatial memory outside live matches; query coords via spatial.query): [pig=4, cow=2, villager=2, sheep=1, chicken=1, horse=1, +1 more]",
+    },
+    {
+      label: "filterType=other with nameContains=villager surfaces remembered villagers",
+      request: { filterType: "other" as const, nameContains: "villager" },
+      expectedLiveNames: [],
+      expectedRemembered:
+        "; remembered_mobs (spatial memory outside live matches; query coords via spatial.query): [villager=2]",
+    },
+    {
+      label: "filterType=other with non-tracked nameContains=boat omits remembered_mobs",
+      request: { filterType: "other" as const, nameContains: "boat" },
+      expectedLiveNames: [],
+      expectedRemembered: null,
+    },
+    {
+      label: "filterType=hostile never attaches remembered_mobs",
+      request: { filterType: "hostile" as const },
+      expectedLiveNames: ["zombie"],
+      expectedRemembered: null,
+    },
+    {
+      label: "filterType=item never attaches remembered_mobs",
+      request: { filterType: "item" as const },
+      expectedLiveNames: [],
+      expectedRemembered: null,
+    },
+    {
+      label: "filterType=all with live passive mobs omits remembered_mobs to stay concise",
+      request: { filterType: "all" as const },
+      expectedLiveNames: ["cow", "sheep", "zombie"],
+      expectedRemembered: null,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const res = caps.observeEntities(tc.request);
+    assert.equal(res.status, "completed", tc.label);
+    assert.deepEqual(
+      res.entities.map((e) => e.name),
+      tc.expectedLiveNames,
+      `${tc.label}: entities[] must stay live-only`
+    );
+    if (tc.expectedRemembered === null) {
+      assert.doesNotMatch(res.summary, /remembered_mobs/, `${tc.label}: ${res.summary}`);
+    } else {
+      assert.ok(
+        res.summary.endsWith(tc.expectedRemembered),
+        `${tc.label}: expected suffix ${tc.expectedRemembered}, got ${res.summary}`
+      );
+    }
+  }
+
+  // When filterType=all sees only hostile/non-passive live entities (0 live passive mobs), surface remembered_mobs.
+  const hostileOnlyBody = createCapabilityBody({
+    position: { x: 0.5, y: 64, z: 0.5 },
+    entities: [{ id: 20, type: "hostile", name: "zombie", position: { x: 5.5, y: 64, z: 0.5 } }],
+  });
+  const hostileOnlyCaps = createMinecraftCapabilities({ body: hostileOnlyBody, spatial });
+  const hostileOnlyAll = hostileOnlyCaps.observeEntities({ filterType: "all" });
+  assert.deepEqual(hostileOnlyAll.entities.map((e) => e.name), ["zombie"]);
+  assert.ok(
+    hostileOnlyAll.summary.endsWith(
+      "; remembered_mobs (spatial memory outside live matches; query coords via spatial.query): [pig=4, cow=2, villager=2, sheep=1, chicken=1, horse=1, +1 more]"
+    ),
+    hostileOnlyAll.summary
+  );
+});

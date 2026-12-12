@@ -8,6 +8,7 @@
  */
 
 import { finiteNumber, isRecord, normalizeYaw } from "../actions/targets.ts";
+import { matchesSpatialMobOverviewQuery } from "../spatial/semantics.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import { isCarriedEdibleItem, summarizeCarriedEdibleItems } from "../perception/food.ts";
 import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
@@ -750,6 +751,45 @@ export function observeEntities(
         }).join(", ") + "]";
     }
   }
+  // Remembered passive/village mobs in spatial memory are not live entity samples.
+  // Surface only species counts outside current live matches in `summary` so
+  // `entities[]` stays purely live-observed.
+  let rememberedMobsTag = "";
+  const shouldCheckRememberedMobs =
+    dimension !== null &&
+    typeof deps.spatial?.summarizeTrackedMobs === "function" &&
+    (filterType === "passive" ||
+      (filterType === "all" &&
+        (needle.length > 0 || !matches.some((entity) => entity.type === "passive"))) ||
+      (filterType === "other" && needle.length > 0));
+  if (shouldCheckRememberedMobs) {
+    const overviewNeedle = needle.length > 0 && matchesSpatialMobOverviewQuery(needle);
+    const liveCounts = new Map<string, number>();
+    for (const entity of matches) {
+      const bare = entity.name.toLowerCase().replace(/^minecraft:/, "");
+      liveCounts.set(bare, (liveCounts.get(bare) ?? 0) + 1);
+    }
+    const rememberedMobs = deps.spatial!.summarizeTrackedMobs!(dimension).flatMap(
+      ({ label, count }) => {
+        const bare = label.toLowerCase().replace(/^minecraft:/, "");
+        if (needle.length > 0 && !overviewNeedle && !bare.includes(needle)) {
+          return [];
+        }
+        const outsideCount = count - (liveCounts.get(bare) ?? 0);
+        return outsideCount > 0 ? [{ label: bare, count: outsideCount }] : [];
+      }
+    );
+    if (rememberedMobs.length > 0) {
+      const shown = rememberedMobs
+        .slice(0, 6)
+        .map(({ label, count }) => `${label}=${count}`);
+      if (rememberedMobs.length > shown.length) {
+        shown.push(`+${rememberedMobs.length - shown.length} more`);
+      }
+      rememberedMobsTag =
+        `; remembered_mobs (spatial memory outside live matches; query coords via spatial.query): [${shown.join(", ")}]`;
+    }
+  }
   let samplingNote = "";
   if (entityCapReached) {
     samplingNote = observed.length >= entityCap
@@ -772,8 +812,11 @@ export function observeEntities(
   if (entities.length > preview.length) preview.push(`+${entities.length - preview.length} more`);
   const summary = `Returned ${entities.length} of ${matches.length} matching entities from ${observed.length} observed` +
     ` (loaded entities within ${snapshotRadius}m, line-of-sight filter excludes observed terrain occlusion)${samplingNote}${rememberedTag}`;
+  const fullSummary = preview.length === 0
+    ? `${summary}${rememberedMobsTag}`
+    : `${summary}: [${preview.join(", ")}]${rememberedMobsTag}`;
   return { ...capabilityResultBase(context, { ...capture, status: "completed", stopReason: null,
-    summary: preview.length === 0 ? summary : `${summary}: [${preview.join(", ")}]` }),
+    summary: fullSummary }),
     playerPosition, dimension,
     totalObserved: observed.length, truncated: matches.length > entities.length, entities };
 }
