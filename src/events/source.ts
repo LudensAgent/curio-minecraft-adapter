@@ -199,6 +199,7 @@ export type MinecraftEventFacts =
       readonly type: "player.death";
       readonly position?: string;
       readonly lastHurtSource?: string;
+      readonly light?: string;
       readonly oxygen?: number;
       readonly food?: number;
       readonly preDeathInventory?: string;
@@ -937,6 +938,7 @@ function summaryOf(facts: MinecraftEventFacts): string {
       if (facts.lastHurtSource !== undefined) {
         details.push(`last_hurt_by=${facts.lastHurtSource}`);
       }
+      if (facts.light !== undefined) details.push(facts.light);
       if (facts.oxygen !== undefined) details.push(`oxygen=${facts.oxygen}/20`);
       if (facts.food !== undefined) details.push(`food=${facts.food}/20`);
       if (facts.preDeathInventory !== undefined) {

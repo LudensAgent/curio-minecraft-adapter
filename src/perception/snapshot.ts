@@ -1263,6 +1263,38 @@ function formatOverworldFeetLight(
   return `light=(block=${blockLight ?? "?"}, sky_exposure=${skyLight ?? "?"})`;
 }
 
+/**
+ * Reads and formats the Overworld local light fact at a given integer block
+ * cell. Returns `null` outside the Overworld or when the block/light reading is
+ * unavailable.
+ */
+export function readOverworldFeetLightSummary(
+  bot: MinecraftSnapshotBotView,
+  dimension: string,
+  position: { readonly x: number; readonly y: number; readonly z: number }
+): string | null {
+  if (dimension !== "overworld" || typeof bot.blockAt !== "function") {
+    return null;
+  }
+  let feetBlock: unknown;
+  try {
+    feetBlock = bot.blockAt(new Vec3(position.x, position.y, position.z));
+  } catch {
+    return null;
+  }
+  const feetBlockName = blockNameOf(feetBlock);
+  return formatOverworldFeetLight(
+    bot,
+    dimension,
+    readObservedWorldDaylight(bot),
+    position.x,
+    position.y,
+    position.z,
+    feetBlock,
+    feetBlockName
+  );
+}
+
 function trackedEntityOf(entities: unknown, id: number): Record<string, unknown> | null {
   if (!isRecord(entities)) return null;
   const indexed = recordOf(entities[id]);

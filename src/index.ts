@@ -33,6 +33,7 @@ import {
 import {
   captureMinecraftSnapshot,
   createBlockEnclosureCheck,
+  readOverworldFeetLightSummary,
   readOwnOxygenLevel,
   type CaptureMinecraftSnapshotInput,
   type MinecraftBlockPosition,
@@ -2021,12 +2022,21 @@ export function createMinecraftAdapter(
               lastHurtSource !== null && diedAt - lastHurtAt <= 15_000
                 ? lastHurtSource
                 : undefined;
+            const light =
+              px !== null && py !== null && pz !== null
+                ? readOverworldFeetLightSummary(
+                    bot as unknown as MinecraftSnapshotBotView,
+                    observedDimension,
+                    { x: Math.floor(px), y: Math.floor(py + 0.15), z: Math.floor(pz) }
+                  ) ?? undefined
+                : undefined;
             const oxygen = normalizedOxygenOf(bot) ?? lastOxygen;
             const food = finiteOrNull(bot.food);
             return {
               type: "player.death" as const,
               ...(position === undefined ? {} : { position }),
               ...(recentHurt === undefined ? {} : { lastHurtSource: recentHurt }),
+              ...(light === undefined ? {} : { light }),
               ...(oxygen !== null && oxygen <= 10 ? { oxygen } : {}),
               ...(food !== null && food <= 0 ? { food } : {}),
               ...(preDeathInventory === undefined ? {} : { preDeathInventory }),

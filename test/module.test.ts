@@ -2123,3 +2123,49 @@ test("gameAdapterPort.getInitialContext exposes the Minecraft Java version and O
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("spatial_memory labels measured vertical/stair corridors as visited descents rather than measured shafts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-visited-descents-"));
+  const steps = Array.from({ length: 13 }, (_, i) => ({ x: 0, y: 70 - i, z: -i }));
+  const transport = createActionTransport({
+    dimension: "overworld",
+    onGround: true,
+    blocks: steps.map(({ x, y, z }) => ({
+      position: { x, y: y - 1, z },
+      name: "stone",
+    })),
+  });
+  let now = 1_700_000_000_000;
+  const module = createMinecraftAdapterModule({
+    createBot: transport.createBot,
+    spatial: true,
+  });
+  const host = (await module.createHost({
+    ...(await moduleHostInput(directory, transport)),
+    clock: () => now,
+  })) as MinecraftAdapterHost;
+  try {
+    const lease = host.openLease({ portId: "port-descents", scopeId: "scope-descents" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "descents bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await initialized;
+    bot.entity.onGround = true;
+    for (const { x, y, z } of steps) {
+      now += 1_000;
+      bot.setPosition(x + 0.5, y, z + 0.5);
+      host.subscribeObservations?.(() => {})?.();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const memory = host
+      .readRunObservations?.()
+      .find((obs) => obs.id === "minecraft:spatial_memory:overworld");
+    assert.ok(memory, "overworld spatial_memory observation emitted");
+    assert.match(memory.summary, /visited descents:.*\[stair\]/, memory.summary);
+    assert.doesNotMatch(memory.summary, /measured shafts:/, memory.summary);
+  } finally {
+    await host.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

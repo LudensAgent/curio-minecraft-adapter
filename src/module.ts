@@ -3536,7 +3536,7 @@ class Host implements MinecraftAdapterHost {
                   Math.hypot(entry.x - bottom.x, entry.z - bottom.z) <= 2 ? "vertical" : "stair";
                 return `(${entry.x},${entry.y},${entry.z})->(${bottom.x},${bottom.y},${bottom.z}) [${kind}]`;
               });
-              parts.push(`measured shafts: ${formattedShafts.join(", ")}`);
+              parts.push(`visited descents: ${formattedShafts.join(", ")}`);
             }
             const undergroundVisited = formatUndergroundVisitedSummary(footprints, {
               dimension: dim,

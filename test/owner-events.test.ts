@@ -1750,3 +1750,92 @@ test("entity.approached detects unoccluded aerial ghasts up to 64 blocks while r
     await closing;
   });
 });
+
+test("player.death records observed Overworld local light facts and omits light outside Overworld or when unreadable", async () => {
+  const cases = [
+    {
+      label: "enclosed Overworld cave at night reports light=0/15 (block=0, sky=0) independent of night",
+      dimension: "overworld",
+      time: { timeOfDay: 18_000, isDay: false },
+      feetBlock: { name: "air", light: 0, skyLight: 0 },
+      lastHurtBy: "creeper",
+      expectedLight: "light=0/15 (block=0, sky=0)",
+    },
+    {
+      label: "surface Overworld at night reports effective light with night tag",
+      dimension: "overworld",
+      time: { timeOfDay: 18_000, isDay: false },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      lastHurtBy: "skeleton",
+      expectedLight: "light=4/15 (block=0, sky=15, night)",
+    },
+    {
+      label: "Nether omits Overworld light fact",
+      dimension: "the_nether",
+      time: { timeOfDay: 18_000, isDay: false },
+      feetBlock: { name: "air", light: 0, skyLight: 0 },
+      lastHurtBy: "blaze",
+      expectedLight: undefined,
+    },
+    {
+      label: "throwing blockAt omits light fact without failing death capture",
+      dimension: "overworld",
+      time: { timeOfDay: 6_000, isDay: true },
+      feetBlock: "throw" as const,
+      lastHurtBy: "zombie",
+      expectedLight: undefined,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    let clockMs = NOW;
+    const transport = createTransport();
+    const adapter = createAdapter(transport, { now: () => clockMs });
+    const source = rawEvents();
+    await source.subscribe(adapter);
+    await start(adapter, transport);
+    const bot = transport.bots[0];
+    const slots: Array<Record<string, unknown> | null> = Array.from({ length: 46 }, () => null);
+    slots[36] = { name: "iron_sword", count: 1, maxDurability: 250, stackSize: 1 };
+    Object.assign(bot, {
+      health: 4,
+      food: 20,
+      oxygenLevel: 20,
+      game: { dimension: tc.dimension },
+      time: tc.time,
+      entity: { id: 1, position: { x: 12.4, y: 41.0, z: -8.6 }, eyeHeight: 1.62 },
+      inventory: { ...bot.inventory, slots },
+      blockAt: () => {
+        if (tc.feetBlock === "throw") throw new Error("unloaded chunk");
+        return tc.feetBlock;
+      },
+    });
+    // Trigger dimension sync before death if non-overworld.
+    if (tc.dimension !== "overworld") {
+      bot.emit("game");
+    }
+    bot.emit("entityHurt", bot.entity, { id: 77, name: tc.lastHurtBy });
+    clockMs += 1_000;
+    bot.emit("death");
+
+    const death = source.events.find((e) => e.facts.type === "player.death");
+    assert.ok(death && death.facts.type === "player.death", tc.label);
+    assert.equal(death.facts.light, tc.expectedLight, tc.label);
+    const normalizer = adapter.createEventNormalizer("session-light");
+    const signal = normalizer.normalize(death);
+    assert.ok(signal && !Array.isArray(signal), tc.label);
+    if (tc.expectedLight !== undefined) {
+      assert.ok(signal.summary.includes(tc.expectedLight), `${tc.label}: ${signal.summary}`);
+      // Light fact must appear before pre_death_inventory so 120-char setback summaries retain it.
+      const lightIndex = signal.summary.indexOf(tc.expectedLight);
+      const invIndex = signal.summary.indexOf("pre_death_inventory=");
+      assert.ok(lightIndex >= 0 && invIndex > lightIndex, `${tc.label}: light before inventory`);
+    } else {
+      assert.doesNotMatch(signal.summary, /light=/, tc.label);
+    }
+
+    const closing = adapter.shutdown();
+    bot.emit("end", "client");
+    await closing;
+  }
+});
