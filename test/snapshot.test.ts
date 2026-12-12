@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import test from "node:test";
 
@@ -4241,6 +4242,19 @@ test("status_summary surfaces last_death within 5-minute TTL and clears on disco
       expected: "last_death=(12,64,-20) in the_nether 300s ago",
     },
     {
+      label: "dropped state with unreadable inventory falls back to preDeathInventory as missing_since_death",
+      dimension: "overworld",
+      capturedAt: NOW + 45_000,
+      lastDeath: {
+        position: { x: 92, y: 82, z: 46 },
+        dimension: "overworld",
+        diedAt: NOW,
+        inventoryState: "dropped" as const,
+        preDeathInventory: "stone_sword x1, cobblestone x32",
+      },
+      expected: "last_death=(92,82,46) ~59m (SE +11y) 45s ago [missing_since_death: stone_sword x1, cobblestone x32]",
+    },
+    {
       label: "expired beyond 5-minute despawn window is omitted",
       dimension: "overworld",
       capturedAt: NOW + 300_001,
@@ -4285,58 +4299,158 @@ test("status_summary surfaces last_death within 5-minute TTL and clears on disco
     }
   }
 
-  // End-to-end adapter lifecycle: death -> respawn preserves lastDeath, disconnect clears it.
+  // End-to-end adapter lifecycle: keepInventory=false (dropped -> partial -> recovered),
+  // keepInventory=true (retained latch even after depositing items to chest), posless clear, disconnect clear.
   const emptySlots = () =>
     Array.from<Record<string, unknown> | null>({ length: 46 }, () => null);
   let clockMs = NOW;
-  const transport = createTransport();
-  const adapter = createAdapter(transport, { now: () => clockMs });
-  await start(adapter, transport);
-  const bot = transport.bots[0]!;
-  const slots = emptySlots();
-  slots[36] = { name: "stone_sword", count: 1, maxDurability: 131, stackSize: 1 };
-  Object.assign(bot, {
+  const transportWithClient = createTransport();
+  const realClient = new EventEmitter();
+  const adapterWithClient = createAdapter(
+    {
+      createBot(opts) {
+        const created = transportWithClient.createBot(opts);
+        Object.assign(created, { _client: realClient });
+        return created;
+      },
+    },
+    { now: () => clockMs }
+  );
+  await start(adapterWithClient, transportWithClient);
+  const liveBot = transportWithClient.bots[0]!;
+
+  // 1. keepInventory=false: stale pre-window_items snapshot stays pending (no premature retained latch),
+  //    then empty window_items marks dropped, partial pickup shrinks missing list, full recovery clears it.
+  const preSlots = emptySlots();
+  preSlots[36] = { name: "stone_sword", count: 1, maxDurability: 131, stackSize: 1 };
+  preSlots[9] = { name: "cobblestone", count: 32, stackSize: 64 };
+  Object.assign(liveBot, {
     health: 0,
     food: 14,
     entity: { position: { x: 92.4, y: 82, z: 46.2 } },
-    inventory: { slots },
+    inventory: { slots: preSlots },
   });
-  bot.emit("death");
-  clockMs += 15_000;
-  bot.emit("respawn");
-  Object.assign(bot, {
+  liveBot.emit("death");
+  const whileDead = byKey(adapterWithClient.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(whileDead?.type, "string");
+  assert.ok(whileDead.value.includes("last_death=(92,82,46) ~0m 0s ago"), whileDead.value);
+  assert.equal(whileDead.value.includes("missing_since_death"), false, whileDead.value);
+  assert.equal(whileDead.value.includes("inventory kept"), false, whileDead.value);
+
+  clockMs += 200;
+  liveBot.emit("respawn");
+  Object.assign(liveBot, {
     health: 20,
     food: 20,
     entity: { position: { x: 55.5, y: 71, z: 2.5 } },
-    inventory: { slots: emptySlots() },
   });
-  const afterRespawn = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
-  assert.equal(afterRespawn?.type, "string");
+  // Before window_items arrives (<1s), stale full slots must NOT prematurely latch "retained".
+  const beforeSync = byKey(adapterWithClient.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(beforeSync?.type, "string");
+  assert.equal(beforeSync.value.includes("inventory kept"), false, beforeSync.value);
+
+  // Server sends empty window_items (keepInventory=false).
+  clockMs += 14_800;
+  liveBot.inventory = { slots: emptySlots() };
+  realClient.emit("window_items", { windowId: 0, items: [] });
+  const afterDropRespawn = byKey(adapterWithClient.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterDropRespawn?.type, "string");
   assert.ok(
-    afterRespawn.value.includes("last_death=(92,82,46) ~59m (SE +11y) 15s ago [pre_death_inventory: stone_sword x1]"),
-    afterRespawn.value
+    afterDropRespawn.value.includes(
+      "last_death=(92,82,46) ~59m (SE +11y) 15s ago [missing_since_death: stone_sword x1, cobblestone x32]"
+    ),
+    afterDropRespawn.value
   );
 
-  // Same adapter instance: a subsequent death without finite coordinates clears prior lastDeath,
-  // and disconnect transitions snapshot to offline without leaking stale status_summary.
-  Object.assign(bot, {
+  // Partial pickup: stone_sword recovered, cobblestone still missing.
+  const partialSlots = emptySlots();
+  partialSlots[36] = { name: "stone_sword", count: 1, maxDurability: 131, stackSize: 1 };
+  liveBot.inventory = { slots: partialSlots };
+  clockMs += 10_000;
+  const afterPartialPickup = byKey(adapterWithClient.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterPartialPickup?.type, "string");
+  assert.ok(
+    afterPartialPickup.value.includes(
+      "last_death=(92,82,46) ~59m (SE +11y) 25s ago [missing_since_death: cobblestone x32]"
+    ),
+    afterPartialPickup.value
+  );
+
+  // Full recovery: all pre-death items back in inventory.
+  partialSlots[9] = { name: "cobblestone", count: 32, stackSize: 64 };
+  clockMs += 5_000;
+  const afterFullPickup = byKey(adapterWithClient.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterFullPickup?.type, "string");
+  assert.ok(
+    afterFullPickup.value.includes(
+      "last_death=(92,82,46) ~59m (SE +11y) 30s ago (pre-death items back in inventory)"
+    ),
+    afterFullPickup.value
+  );
+
+  // 2. keepInventory=true: items remain after respawn + window_items -> latches "retained"
+  //    and stays "retained" even after the player later deposits items into a chest.
+  const keptSlots = emptySlots();
+  keptSlots[36] = { name: "diamond_pickaxe", count: 1, maxDurability: 1561, stackSize: 1 };
+  keptSlots[9] = { name: "obsidian", count: 10, stackSize: 64 };
+  Object.assign(liveBot, {
+    health: 0,
+    entity: { position: { x: 50.2, y: 62, z: 18.4 } },
+    inventory: { slots: keptSlots },
+  });
+  clockMs += 5_000;
+  liveBot.emit("death");
+  clockMs += 2_000;
+  liveBot.emit("respawn");
+  Object.assign(liveBot, {
+    health: 20,
+    entity: { position: { x: 92.5, y: 82, z: 45.5 } },
+  });
+  realClient.emit("window_items", { windowId: 0, items: [] });
+  const afterKeepRespawn = byKey(adapterWithClient.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterKeepRespawn?.type, "string");
+  assert.ok(
+    afterKeepRespawn.value.includes(
+      "last_death=(50,62,18) ~54m (NW -20y) 2s ago (inventory kept on death; no items lost)"
+    ),
+    afterKeepRespawn.value
+  );
+  assert.equal(afterKeepRespawn.value.includes("pre_death_inventory"), false, afterKeepRespawn.value);
+  assert.equal(afterKeepRespawn.value.includes("missing_since_death"), false, afterKeepRespawn.value);
+
+  // Depositing all items into a chest later must NOT flip a retained death into missing_since_death.
+  liveBot.inventory = { slots: emptySlots() };
+  clockMs += 30_000;
+  const afterChestDeposit = byKey(adapterWithClient.captureSnapshot()).get("self.status_summary")?.value;
+  assert.equal(afterChestDeposit?.type, "string");
+  assert.ok(
+    afterChestDeposit.value.includes(
+      "last_death=(50,62,18) ~54m (NW -20y) 32s ago (inventory kept on death; no items lost)"
+    ),
+    afterChestDeposit.value
+  );
+  assert.equal(afterChestDeposit.value.includes("missing_since_death"), false, afterChestDeposit.value);
+
+  // 3. Same adapter instance: a subsequent death without finite coordinates clears prior lastDeath,
+  //    and disconnect transitions snapshot to offline without leaking stale status_summary.
+  Object.assign(liveBot, {
     health: 0,
     entity: { position: null },
     inventory: { slots: emptySlots() },
   });
   clockMs += 5_000;
-  bot.emit("death");
-  bot.emit("respawn");
-  Object.assign(bot, {
+  liveBot.emit("death");
+  liveBot.emit("respawn");
+  Object.assign(liveBot, {
     health: 20,
     entity: { position: { x: 55.5, y: 71, z: 2.5 } },
   });
-  const afterPoslessDeath = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+  const afterPoslessDeath = byKey(adapterWithClient.captureSnapshot()).get("self.status_summary")?.value;
   assert.equal(afterPoslessDeath?.type, "string");
   assert.equal(afterPoslessDeath.value.includes("last_death="), false, afterPoslessDeath.value);
 
-  bot.emit("end", "socket_closed");
-  const whileOffline = adapter.captureSnapshot();
+  liveBot.emit("end", "socket_closed");
+  const whileOffline = adapterWithClient.captureSnapshot();
   assert.equal(whileOffline.onlineState, "offline");
   assert.equal(byKey(whileOffline).get("self.status_summary"), undefined);
 });

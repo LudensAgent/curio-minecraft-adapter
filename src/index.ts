@@ -33,11 +33,15 @@ import {
 import {
   captureMinecraftSnapshot,
   createBlockEnclosureCheck,
+  formatInventorySummaryList,
+  readCarriedInventoryCounts,
   readOverworldFeetLightSummary,
   readOwnOxygenLevel,
   type CaptureMinecraftSnapshotInput,
   type MinecraftBlockPosition,
   type MinecraftLastDeathFact,
+  type MinecraftLastDeathInventoryState,
+  type MinecraftLastDeathItem,
   type MinecraftObservationSnapshot,
   type MinecraftSnapshotBotView,
   type MinecraftSnapshotOnlineState,
@@ -732,6 +736,7 @@ interface ConnectionHandlers {
   readonly soundEffectPacket: (packet?: unknown) => void;
   readonly explosionPacket: (packet?: unknown) => void;
   readonly worldEvent: (packet?: unknown) => void;
+  readonly windowItemsPacket: (packet?: unknown) => void;
 }
 
 interface Connection {
@@ -1252,8 +1257,47 @@ export function createMinecraftAdapter(
   let sourceEpoch = 0;
   let observedDimension = UNKNOWN_DIMENSION;
   let observedVersion: string | null = null;
+  interface InternalLastDeathState {
+    readonly position: MinecraftBlockPosition;
+    readonly dimension: string;
+    readonly diedAt: number;
+    readonly preDeathInventory?: string;
+    readonly preDeathItems: ReadonlyMap<string, MinecraftLastDeathItem>;
+    respawnedAt: number | null;
+    inventorySyncedAfterRespawn: boolean;
+    inventoryState: MinecraftLastDeathInventoryState;
+  }
+
   let personalRespawn: { readonly position: MinecraftBlockPosition; readonly dimension: string } | null = null;
-  let lastDeath: MinecraftLastDeathFact | null = null;
+  let lastDeath: InternalLastDeathState | null = null;
+
+  const LAST_DEATH_RETAIN_GRACE_MS = 1_000;
+
+  function reconcileLastDeathInventory(bot: MinecraftOwnedBot, at: number): void {
+    if (lastDeath === null || lastDeath.inventoryState !== "pending") return;
+    if (lastDeath.respawnedAt === null) return;
+    const health = finiteOrNull(bot.health);
+    if (health !== null && health <= 0) return;
+    const currentItems = readCarriedInventoryCounts(
+      bot as unknown as MinecraftSnapshotBotView
+    );
+    if (currentItems === null) return;
+    for (const [name, info] of lastDeath.preDeathItems) {
+      if ((currentItems.get(name)?.count ?? 0) < info.count) {
+        lastDeath.inventoryState = "dropped";
+        return;
+      }
+    }
+    const hasClientListener =
+      typeof (bot as MinecraftBotWithClient)._client?.on === "function";
+    if (
+      lastDeath.inventorySyncedAfterRespawn ||
+      !hasClientListener ||
+      at - lastDeath.respawnedAt >= LAST_DEATH_RETAIN_GRACE_MS
+    ) {
+      lastDeath.inventoryState = "retained";
+    }
+  }
   let lastHealth: number | null = null;
   let lastFood: number | null = null;
   let lastOxygen: number | null = null;
@@ -1346,6 +1390,7 @@ export function createMinecraftAdapter(
       client?.removeListener?.("attach_entity", connection.handlers.attachEntityPacket);
       client?.removeListener?.("set_passengers", connection.handlers.passengersPacket);
       client?.removeListener?.("explosion", connection.handlers.explosionPacket);
+      client?.removeListener?.("window_items", connection.handlers.windowItemsPacket);
     }
     leashTracker.clear();
   }
@@ -1956,41 +2001,10 @@ export function createMinecraftAdapter(
         end: (reason?: unknown) => handleEnd(connection, reason),
         death: () => {
           if (!isActive(connection) || eventsClosing) return;
-          const preDeathInventory = (() => {
-            const slots = bot.inventory?.slots;
-            if (!Array.isArray(slots)) return undefined;
-            const upper = Math.min(slots.length, 46);
-            const grouped = new Map<string, { count: number; equipmentLike: boolean }>();
-            for (let index = 5; index < upper; index += 1) {
-              const item = recordOrNull(slots[index]);
-              if (item === null || !isNonEmptyString(item.name)) continue;
-              const rawCount = finiteOrNull(item.count);
-              const count = rawCount !== null && rawCount > 0 ? Math.trunc(rawCount) : 0;
-              if (count <= 0) continue;
-              const equipmentLike =
-                (isDurability(item.maxDurability) && item.maxDurability > 0) ||
-                item.stackSize === 1;
-              const existing = grouped.get(item.name);
-              if (existing !== undefined) {
-                existing.count += count;
-                existing.equipmentLike = existing.equipmentLike || equipmentLike;
-              } else {
-                grouped.set(item.name, { count, equipmentLike });
-              }
-            }
-            if (grouped.size === 0) return undefined;
-            const sorted = [...grouped.entries()].sort(
-              ([leftName, left], [rightName, right]) =>
-                Number(right.equipmentLike) - Number(left.equipmentLike) ||
-                right.count - left.count ||
-                (leftName < rightName ? -1 : leftName > rightName ? 1 : 0)
-            );
-            const head = sorted.slice(0, 6).map(([name, info]) => `${name} x${info.count}`);
-            if (sorted.length > head.length) {
-              head.push(`+${sorted.length - head.length} more`);
-            }
-            return head.join(", ");
-          })();
+          const preDeathItems =
+            readCarriedInventoryCounts(bot as unknown as MinecraftSnapshotBotView) ??
+            new Map<string, MinecraftLastDeathItem>();
+          const preDeathInventory = formatInventorySummaryList(preDeathItems);
           resetEquipment();
           connection.dimensionPoseSettled = false;
           leashTracker.handleEntityGone(selfEntityIdOf(bot));
@@ -2017,6 +2031,10 @@ export function createMinecraftAdapter(
                     dimension: observedDimension,
                     diedAt,
                     ...(preDeathInventory === undefined ? {} : { preDeathInventory }),
+                    preDeathItems,
+                    respawnedAt: null,
+                    inventorySyncedAfterRespawn: false,
+                    inventoryState: preDeathItems.size > 0 ? "pending" : "empty",
                   };
             const recentHurt =
               lastHurtSource !== null && diedAt - lastHurtAt <= 15_000
@@ -2075,6 +2093,10 @@ export function createMinecraftAdapter(
           resetEquipment();
           resetRespawnOxygen(bot);
           if (state !== "ready") return;
+          if (lastDeath !== null) {
+            lastDeath.respawnedAt = now();
+            lastDeath.inventorySyncedAfterRespawn = false;
+          }
           lastOxygen = normalizedOxygenOf(bot);
           lastHurtSource = null;
           lastHurtAt = 0;
@@ -2088,6 +2110,7 @@ export function createMinecraftAdapter(
           if (!isActive(connection) || eventsClosing) return;
           const health = finiteOrNull(bot.health);
           if (health !== null && health <= 0) connection.dimensionPoseSettled = false;
+          if (health !== null && health > 0) reconcileLastDeathInventory(bot, now());
           if (state === "starting" && health !== null && health <= 0) {
             refreshObservedDimension(connection, false);
             if (isNonEmptyString(bot.version)) observedVersion = bot.version;
@@ -2377,6 +2400,14 @@ export function createMinecraftAdapter(
           if (!isActive(connection)) return;
           leashTracker.handleAttachEntityPacket(packet);
         },
+        windowItemsPacket: (packet) => {
+          if (!isActive(connection) || state !== "ready" || eventsClosing) return;
+          if (recordOrNull(packet)?.windowId !== 0) return;
+          if (lastDeath !== null && lastDeath.respawnedAt !== null) {
+            lastDeath.inventorySyncedAfterRespawn = true;
+            reconcileLastDeathInventory(bot, now());
+          }
+        },
         passengersPacket: (packet) => {
           if (!isActive(connection)) return;
           const update = recordOrNull(packet);
@@ -2460,6 +2491,7 @@ export function createMinecraftAdapter(
       client.on("world_event", connection.handlers.worldEvent);
       client.on("attach_entity", connection.handlers.attachEntityPacket);
       client.on("set_passengers", connection.handlers.passengersPacket);
+      client.on("window_items", connection.handlers.windowItemsPacket);
     }
   }
 
@@ -2558,6 +2590,22 @@ export function createMinecraftAdapter(
     snapshotSeq += 1;
     const capturedAt = now();
     const bot = onlineState === "online" && active !== null ? active.bot : null;
+    if (bot !== null) {
+      reconcileLastDeathInventory(bot, capturedAt);
+    }
+    const lastDeathFact: MinecraftLastDeathFact | null =
+      lastDeath === null
+        ? null
+        : {
+            position: lastDeath.position,
+            dimension: lastDeath.dimension,
+            diedAt: lastDeath.diedAt,
+            ...(lastDeath.preDeathInventory === undefined
+              ? {}
+              : { preDeathInventory: lastDeath.preDeathInventory }),
+            preDeathItems: lastDeath.preDeathItems,
+            inventoryState: lastDeath.inventoryState,
+          };
     const unavailableReason =
       state === "starting" ? "starting" : state === "closing" ? "closing" : "offline";
     const input: CaptureMinecraftSnapshotInput = {
@@ -2577,7 +2625,7 @@ export function createMinecraftAdapter(
       ...(bot === null ? {} : { shieldBlocking: actionRuntime.port.blocking }),
       ...(bot === null ? {} : { floating: actionRuntime.port.floating, deflecting: actionRuntime.port.deflecting }),
       ...(bot === null ? {} : { leashHolders: leashTracker.snapshot() }),
-      ...(bot === null ? {} : { personalRespawn, lastDeath }),
+      ...(bot === null ? {} : { personalRespawn, lastDeath: lastDeathFact }),
       ...(onlineState === "online" ? {} : { unavailableReason }),
       ...(options === undefined ? {} : { options }),
     };

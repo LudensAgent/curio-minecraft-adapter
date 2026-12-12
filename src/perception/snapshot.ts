@@ -241,11 +241,91 @@ export interface MinecraftSnapshotBotView {
   entityAtCursor?(maxDistance?: number): unknown;
 }
 
+export interface MinecraftLastDeathItem {
+  readonly count: number;
+  readonly equipmentLike: boolean;
+}
+
+export type MinecraftLastDeathInventoryState =
+  | "pending"
+  | "retained"
+  | "dropped"
+  | "empty";
+
 export interface MinecraftLastDeathFact {
   readonly position: MinecraftBlockPosition;
   readonly dimension: string;
   readonly diedAt: number;
   readonly preDeathInventory?: string;
+  readonly preDeathItems?: ReadonlyMap<string, MinecraftLastDeathItem>;
+  readonly inventoryState?: MinecraftLastDeathInventoryState;
+}
+
+/**
+ * Reads carried item totals from player inventory slots (armor/main/hotbar/offhand,
+ * indices 5..45). Returns `null` when the inventory array is unreadable so callers
+ * never treat an unobserved inventory as empty.
+ */
+export function readCarriedInventoryCounts(
+  bot: MinecraftSnapshotBotView
+): Map<string, MinecraftLastDeathItem> | null {
+  const inventory = recordOf(bot.inventory);
+  const slots = inventory?.slots;
+  if (!Array.isArray(slots)) return null;
+  const upper = Math.min(slots.length, 46);
+  const grouped = new Map<string, { count: number; equipmentLike: boolean }>();
+  for (let index = 5; index < upper; index += 1) {
+    const item = recordOf(slots[index]);
+    if (item === null) continue;
+    const name = nonEmptyStringOrNull(item.name);
+    if (name === null) continue;
+    const rawCount = finiteNumberOrNull(item.count);
+    const count = rawCount !== null && rawCount > 0 ? Math.trunc(rawCount) : 0;
+    if (count <= 0) continue;
+    const maxDurability = finiteNumberOrNull(item.maxDurability);
+    const equipmentLike =
+      (maxDurability !== null && maxDurability > 0) || item.stackSize === 1;
+    const existing = grouped.get(name);
+    if (existing !== undefined) {
+      existing.count += count;
+      existing.equipmentLike = existing.equipmentLike || equipmentLike;
+    } else {
+      grouped.set(name, { count, equipmentLike });
+    }
+  }
+  return grouped;
+}
+
+/** Formats grouped carried/missing item counts, prioritizing equipment/single-stack items. */
+export function formatInventorySummaryList(
+  items: ReadonlyMap<string, MinecraftLastDeathItem>
+): string | undefined {
+  if (items.size === 0) return undefined;
+  const sorted = [...items.entries()].sort(
+    ([leftName, left], [rightName, right]) =>
+      Number(right.equipmentLike) - Number(left.equipmentLike) ||
+      right.count - left.count ||
+      (leftName < rightName ? -1 : leftName > rightName ? 1 : 0)
+  );
+  const head = sorted.slice(0, 6).map(([name, info]) => `${name} x${info.count}`);
+  if (sorted.length > head.length) {
+    head.push(`+${sorted.length - head.length} more`);
+  }
+  return head.join(", ");
+}
+
+function diffMissingInventory(
+  preDeathItems: ReadonlyMap<string, MinecraftLastDeathItem>,
+  currentItems: ReadonlyMap<string, MinecraftLastDeathItem>
+): Map<string, MinecraftLastDeathItem> {
+  const missing = new Map<string, MinecraftLastDeathItem>();
+  for (const [name, info] of preDeathItems) {
+    const missingCount = info.count - (currentItems.get(name)?.count ?? 0);
+    if (missingCount > 0) {
+      missing.set(name, { count: missingCount, equipmentLike: info.equipmentLike });
+    }
+  }
+  return missing;
 }
 
 export interface CaptureMinecraftSnapshotInput {
@@ -2115,10 +2195,27 @@ function selfStatusSummaryObservation(
       } else if (lastDeath.dimension !== "unknown" && lastDeath.dimension !== dimension) {
         locationTag = ` in ${lastDeath.dimension}`;
       }
-      const invSuffix =
+      let invSuffix = "";
+      if (lastDeath.inventoryState === "retained") {
+        invSuffix = " (inventory kept on death; no items lost)";
+      } else if (lastDeath.inventoryState === "dropped") {
+        const currentItems = readCarriedInventoryCounts(bot);
+        if (lastDeath.preDeathItems !== undefined && currentItems !== null) {
+          const missing = diffMissingInventory(lastDeath.preDeathItems, currentItems);
+          const formatted = formatInventorySummaryList(missing);
+          invSuffix =
+            formatted !== undefined
+              ? ` [missing_since_death: ${formatted}]`
+              : " (pre-death items back in inventory)";
+        } else if (lastDeath.preDeathInventory !== undefined) {
+          invSuffix = ` [missing_since_death: ${lastDeath.preDeathInventory}]`;
+        }
+      } else if (
+        lastDeath.inventoryState === undefined &&
         lastDeath.preDeathInventory !== undefined
-          ? ` [pre_death_inventory: ${lastDeath.preDeathInventory}]`
-          : "";
+      ) {
+        invSuffix = ` [pre_death_inventory: ${lastDeath.preDeathInventory}]`;
+      }
       parts.push(`last_death=${coords}${locationTag} ${Math.floor(deathAgeMs / 1_000)}s ago${invSuffix}`);
     }
   }
