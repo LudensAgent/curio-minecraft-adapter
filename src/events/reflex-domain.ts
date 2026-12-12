@@ -34,6 +34,17 @@ const INT_BLOCK_POS_SCHEMA = {
   optional: [],
 } as const;
 
+const ENTITY_PATH_BARRIER_SCHEMA = {
+  type: "object",
+  fields: {
+    block: { type: "string" },
+    label: { type: "string" },
+    position: INT_BLOCK_POS_SCHEMA,
+    open: { type: "boolean" },
+  },
+  optional: ["open"],
+} as const;
+
 const MINECRAFT_REFLEX_EVENT_SCHEMA_LIST: readonly ReflexEventSchemaDeclaration[] = [
   {
     eventType: "entity.approached",
@@ -48,8 +59,9 @@ const MINECRAFT_REFLEX_EVENT_SCHEMA_LIST: readonly ReflexEventSchemaDeclaration[
         distance: { type: "number" },
         position: VEC3_SCHEMA,
         aggressive: { type: "boolean" },
+        barrier: ENTITY_PATH_BARRIER_SCHEMA,
       },
-      optional: ["entityName", "entityType", "aggressive"],
+      optional: ["entityName", "entityType", "aggressive", "barrier"],
     },
   },
   {
@@ -189,9 +201,10 @@ const MINECRAFT_REFLEX_EVENT_SCHEMAS: readonly ReflexEventSchemaDeclaration[] =
 
 const MINECRAFT_REFLEX_DOMAIN_NOTES = [
   "Minecraft 1.20.1 event and capability facts:",
-  "- entity.approached fires for hostile, passive, and player entities; filter payload.entityType == \"hostile\" when targeting hostiles. When payload.barrier is present, a direct physical obstacle (wall, door, fence, glass pane) currently separates the player from the entity.",
-  "- entity.fuse fires when a creeper ignites; on sound-only triggers entityId/position/distance may be absent.",
+  "- entity.approached fires for hostile, passive, and player entities; filter payload.entityType == \"hostile\" when targeting hostiles. Hostile entities emit on entry within 10m and again when crossing inward past 8m, 5.5m, and 3.5m (otherwise throttled by a 15s / 2m-closer cooldown). When payload.barrier is present, a direct physical obstacle (wall, door, fence, glass pane) currently separates the player from the entity (use {field:\"payload.barrier\", op:\"exists\", value:false} to match unobstructed entities only).",
+  "- entity.fuse fires when a creeper ignites (in Minecraft 1.20.1, ignition typically begins within ~3 blocks and detonates after ~1.5s / 30 ticks unless the creeper dies or the player separates beyond ~7 blocks — faster than multi-second reasoning turns). On sound-only triggers entityId/position/distance may be absent.",
   "- world.hazard_exposed fires ONLY when a solid block breaks/updates to air and reveals an adjacent visible lava or water block (never for passive static lakes). isSource is true only when Mineflayer block property level === 0 (false when flowing or unknown). canFlowTowardPlayer is true only when position.y >= breachPosition.y and breachPosition.y >= floor(feet.y) - 1 (false for deep below-feet pits). adjacentSameFluidCount counts visually observed same-fluid blocks across the 4 horizontal and 1 upper neighbors of position; >= 2 indicates a multi-block pool where plugging breachPosition seals the opening, whereas 0 indicates an isolated pocket where plugging position extinguishes the source directly.",
+  "- Optional inventorySlot parameters (e.g. on item.equip or entity.engage.tool) resolve an unambiguous carried stack by item name dynamically when omitted; hardcoding a slot index fails if inventory slots shift or items are consumed.",
   "- Defensive blocking skills (e.g. projectile.deflect / combat.shield_block) require a shield in current inventory or off-hand and facing the incoming threat direction while blocking.",
   "- Block placement skills (e.g. block.place) require a solid placeable block in current inventory.",
 ].join("\n");

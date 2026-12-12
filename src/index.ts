@@ -832,7 +832,7 @@ const ENTITY_APPROACH_COOLDOWN_MS = 4_000;
 const HOSTILE_APPROACH_ENTER_RADIUS = 10;
 const HOSTILE_APPROACH_EXIT_RADIUS = 13;
 const HOSTILE_APPROACH_COOLDOWN_MS = 15_000;
-const HOSTILE_APPROACH_CLOSE_URGENT_RADIUS = 8;
+const HOSTILE_APPROACH_URGENT_THRESHOLDS: readonly number[] = Object.freeze([8, 5.5, 3.5]);
 const ENTITY_APPROACH_CLOSER_DELTA = 2.0;
 const GHAST_APPROACH_ENTER_RADIUS = 64;
 const GHAST_APPROACH_EXIT_RADIUS = 72;
@@ -1567,6 +1567,7 @@ export function createMinecraftAdapter(
     // ENTITY_EVENT_RADIUS or GHAST_APPROACH_EXIT_RADIUS.
     const fact = eventEntityFact(bot, entity, selfPos, Number.POSITIVE_INFINITY);
     if (fact === null || fact.position === null || fact.distance === null) return;
+    const distance = fact.distance;
     if (fact.type === "projectile") return;
     const prev = approachedEntities.get(fact.entityId);
     const isGhast = fact.name?.replace(/^minecraft:/, "") === "ghast";
@@ -1600,10 +1601,11 @@ export function createMinecraftAdapter(
     if (prev !== undefined && prev.inside) {
       const crossedIntoCloseUrgent =
         isHostile &&
-        prev.lastEmittedDistance > HOSTILE_APPROACH_CLOSE_URGENT_RADIUS &&
-        fact.distance <= HOSTILE_APPROACH_CLOSE_URGENT_RADIUS;
+        HOSTILE_APPROACH_URGENT_THRESHOLDS.some(
+          (radius) => prev.lastEmittedDistance > radius && distance <= radius
+        );
       const closedMeaningfully =
-        fact.distance <= prev.lastEmittedDistance - ENTITY_APPROACH_CLOSER_DELTA;
+        distance <= prev.lastEmittedDistance - ENTITY_APPROACH_CLOSER_DELTA;
       if (
         !crossedIntoCloseUrgent &&
         (!closedMeaningfully || ts - prev.lastEmittedAt < cooldownMs)

@@ -416,6 +416,37 @@ describe("world.hazard_exposed event detection and reflex domain spec", () => {
       "position",
     ]);
 
+    const approachedSchema = MINECRAFT_REFLEX_DOMAIN_SPEC.eventSchemas.find(
+      (entry) => entry.eventType === "entity.approached"
+    );
+    assert.ok(approachedSchema);
+    assert.ok(
+      approachedSchema.payloadSchema.optional?.includes("barrier"),
+      "entity.approached schema must mark barrier as optional"
+    );
+    assert.deepEqual(approachedSchema.payloadSchema.fields.barrier, {
+      type: "object",
+      fields: {
+        block: { type: "string" },
+        label: { type: "string" },
+        position: {
+          type: "object",
+          fields: {
+            x: { type: "number", integer: true },
+            y: { type: "number", integer: true },
+            z: { type: "number", integer: true },
+          },
+          optional: [],
+        },
+        open: { type: "boolean" },
+      },
+      optional: ["open"],
+    });
+    const domainNotes = MINECRAFT_REFLEX_DOMAIN_SPEC.domainNotes ?? "";
+    assert.match(domainNotes, /10m.*8m.*5\.5m.*3\.5m/);
+    assert.match(domainNotes, /entity\.fuse.*1\.5s/i);
+    assert.match(domainNotes, /inventorySlot/);
+
     const mod = createMinecraftAdapterModule();
     assert.ok(mod.reflexDomain);
     assert.equal(

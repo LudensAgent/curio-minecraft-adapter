@@ -1399,6 +1399,54 @@ test("host resolves incoming damage direction across all 4 priority tiers and hu
     assert.equal(latestHurt().payload.incomingDirection, undefined);
     assert.equal(latestHurt().payload.directionSource, undefined);
 
+    // Slightly negative vertical deltas (-0.49 <= dy < 0) must normalize to +0, never IEEE-754 -0.
+    bot.health = 18;
+    const negZeroCases = [
+      {
+        label: "attacker_entity with dy = -0.2",
+        setup: () => {
+          bot.entities["101"] = {
+            id: 101,
+            name: "zombie",
+            type: "hostile",
+            position: { x: 13, y: 63.8, z: 10 },
+          };
+          bot._client.emit("damage_event", {
+            entityId: bot.entity.id,
+            sourceTypeId: 0,
+            sourceCauseId: 102,
+            sourceDirectId: 102,
+          });
+        },
+        attacker: () => bot.entities["101"],
+      },
+      {
+        label: "damage_position with dy = -0.25",
+        setup: () => {
+          bot._client.emit("damage_event", {
+            entityId: bot.entity.id,
+            sourceTypeId: 7,
+            sourceCauseId: 0,
+            sourceDirectId: 0,
+            sourcePosition: { x: 10, y: 63.75, z: 13 },
+          });
+        },
+        attacker: () => undefined,
+      },
+    ] as const;
+    for (const tc of negZeroCases) {
+      nowMs += 2_000;
+      tc.setup();
+      bot.health -= 2;
+      bot.emit("entityHurt", bot.entity, tc.attacker());
+      const verticalDelta = latestHurt().payload.incomingVerticalDelta;
+      assert.equal(
+        Object.is(verticalDelta, 0),
+        true,
+        `${tc.label}: incomingVerticalDelta must be +0, got ${Object.is(verticalDelta, -0) ? "-0" : String(verticalDelta)}`
+      );
+    }
+
     unsubscribe();
   } finally {
     await lease?.gameAdapterPort.shutdown?.();

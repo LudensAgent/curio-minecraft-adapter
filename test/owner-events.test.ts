@@ -1108,6 +1108,72 @@ test("entity.approached emits for visible close-range mobs, suppresses occluded 
   await closing;
 });
 
+test("entity.approached emits on stepped hostile urgent thresholds (8m, 5.5m, 3.5m) within cooldown without oscillation spam", async (t) => {
+  let clockMs = NOW;
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => clockMs });
+  const source = rawEvents();
+  await source.subscribe(adapter);
+  await start(adapter, transport);
+  const bot = transport.bots[0];
+  t.after(async () => {
+    const closing = adapter.shutdown();
+    bot.emit("end");
+    await closing;
+  });
+  Object.assign(bot, {
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    blockAt: () => ({ name: "air" }),
+  });
+
+  const approachEvents = (entityId: string) =>
+    source.events.filter(
+      (e) => e.facts.type === "entity.approached" && e.facts.entityId === entityId
+    );
+
+  const hostileSteps = [
+    { label: "enter at 9.5m", x: 10.0, dtMs: 0, expectCount: 1 },
+    { label: "cross 8m threshold (7.7m)", x: 8.2, dtMs: 200, expectCount: 2 },
+    { label: "mid-band at 6.0m suppressed inside cooldown", x: 6.5, dtMs: 200, expectCount: 2 },
+    { label: "cross 5.5m threshold (5.4m)", x: 5.9, dtMs: 200, expectCount: 3 },
+    { label: "step back out past 5.5m (5.8m) suppressed", x: 6.3, dtMs: 200, expectCount: 3 },
+    { label: "oscillate back under 5.5m (5.4m) does not re-spam", x: 5.9, dtMs: 200, expectCount: 3 },
+    { label: "hover at 4.1m suppressed", x: 4.6, dtMs: 200, expectCount: 3 },
+    { label: "cross 3.5m threshold (3.4m)", x: 3.9, dtMs: 200, expectCount: 4 },
+    { label: "further move inside 3.5m (2.6m) suppressed inside cooldown", x: 3.1, dtMs: 200, expectCount: 4 },
+  ] as const;
+
+  for (const step of hostileSteps) {
+    clockMs += step.dtMs;
+    bot.emit("entityMoved", {
+      id: 77,
+      name: "creeper",
+      type: "hostile",
+      height: 1.7,
+      position: { x: step.x, y: 64, z: 0.5 },
+    });
+    assert.equal(approachEvents("77").length, step.expectCount, step.label);
+  }
+
+  // Non-hostile entities must not bypass their cooldown on hostile thresholds.
+  const passiveSteps = [
+    { label: "passive enter at 5.8m", x: 6.3, dtMs: 100, expectCount: 1 },
+    { label: "passive cross 5.5m (5.2m) stays in cooldown", x: 5.7, dtMs: 200, expectCount: 1 },
+    { label: "passive cross 3.5m (3.2m) stays in cooldown", x: 3.7, dtMs: 200, expectCount: 1 },
+  ] as const;
+  for (const step of passiveSteps) {
+    clockMs += step.dtMs;
+    bot.emit("entityMoved", {
+      id: 78,
+      name: "cow",
+      type: "animal",
+      height: 1.4,
+      position: { x: step.x, y: 64, z: 0.5 },
+    });
+    assert.equal(approachEvents("78").length, step.expectCount, step.label);
+  }
+});
+
 test("entity.approached reports barrier evidence for visible cows", async (t) => {
   const transport = createTransport();
   const adapter = createAdapter(transport, { now: () => NOW });

@@ -1030,9 +1030,10 @@ function resolveIncomingDamageDirection(input: {
     if (Math.hypot(dx, dz) >= 0.25) {
       const dir = compassFromDelta(dx, dz);
       if (dir !== null) {
+        const roundedDy = Math.round(dy);
         return {
           incomingDirection: dir,
-          incomingVerticalDelta: Math.round(dy),
+          incomingVerticalDelta: roundedDy === 0 ? 0 : roundedDy,
           sourceDistance: Math.round(Math.hypot(dx, dy, dz) * 10) / 10,
           directionSource: "attacker_entity",
           sourcePosition: input.causePosition,
@@ -1077,9 +1078,10 @@ function resolveIncomingDamageDirection(input: {
     if (Math.hypot(dx, dz) >= 0.25) {
       const dir = compassFromDelta(dx, dz);
       if (dir !== null) {
+        const roundedDy = Math.round(dy);
         return {
           incomingDirection: dir,
-          incomingVerticalDelta: Math.round(dy),
+          incomingVerticalDelta: roundedDy === 0 ? 0 : roundedDy,
           sourceDistance: Math.round(Math.hypot(dx, dy, dz) * 10) / 10,
           directionSource: "damage_position",
           sourcePosition: input.packetSourcePosition,
