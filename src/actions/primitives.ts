@@ -7705,7 +7705,7 @@ export async function executeInteract(
         `cannot till ${name} at (${cellKey(position)}): cell above (${cellKey(abovePosition)}) is occupied by ${aboveBeforeName ?? "solid"} (tilling requires air above); clear it first`
       );
     }
-    if (request.item !== null && FARMLAND_CROP_ITEMS.has(request.item)) {
+    if (request.item !== null && FARMLAND_CROP_ITEMS.has(request.item) && name !== "composter") {
       if (name !== "farmland") {
         reject(
           "not_plantable",
@@ -7828,6 +7828,7 @@ export async function executeInteract(
       else sdkError = error;
     }
 
+    let itemConsumedAt: number | null = null;
     try {
       await waitForCondition(
         execution,
@@ -7843,11 +7844,26 @@ export async function executeInteract(
           ) {
             return true;
           }
-          return adjacentBefore.some(({ position: adjacent, signature }) => {
-            if (signature === null) return false;
-            const now = readBlock(bot, adjacent);
-            return now.status === "observed" && blockSignature(now.block) !== signature;
-          });
+          if (
+            adjacentBefore.some(({ position: adjacent, signature }) => {
+              if (signature === null) return false;
+              const now = readBlock(bot, adjacent);
+              return now.status === "observed" && blockSignature(now.block) !== signature;
+            })
+          ) {
+            return true;
+          }
+          if (request.item !== null && prepared.resourceBefore !== null) {
+            const consumed = countDelta(prepared.resourceBefore, countSignature(bot)).some(
+              (change) => change.item === request.item && (change.delta ?? 0) < 0
+            );
+            if (consumed) {
+              // Allow a short settle window for a paired block_change packet before concluding state stayed unchanged.
+              itemConsumedAt ??= execution.now();
+              if (execution.now() - itemConsumedAt >= 120) return true;
+            }
+          }
+          return false;
         },
         700
       );
@@ -7913,9 +7929,19 @@ export async function executeInteract(
       return [{ position: adjacent, direction, block: read.block }];
     });
     const adjacentChange = adjacentChanges[0];
-    const changed = targetBlockChanged || adjacentChange !== undefined || windowOpened;
     const afterItems = countSignature(bot);
     const resourceChanges = countDelta(prepared.resourceBefore, afterItems);
+    const requestedDelta =
+      request.item === null
+        ? undefined
+        : resourceChanges.find((change) => change.item === request.item);
+    const itemConsumed =
+      afterRead.status === "observed" &&
+      requestedDelta !== undefined &&
+      (requestedDelta.delta ?? 0) < 0;
+    const consumedCount = itemConsumed ? Math.abs(requestedDelta.delta ?? 0) : 0;
+    const changed =
+      targetBlockChanged || adjacentChange !== undefined || windowOpened || itemConsumed;
     const afterReadback = afterBlock === null ? null : blockReadback(afterBlock);
     const observedEffects = Object.freeze([
       observedBefore,
@@ -7957,6 +7983,13 @@ export async function executeInteract(
         : sdkError !== null
           ? "failed"
           : "unknown";
+    const composterSettlingHint =
+      name === "composter" &&
+      afterReadback !== null &&
+      isRecord(afterReadback.properties) &&
+      String(afterReadback.properties.level) === "7"
+        ? "; composter is at level=7 and transitions to harvestable level=8 after ~1s"
+        : "";
     return Object.freeze({
       status,
       sdkOutcome: activateInvoked
@@ -7986,13 +8019,16 @@ export async function executeInteract(
           ? `interact changed (${cellKey(adjacentChange.position)}) ${adjacentChange.direction} ${name} at (${cellKey(position)}) to ${formatBlockLabelWithState(blockNameOf(adjacentChange.block) ?? "unknown", blockPropertiesOf(adjacentChange.block))}`
           : windowOpened
             ? `interact opened ${name} window at (${cellKey(position)}) and closed it${containerSlotSummary === null ? "" : `; ${containerSlotSummary}`} (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
-            : `interact returned without an observed change at (${cellKey(position)})${
-                bedNoChangeHint(bot, name, position, afterReadback) ||
-                (() => {
-                  const blocker = afterBlock === null ? null : containerOpenBlocker(bot, position, afterBlock);
-                  return blocker === null ? "" : `; ${formatContainerBlockedMessage(name, position, blocker)}`;
-                })()
-              }`,
+            : itemConsumed
+              ? `interact consumed ${consumedCount}x ${request.item} on ${name} at (${cellKey(position)}) (block state unchanged at ${formatBlockLabelWithState(name, blockPropertiesOf(afterBlock))})`
+              : `interact returned without an observed change at (${cellKey(position)})${
+                  bedNoChangeHint(bot, name, position, afterReadback) ||
+                  composterSettlingHint ||
+                  (() => {
+                    const blocker = afterBlock === null ? null : containerOpenBlocker(bot, position, afterBlock);
+                    return blocker === null ? "" : `; ${formatContainerBlockedMessage(name, position, blocker)}`;
+                  })()
+                }`,
     });
   }
 
@@ -8936,7 +8972,7 @@ export async function executeUseItem(
           }
         }
       }
-      if (FARMLAND_CROP_ITEMS.has(request.item)) {
+      if (FARMLAND_CROP_ITEMS.has(request.item) && name !== "composter") {
         const abovePos = { x: position.x, y: position.y + 1, z: position.z };
         if (name === "farmland") {
           const aboveRead = readBlock(bot, abovePos);
@@ -9196,17 +9232,21 @@ export async function executeUseItem(
       interrupted ??= interruptionCause(execution);
     }
   } else if (useTargetPosition !== null) {
+    let blockStateChanged = false;
+    let itemConsumedAt: number | null = null;
     try {
-      targetChanged = await waitForCondition(
+      await waitForCondition(
         execution,
         () => {
           const read = readBlock(bot, useTargetPosition);
           if (read.status === "observed") {
             if (fluidInteraction?.kind === "pour") {
               if (blockNameOf(read.block) === fluidInteraction.fluid) {
+                blockStateChanged = true;
                 return true;
               }
             } else if (blockSignature(read.block) !== beforeSignature) {
+              blockStateChanged = true;
               return true;
             }
           }
@@ -9216,6 +9256,7 @@ export async function executeUseItem(
               aboveNow.status === "observed" &&
               blockSignature(aboveNow.block) !== aboveBeforeSignature
             ) {
+              blockStateChanged = true;
               return true;
             }
           }
@@ -9229,18 +9270,37 @@ export async function executeUseItem(
               (c) => c.item === fluidInteraction.expectedItem && (c.delta ?? 0) > 0
             );
             if (consumed !== undefined && gained !== undefined) {
+              blockStateChanged = true;
               return true;
             }
           }
           if (throwTargetAimPoint !== null && prepared.resourceBefore !== null) {
             const delta = countDelta(prepared.resourceBefore, countSignature(bot));
             const consumed = delta.find((c) => c.item === request.item && (c.delta ?? 0) < 0);
-            if (consumed !== undefined) return true;
+            if (consumed !== undefined) {
+              blockStateChanged = true;
+              return true;
+            }
+          }
+          if (
+            fluidInteraction === null &&
+            throwTargetAimPoint === null &&
+            prepared.resourceBefore !== null
+          ) {
+            const consumed = countDelta(prepared.resourceBefore, countSignature(bot)).some(
+              (change) => change.item === inventoryItemName && (change.delta ?? 0) < 0
+            );
+            if (consumed) {
+              // Allow a short settle window for a paired block_change packet before concluding state stayed unchanged.
+              itemConsumedAt ??= execution.now();
+              if (execution.now() - itemConsumedAt >= 120) return true;
+            }
           }
           return false;
         },
         700
       );
+      targetChanged = blockStateChanged;
     } catch (error) {
       if (!(error instanceof MinecraftActionInterruption)) throw error;
       interrupted ??= interruptionCause(execution);
@@ -9287,7 +9347,11 @@ export async function executeUseItem(
     resourceChanges.some(
       (change) => change.item === fluidInteraction.expectedItem && (change.delta ?? 0) > 0
     );
-  const changed = verifiesBlock ? targetChanged || fluidContainerSwapped : spawnObserved || itemConsumed;
+  const consumedOnBlock =
+    verifiesBlock && fluidInteraction === null && blockReadbackKnown && itemConsumed;
+  const changed = verifiesBlock
+    ? targetChanged || fluidContainerSwapped || consumedOnBlock
+    : spawnObserved || itemConsumed;
   const observedEffects = Object.freeze([
     observedBefore,
     ...(finalBlockRead === null || finalBlockRead.status !== "observed"
@@ -9411,6 +9475,14 @@ export async function executeUseItem(
         : ` (dropEntityId=${dropEntityId} at ${coords(dropPosition)}, collectible via item.pickup)`);
   } else if (spawnedBoat !== null) {
     summary = `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`;
+  } else if (!targetChanged && !fluidContainerSwapped && consumedOnBlock) {
+    const consumedCount = Math.abs(requestedDelta?.delta ?? 0);
+    const finalBlock = finalBlockRead?.status === "observed" ? finalBlockRead.block : null;
+    const finalBlockLabel = formatBlockLabelWithState(
+      blockNameOf(finalBlock) ?? "block",
+      blockPropertiesOf(finalBlock)
+    );
+    summary = `use_item ${request.item} consumed ${consumedCount}x ${inventoryItemName} on ${targetKey} (block state unchanged at ${finalBlockLabel})`;
   } else {
     summary = changed ? `use_item ${request.item} had an observed effect on ${targetKey}`
       : `use_item ${request.item} returned without an observed effect on ${targetKey}${noEffectHint === null ? "" : ` (${noEffectHint})`}`;

@@ -274,6 +274,18 @@ export function formatBlockLabelWithState(
     const open = readOpenBlockState(properties);
     if (open !== null) return `${name}(${open ? "open" : "closed"})`;
   }
+  if (name === "composter") {
+    const level = nonNegativeIntProperty(properties, "level");
+    if (level !== null && level <= 8) {
+      return `composter(level=${level}/8${level === 8 ? ",ready" : ""})`;
+    }
+  }
+  if (name.endsWith("_sapling")) {
+    const stage = nonNegativeIntProperty(properties, "stage");
+    if (stage !== null && stage <= 1) {
+      return `${name}(stage=${stage})`;
+    }
+  }
   if (name.endsWith("_slab")) {
     const type = properties?.type;
     if (type === "bottom" || type === "top" || type === "double") return `${name}(${type})`;
@@ -291,6 +303,8 @@ export function hasStateLabelAnnotation(name: string): boolean {
     name === "farmland" ||
     name === "water" ||
     name === "lava" ||
+    name === "composter" ||
+    name.endsWith("_sapling") ||
     isCaveVineBlock(name) ||
     CROP_MAX_AGE[name] !== undefined ||
     hasOpenBlockState(name) ||

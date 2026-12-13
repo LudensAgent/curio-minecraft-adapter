@@ -464,8 +464,19 @@ test("Java 1.20.1 P0 and P1 wiki knowledge assets are factual, version-scoped, a
     {
       assetId: "utility-blocks-and-containers",
       sectionId: "processing-stations",
-      facts: [["campfire cooks 4 items without fuel and stonecutter 1:1", /campfire[\s\S]*4[\s\S]*无需消耗额外燃料[\s\S]*stonecutter[\s\S]*1:1/]],
+      facts: [
+        ["campfire cooks 4 items without fuel and stonecutter 1:1", /campfire[\s\S]*4[\s\S]*无需消耗额外燃料[\s\S]*stonecutter[\s\S]*1:1/],
+        ["composter chance tiers 30/50/65/85/100 and level=8 bone_meal drop", /composter[\s\S]*30%[\s\S]*50%[\s\S]*65%[\s\S]*85%[\s\S]*100%[\s\S]*level=8[\s\S]*bone_meal/],
+      ],
       aliases: ["campfire", "stonecutter", "composter", "ender_chest", "shulker_box"],
+    },
+    {
+      assetId: "crop-farming",
+      sectionId: "growth",
+      facts: [
+        ["natural growth 10-35 min, 128-block random-tick radius, sleep does not advance crops", /10–35 分钟[\s\S]*128 格[\s\S]*睡觉跳过黑夜[\s\S]*不会/],
+      ],
+      aliases: ["farmland", "wheat_seeds", "bone_meal", "composter"],
     },
     {
       assetId: "block-physics-and-building",

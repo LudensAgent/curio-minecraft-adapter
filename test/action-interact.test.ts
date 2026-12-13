@@ -1005,3 +1005,116 @@ test("interact on a bed transitioning to occupied reports factual night-skip tim
     });
   }
 });
+
+test("interact supports composting FARMLAND_CROP_ITEMS and confirms probabilistic item-consuming block interactions", async (t) => {
+  const TARGET = { x: 2, y: 64, z: 0 };
+  const cases = [
+    {
+      label: "wheat_seeds on composter[level=0] consumed without level change completes with honest unchanged-state summary",
+      targetBlock: "composter",
+      beforeProps: { level: 0 },
+      item: "wheat_seeds",
+      consumeItem: true,
+      afterProps: null as Readonly<Record<string, unknown>> | null,
+      blockChangeDelayMs: 0,
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedSummary:
+        "interact consumed 1x wheat_seeds on composter at (2,64,0) (block state unchanged at composter(level=0/8))",
+    },
+    {
+      label: "carrot on composter[level=1] with delayed block_change reports level=1->2 rather than stale unchanged state",
+      targetBlock: "composter",
+      beforeProps: { level: 1 },
+      item: "carrot",
+      consumeItem: true,
+      afterProps: { level: 2 },
+      blockChangeDelayMs: 40,
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedSummary: "interact changed composter at (2,64,0) (level=1->2)",
+    },
+    {
+      label: "bone_meal on oak_sapling[stage=1] consumed without immediate growth completes with honest unchanged-state summary",
+      targetBlock: "oak_sapling",
+      beforeProps: { stage: 1 },
+      item: "bone_meal",
+      consumeItem: true,
+      afterProps: null,
+      blockChangeDelayMs: 0,
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedSummary:
+        "interact consumed 1x bone_meal on oak_sapling at (2,64,0) (block state unchanged at oak_sapling(stage=1))",
+    },
+    {
+      label: "composter[level=7] no-change reports factual ~1s settle hint and stays unknown",
+      targetBlock: "composter",
+      beforeProps: { level: 7 },
+      item: null as string | null,
+      consumeItem: false,
+      afterProps: null,
+      blockChangeDelayMs: 0,
+      expectedStatus: "unknown",
+      expectedStopReason: "effect_unconfirmed",
+      expectedSummary:
+        "interact returned without an observed change at (2,64,0); composter is at level=7 and transitions to harvestable level=8 after ~1s",
+    },
+    {
+      label: "negative: unconsumed bone_meal on stone stays unknown / effect_unconfirmed",
+      targetBlock: "stone",
+      beforeProps: {},
+      item: "bone_meal",
+      consumeItem: false,
+      afterProps: null,
+      blockChangeDelayMs: 0,
+      expectedStatus: "unknown",
+      expectedStopReason: "effect_unconfirmed",
+      expectedSummary: "interact returned without an observed change at (2,64,0)",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = interactTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blocks: [block(row.targetBlock, TARGET, { stateId: 10, props: row.beforeProps })],
+        items: row.item === null ? [] : [{ name: row.item, count: 4, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.activateBlock = async () => {
+        bot.calls.push({ method: "activateBlock", args: [TARGET] });
+        if (row.consumeItem && row.item !== null) {
+          const stack = bot.items.find((entry) => entry.name === row.item);
+          if (stack) stack.count -= 1;
+          if (bot.inventory.slots[36] && bot.inventory.slots[36] !== stack) {
+            bot.inventory.slots[36].count -= 1;
+          }
+        }
+        if (row.afterProps !== null) {
+          const next = block(row.targetBlock, TARGET, { stateId: 11, props: row.afterProps });
+          if (row.blockChangeDelayMs > 0) {
+            setTimeout(() => bot.setBlock(next), row.blockChangeDelayMs);
+          } else {
+            bot.setBlock(next);
+          }
+        }
+      };
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: TARGET, expectedBlock: row.targetBlock },
+        item: row.item,
+        ...(row.item === null ? {} : { inventorySlot: 36 }),
+      });
+
+      assert.equal(result.status, row.expectedStatus, result.summary);
+      assert.equal(result.stopReason, row.expectedStopReason, result.summary);
+      assert.equal(result.summary, row.expectedSummary);
+      if (row.consumeItem && row.item !== null) {
+        assert.deepEqual(result.resourceChanges, [{ item: row.item, before: 4, after: 3, delta: -1 }]);
+      }
+    });
+  }
+});

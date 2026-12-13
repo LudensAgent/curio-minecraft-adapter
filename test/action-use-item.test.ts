@@ -1965,3 +1965,96 @@ test("useItem with ender_pearl targeting a block aims at its center and throws v
   assert.ok(Number(bot.entity.pitch) < -0.5, `expected downward pitch < -0.5, got ${String(bot.entity.pitch)}`);
   await adapter.shutdown();
 });
+
+test("useItem allows FARMLAND_CROP_ITEMS on composter and confirms probabilistic item-consuming block uses", async (t) => {
+  const TARGET = { x: 2, y: 64, z: 0 };
+  const cases = [
+    {
+      label: "wheat_seeds on composter[level=2] consumed without level change completes honestly",
+      targetBlock: "composter",
+      beforeProps: { level: 2 },
+      item: "wheat_seeds",
+      consumeItem: true,
+      afterProps: null as Readonly<Record<string, unknown>> | null,
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedSummary:
+        "use_item wheat_seeds consumed 1x wheat_seeds on 2,64,0 (block state unchanged at composter(level=2/8))",
+    },
+    {
+      label: "potato on composter[level=3] raising level=4 reports observed effect",
+      targetBlock: "composter",
+      beforeProps: { level: 3 },
+      item: "potato",
+      consumeItem: true,
+      afterProps: { level: 4 },
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedSummary: "use_item potato had an observed effect on 2,64,0",
+    },
+    {
+      label: "bone_meal on oak_sapling[stage=1] consumed without growth completes honestly",
+      targetBlock: "oak_sapling",
+      beforeProps: { stage: 1 },
+      item: "bone_meal",
+      consumeItem: true,
+      afterProps: null,
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedSummary:
+        "use_item bone_meal consumed 1x bone_meal on 2,64,0 (block state unchanged at oak_sapling(stage=1))",
+    },
+    {
+      label: "negative: unconsumed wheat_seeds on composter stays unknown / effect_unconfirmed",
+      targetBlock: "composter",
+      beforeProps: { level: 7 },
+      item: "wheat_seeds",
+      consumeItem: false,
+      afterProps: null,
+      expectedStatus: "unknown",
+      expectedStopReason: "effect_unconfirmed",
+      expectedSummary: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        blocks: [block(row.targetBlock, TARGET, { stateId: 20, props: row.beforeProps })],
+        items: [{ name: row.item, count: 5, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.activateBlock = async () => {
+        bot.calls.push({ method: "activateBlock", args: [TARGET] });
+        if (row.consumeItem) {
+          const stack = bot.items.find((entry) => entry.name === row.item);
+          if (stack) stack.count -= 1;
+          if (bot.inventory.slots[36] && bot.inventory.slots[36] !== stack) {
+            bot.inventory.slots[36].count -= 1;
+          }
+        }
+        if (row.afterProps !== null) {
+          bot.setBlock(block(row.targetBlock, TARGET, { stateId: 21, props: row.afterProps }));
+        }
+      };
+
+      const result = await adapter.actions.useItem({
+        item: row.item,
+        inventorySlot: 36,
+        target: { kind: "block", position: TARGET, expectedBlock: row.targetBlock },
+      });
+
+      assert.equal(result.status, row.expectedStatus, result.summary);
+      assert.equal(result.stopReason, row.expectedStopReason, result.summary);
+      if (row.expectedSummary !== null) {
+        assert.equal(result.summary, row.expectedSummary);
+      }
+      if (row.consumeItem) {
+        assert.deepEqual(result.resourceChanges, [{ item: row.item, before: 5, after: 4, delta: -1 }]);
+      }
+    });
+  }
+});

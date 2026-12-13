@@ -4494,6 +4494,7 @@ export async function gather(
         });
       const matureCandidates: MinecraftBlockPosition[] = [];
       let immatureCount = 0;
+      let maxImmatureAge = -1;
       if (maxAge !== undefined || requireBerries) {
         for (let i = 0; i < observedCandidates.length; i += MAX_BLOCK_READS) {
           const { facts } = deps.body.readBlocks(observedCandidates.slice(i, i + MAX_BLOCK_READS));
@@ -4506,7 +4507,10 @@ export async function gather(
             } else if (maxAge !== undefined) {
               const age = cropAge(fact);
               if (age === maxAge) matureCandidates.push(fact.position);
-              else if (age < maxAge) immatureCount += 1;
+              else if (age < maxAge) {
+                immatureCount += 1;
+                if (age > maxImmatureAge) maxImmatureAge = age;
+              }
             }
           }
         }
@@ -4594,6 +4598,14 @@ export async function gather(
             // Best-effort diagnostic hint only.
           }
         }
+        const immatureAgeNote =
+          maxAge !== undefined && maxImmatureAge >= 0 ? `, max age ${maxImmatureAge}/${maxAge}` : "";
+        if (minedCells.length === 0 && lastBlockerMessage === null && immatureCount > 0) {
+          const immatureOnlySummary = requireBerries
+            ? `no ${block} with berries within ${maxRadius} blocks (${immatureCount} ${block} block(s) without berries observed within radius were skipped by matureOnly=true)`
+            : `no mature ${block} within ${maxRadius} blocks (${immatureCount} immature ${block} block(s) observed within radius${immatureAgeNote}, skipped by matureOnly=true)`;
+          return finish(status, "no_observed_target", immatureOnlySummary, { block, requestedCount: count }, lastSnap);
+        }
         const versionNameHint =
           minedCells.length === 0 &&
           lastBlockerMessage === null &&
@@ -4607,7 +4619,7 @@ export async function gather(
         const maturityHint = immatureCount > 0
           ? requireBerries
             ? `; ${immatureCount} ${block} block(s) without berries observed within radius were skipped by matureOnly=true`
-            : `; ${immatureCount} immature ${block} block(s) observed within radius were skipped by matureOnly=true`
+            : `; ${immatureCount} immature ${block} block(s) observed within radius${immatureAgeNote} were skipped by matureOnly=true`
           : skipTorchflowerCrop ? "; matureOnly=true skips torchflower_crop, which matures into torchflower" : "";
         return finish(status, lastBlockerReason ?? "no_observed_target",
           blocker + maturityHint, { block, requestedCount: count }, lastSnap);

@@ -122,6 +122,12 @@ test("inspect_box and self.status_summary label only known door, gate, slab, and
     { name: "oak_stairs", props: { half: "top" }, label: "oak_stairs(top)" },
     { name: "oak_stairs", props: { half: "bottom" }, label: "oak_stairs(bottom)" },
     { name: "oak_stairs", props: {}, label: "oak_stairs" },
+    { name: "composter", props: { level: 0 }, label: "composter(level=0/8)" },
+    { name: "composter", props: { level: 8 }, label: "composter(level=8/8,ready)" },
+    { name: "composter", props: {}, label: "composter" },
+    { name: "oak_sapling", props: { stage: 0 }, label: "oak_sapling(stage=0)" },
+    { name: "oak_sapling", props: { stage: 1 }, label: "oak_sapling(stage=1)" },
+    { name: "oak_sapling", props: {}, label: "oak_sapling" },
   ];
   const feet = { x: 0, y: 64, z: 0 };
   const transport = createActionTransport({ blocks: [block("air", { x: 0, y: 65, z: 0 })] });
