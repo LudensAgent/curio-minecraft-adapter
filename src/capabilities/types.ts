@@ -832,9 +832,9 @@ export interface MinecraftHoldItemResult extends MinecraftCapabilityResultBase {
 }
 
 export interface MinecraftFishOnceRequest {
-  /** Exact water surface cell to aim at; optional when the caller already aimed. */
+  /** Exact water surface cell to aim at; optional when the caller already aimed (omission casts along current facing). */
   readonly aim?: MinecraftBlockPosition;
-  /** Maximum wait time for a bite before reeling in (1000-30000, default 25000). */
+  /** Maximum wait time for a bite before reeling in (1000-60000, default 25000). */
   readonly maxWaitMs?: number;
   /** Exact slot; required by B05 unless the rod is already held. */
   readonly inventorySlot?: number;
@@ -851,6 +851,16 @@ export interface MinecraftFishOnceResult extends MinecraftCapabilityResultBase {
   readonly biteSignal?: string | null;
   /** Observed positive non-rod inventory gains after reeling in. */
   readonly caughtItems?: readonly { readonly item: string; readonly count: number }[];
+  /** Observed integer block cell of the settled fishing bobber, when available. */
+  readonly bobberPos?: MinecraftBlockPosition | null;
+  /** Whether the settled fishing bobber was observed in water (`null` when block state is unobserved). */
+  readonly bobberInWater?: boolean | null;
+  /** Observed block name at or supporting the settled fishing bobber (`null` when unobserved). */
+  readonly bobberBlock?: string | null;
+  /** Whether direct sky above the water bobber cell was observed unobstructed (`null` when unobserved). */
+  readonly openSky?: boolean | null;
+  /** Whether the MC 1.20.1 5x4x5 open-water condition around the bobber was observed (`null` when unobserved). */
+  readonly openWater?: boolean | null;
   readonly requestedWaitMs: number | null;
   readonly heldBefore: string | null;
   readonly heldAfter: string | null;

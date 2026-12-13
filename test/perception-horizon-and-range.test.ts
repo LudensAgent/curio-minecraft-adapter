@@ -296,8 +296,8 @@ test("Layer 2 horizon scanner maps water->shore, open water, and distant landmar
 
   const summary = formatHorizonObservation(openRes);
   assert.ok(summary !== null);
-  assert.match(summary, /E water->land\(plains, y=\d+\) @\d+m/);
-  assert.match(summary, /S open water >=\d+m \(unloaded\)/);
+  assert.match(summary, /E water\(y=63, \d+\.\.\d+m\)->land\(plains, y=\d+\) @\d+m/);
+  assert.match(summary, /S open water >=\d+m \(y=63, from \d+m, unloaded\)/);
   assert.match(summary, /distant landmarks:.*bell@.*lava@/);
   assert.doesNotMatch(summary, /\b(should|explore|go|try|avoid|target|recommend)\b/i);
 
@@ -389,4 +389,85 @@ test("Layer 2 horizon scanner maps water->shore, open water, and distant landmar
   });
   assert.equal(deadlineRes.status, "partial");
   assert.equal(deadlineRes.partialReason, "soft_deadline");
+});
+
+test("horizon scanner ignores 1x1/2x2 farm water puddles and reports true lower-elevation lakes without corruption", async (t) => {
+  const cases = [
+    {
+      label: "1x1 farm irrigation hole with distant savanna hill produces no water->land",
+      eye: { x: 85.8, y: 83.62, z: 43.6 },
+      readBlock: ({ x, y, z }: MinecraftVisibilityVec3): MinecraftVisibilityBlockSample => {
+        if (x === 87 && y === 80 && z === 42) return blockSample("water", { biome: "savanna" });
+        if (x >= 102 && x <= 115 && Math.abs(z - 43) <= 20 && y <= 83) {
+          return blockSample("grass_block", { biome: "savanna" });
+        }
+        if (y <= 79) return blockSample("dirt", { biome: "savanna" });
+        return blockSample("air");
+      },
+      expectedWaterY: null,
+      expectedShoreBeyondWater: false,
+    },
+    {
+      label: "2x2 water pit with distant savanna hill still produces no water->land",
+      eye: { x: 85.5, y: 83.62, z: 43.5 },
+      readBlock: ({ x, y, z }: MinecraftVisibilityVec3): MinecraftVisibilityBlockSample => {
+        if (x >= 87 && x <= 88 && z >= 42 && z <= 43 && y === 80) {
+          return blockSample("water", { biome: "savanna" });
+        }
+        if (x >= 105 && x <= 120 && Math.abs(z - 43) <= 25 && y <= 83) {
+          return blockSample("grass_block", { biome: "savanna" });
+        }
+        if (y <= 79) return blockSample("dirt", { biome: "savanna" });
+        return blockSample("air");
+      },
+      expectedWaterY: null,
+      expectedShoreBeyondWater: false,
+    },
+    {
+      label: "1x1 foreground farm puddle at y=80 does not corrupt a real y=62 lake beyond it in the same octant",
+      eye: { x: 85.5, y: 83.62, z: 43.5 },
+      readBlock: ({ x, y, z }: MinecraftVisibilityVec3): MinecraftVisibilityBlockSample => {
+        if (x === 87 && y === 80 && z === 43) return blockSample("water", { biome: "savanna" });
+        // Drop-off east of x=88 into a real swamp lake at y=62 (x=115..145) backed by land at x=148..158.
+        if (x <= 88 && y <= 80) return blockSample("dirt", { biome: "savanna" });
+        if (x >= 115 && x <= 145 && Math.abs(z - 43) <= 30 && y === 62) {
+          return blockSample("water", { biome: "mangrove_swamp" });
+        }
+        if (x >= 146 && x <= 158 && Math.abs(z - 43) <= 30 && y <= 66) {
+          return blockSample("grass_block", { biome: "mangrove_swamp" });
+        }
+        if (y <= 61) return blockSample("stone", { biome: "mangrove_swamp" });
+        return blockSample("air");
+      },
+      expectedWaterY: 62,
+      expectedShoreBeyondWater: true,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const res = await scanMinecraftHorizon({
+        pose: { eye: row.eye, yaw: 0, pitch: 0 },
+        bounds: BOUNDS,
+        scope: SCOPE,
+        config: resolveHorizonScanConfig({ softDeadlineMs: 1_000, sliceBudgetMs: 500 }),
+        readBlock: row.readBlock,
+        now: () => 5_000,
+        yieldControl: async () => {},
+        isScopeCurrent: () => true,
+      });
+      assert.equal(res.status, "complete");
+      const east = res.octants.find((o) => o.octant === "E");
+      assert.ok(east !== undefined);
+      assert.equal(east.waterY, row.expectedWaterY, JSON.stringify(east));
+      assert.equal(east.shoreBeyondWater !== null, row.expectedShoreBeyondWater, JSON.stringify(east));
+      const formatted = formatHorizonObservation(res);
+      if (row.expectedShoreBeyondWater) {
+        assert.ok(formatted !== null);
+        assert.match(formatted, /E water\(y=62, \d+(?:\.\.\d+)?m\)->land\(mangrove_swamp, y=\d+\) @\d+m/);
+      } else if (formatted !== null) {
+        assert.doesNotMatch(formatted, /\bE water/);
+      }
+    });
+  }
 });

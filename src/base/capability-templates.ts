@@ -1398,7 +1398,7 @@ function readFishInput(inputs: Readonly<Record<string, unknown>>): FishInput {
     ...(raw.maxWaitMs === undefined
       ? {}
       : {
-          maxWaitMs: readInteger(raw.maxWaitMs, "inputs.maxWaitMs", 1_000, 30_000),
+          maxWaitMs: readInteger(raw.maxWaitMs, "inputs.maxWaitMs", 1_000, 60_000),
         }),
     ...(raw.inventorySlot === undefined
       ? {}
@@ -2938,17 +2938,17 @@ export function createCapabilityTemplates(
       noun: "fishing cast",
       seam: "capabilities",
       preconditions: [
-        "the aim cell is optional and caller-supplied (must be water when supplied)",
+        "the aim cell is optional and caller-supplied (must be water when supplied; omitting aim casts along current facing)",
         "a fishing rod is equipped or supplied by slot",
       ],
       inputConstraints: {
-        aim: "integer x/y/z",
-        maxWaitMs: "1000–30000 ms (default 25000 ms)",
+        aim: "integer x/y/z (optional; omitting aim casts along current facing without auto-finding water)",
+        maxWaitMs: "1000–60000 ms (default 25000 ms)",
         inventorySlot: "0–45",
       },
       evidence: [
-        "the B05 receipt for one cast, observed MC 1.20.1 bite signal (bobber biting metadata, splash sound, or fishing particles), and reel-in",
-        "observed positive inventory delta after reeling in; no catch is fabricated when none is observed",
+        "the B05 receipt for one cast, bobber landing verification (failing fast with bobber_not_in_water if settled out of water), observed MC 1.20.1 bite signal, and reel-in",
+        "observed bobber water environment facts (openSky, 5x4x5 openWater) and positive inventory delta after reeling in; no catch is fabricated when none is observed",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readFishInput,
@@ -2968,6 +2968,15 @@ export function createCapabilityTemplates(
           output: {
             usePerformed: result.usePerformed,
             ...(result.aim === null ? {} : { aim: result.aim }),
+            ...(result.bobberPos == null ? {} : { bobberPos: result.bobberPos }),
+            ...(result.bobberInWater == null
+              ? {}
+              : { bobberInWater: result.bobberInWater }),
+            ...(result.bobberBlock == null
+              ? {}
+              : { bobberBlock: result.bobberBlock }),
+            ...(result.openSky == null ? {} : { openSky: result.openSky }),
+            ...(result.openWater == null ? {} : { openWater: result.openWater }),
           },
         };
       },

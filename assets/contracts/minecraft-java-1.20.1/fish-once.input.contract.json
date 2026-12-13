@@ -8,6 +8,7 @@
     "fields": {
       "aim": {
         "type": "object",
+        "description": "optional water cell; omit to cast along current facing",
         "fields": {
           "x": {
             "type": "number",
@@ -30,7 +31,7 @@
         "type": "number",
         "integer": true,
         "minimum": 1000,
-        "maximum": 30000,
+        "maximum": 60000,
         "unit": "ms"
       },
       "inventorySlot": {

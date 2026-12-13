@@ -1377,7 +1377,7 @@
         {
           "path": "skills/base/fish-once.skill.json",
           "skillId": "fish.once",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/fish_once",
           "implementationId": "minecraft.base.fish_once",
           "implementationVersion": "1.0.0"
@@ -1893,13 +1893,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/fish-once.input.contract.json",
-        "sha256": "sha256:5fac4b5cfc5908a0ea268bc219dcd7ac218801828b0efa826bd3499a5cba75c1",
-        "bytes": 1048
+        "sha256": "sha256:84b12571ffc8174dc8e7899171d649bf47b5edfe360599cc60505a0767aec70f",
+        "bytes": 1129
       },
       {
         "path": "contracts/minecraft-java-1.20.1/fish-once.output.contract.json",
-        "sha256": "sha256:bd762eac7eb4ca35d782708dbb7655bcf1f9b0e3126157bb7013e0d1c29f018e",
-        "bytes": 1194
+        "sha256": "sha256:476340bc8f15e8966db18efa26f72c9f7e622583ac2f680fff2e82f1db40f626",
+        "bytes": 1782
       },
       {
         "path": "contracts/minecraft-java-1.20.1/furnace.input.contract.json",
@@ -2573,8 +2573,8 @@
       },
       {
         "path": "skills/base/fish-once.skill.json",
-        "sha256": "sha256:7bb2aa1e0ae15200a07823d90c1eb8c135a45b4acf6bf94bd9cc17cb4927d829",
-        "bytes": 1140
+        "sha256": "sha256:7984803a570bb8d8112a62832fcbd0049ff31559fd466dc708c3f0240efb304d",
+        "bytes": 1219
       },
       {
         "path": "skills/base/furnace.skill.json",

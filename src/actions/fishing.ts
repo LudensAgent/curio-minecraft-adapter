@@ -6,6 +6,7 @@
  * or food strategy, and never fabricates a bite or catch.
  */
 
+import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type { MinecraftActionBotView } from "./bot.ts";
 import type { MinecraftActionExecution, MinecraftActionOutcome } from "./execution.ts";
 import {
@@ -16,18 +17,29 @@ import {
   validateInventorySlot,
 } from "./primitives.ts";
 import {
+  blockNameOf,
   countDelta,
   countSignature,
   describeError,
   finiteNumber,
   isRecord,
+  readBlock,
 } from "./targets.ts";
 import type { MinecraftFishCastActionRequest } from "./types.ts";
 
 const MIN_WAIT_MS = 1_000;
-const MAX_WAIT_MS = 30_000;
+const MAX_WAIT_MS = 60_000;
+const MAX_TIMEOUT_MS = 66_000;
 const PICKUP_SETTLE_MS = 1_200;
 const PICKUP_POLL_MS = 100;
+const LANDING_POLL_MS = 200;
+const LANDING_MIN_STATIONARY_MS = 350;
+const LANDING_MAX_CHECK_MS = 2_500;
+const LANDING_SETTLE_MS = 2_200;
+const LANDING_STATIONARY_EPSILON = 0.08;
+const FLOAT_SURFACE_MAX_FRAC_Y = 0.45;
+const OPEN_SKY_SCAN_HEIGHT = 64;
+const WORLD_MAX_BUILD_Y = 319;
 const SOUND_SPLASH_MAX_DISTANCE = 2.5;
 const PARTICLE_BITE_MAX_HORIZONTAL = 1.5;
 const DEFAULT_BOBBER_ENTITY_TYPE_ID = 123;
@@ -41,6 +53,161 @@ interface Vec3Point {
   readonly x: number;
   readonly y: number;
   readonly z: number;
+}
+
+interface BobberEnvironmentFacts {
+  readonly bobberPos: MinecraftBlockPosition;
+  readonly bobberInWater: boolean;
+  readonly bobberBlock: string;
+  readonly openSky: boolean | null;
+  readonly skyBlocker: string | null;
+  readonly openWater: boolean | null;
+  readonly waterSurfaceCells: number | null;
+}
+
+type BobberContactResult =
+  | {
+      readonly kind: "in_water";
+      readonly waterCell: MinecraftBlockPosition;
+      readonly bobberBlock: string;
+    }
+  | {
+      readonly kind: "out_of_water";
+      readonly pos: MinecraftBlockPosition;
+      readonly block: string;
+      readonly groundedSurface: boolean;
+    }
+  | { readonly kind: "unknown" };
+
+function isWaterBlockName(name: string | null): boolean {
+  return name === "water" || name === "flowing_water" || name === "bubble_column";
+}
+
+function isAirLikeBlockName(name: string | null): boolean {
+  return name === "air" || name === "cave_air" || name === "void_air";
+}
+
+function readObservedBlockName(bot: MinecraftActionBotView, pos: MinecraftBlockPosition): string | null {
+  const sample = readBlock(bot, pos);
+  if (sample.status !== "observed") return null;
+  const name = blockNameOf(sample.block);
+  return name === null ? null : name.replace(/^minecraft:/, "");
+}
+
+function inspectBobberContact(bot: MinecraftActionBotView, pos: Vec3Point): BobberContactResult {
+  const bx = Math.floor(pos.x);
+  const by = Math.floor(pos.y);
+  const bz = Math.floor(pos.z);
+  const fracY = pos.y - by;
+  const atBlock = readObservedBlockName(bot, { x: bx, y: by, z: bz });
+  if (atBlock === null) return { kind: "unknown" };
+  if (isWaterBlockName(atBlock)) {
+    return { kind: "in_water", waterCell: { x: bx, y: by, z: bz }, bobberBlock: atBlock };
+  }
+  const belowBlock = readObservedBlockName(bot, { x: bx, y: by - 1, z: bz });
+  if (fracY <= FLOAT_SURFACE_MAX_FRAC_Y && isWaterBlockName(belowBlock)) {
+    return { kind: "in_water", waterCell: { x: bx, y: by - 1, z: bz }, bobberBlock: belowBlock! };
+  }
+  if (isAirLikeBlockName(atBlock) && belowBlock === null) {
+    return { kind: "unknown" };
+  }
+  const atSolid = !isAirLikeBlockName(atBlock);
+  const belowSolid = belowBlock !== null && !isAirLikeBlockName(belowBlock);
+  return {
+    kind: "out_of_water",
+    pos: { x: bx, y: by, z: bz },
+    block: atSolid ? atBlock : (belowBlock ?? atBlock),
+    groundedSurface: atSolid || belowSolid,
+  };
+}
+
+function sampleWaterEnvironment(
+  bot: MinecraftActionBotView,
+  waterCell: MinecraftBlockPosition,
+  bobberBlock: string
+): BobberEnvironmentFacts {
+  let openSky: boolean | null = true;
+  let skyBlocker: string | null = null;
+  const topY = Math.min(WORLD_MAX_BUILD_Y, waterCell.y + OPEN_SKY_SCAN_HEIGHT);
+  for (let y = waterCell.y + 1; y <= topY; y += 1) {
+    const aboveName = readObservedBlockName(bot, { x: waterCell.x, y, z: waterCell.z });
+    if (aboveName === null) {
+      openSky = null;
+      break;
+    }
+    if (!isAirLikeBlockName(aboveName)) {
+      openSky = false;
+      skyBlocker = `${aboveName}@(${waterCell.x},${y},${waterCell.z})`;
+      break;
+    }
+  }
+
+  let waterSurfaceCells = 0;
+  let surfaceObserved = 0;
+  let openWaterPossible = true;
+  let openWaterUnknown = false;
+  for (let dx = -2; dx <= 2; dx += 1) {
+    for (let dz = -2; dz <= 2; dz += 1) {
+      const cx = waterCell.x + dx;
+      const cz = waterCell.z + dz;
+      const surfaceName = readObservedBlockName(bot, { x: cx, y: waterCell.y, z: cz });
+      if (surfaceName === null) {
+        openWaterUnknown = true;
+      } else {
+        surfaceObserved += 1;
+        if (isWaterBlockName(surfaceName)) {
+          waterSurfaceCells += 1;
+        } else {
+          openWaterPossible = false;
+        }
+      }
+      if (openWaterPossible) {
+        const belowName = readObservedBlockName(bot, { x: cx, y: waterCell.y - 1, z: cz });
+        if (belowName === null) openWaterUnknown = true;
+        else if (!isWaterBlockName(belowName)) openWaterPossible = false;
+      }
+      if (openWaterPossible) {
+        for (const dy of [1, 2] as const) {
+          const aboveName = readObservedBlockName(bot, { x: cx, y: waterCell.y + dy, z: cz });
+          if (aboveName === null) openWaterUnknown = true;
+          else if (!isAirLikeBlockName(aboveName) && aboveName !== "lily_pad") {
+            openWaterPossible = false;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return Object.freeze({
+    bobberPos: Object.freeze({ ...waterCell }),
+    bobberInWater: true,
+    bobberBlock,
+    openSky,
+    skyBlocker,
+    openWater: !openWaterPossible ? false : openWaterUnknown ? null : true,
+    waterSurfaceCells: surfaceObserved === 25 ? waterSurfaceCells : null,
+  });
+}
+
+function formatBobberEnvironmentNote(env: BobberEnvironmentFacts | null): string {
+  if (env === null) return "";
+  const details: string[] = [];
+  if (env.waterSurfaceCells !== null) details.push(`localSurface=${env.waterSurfaceCells}/25`);
+  if (env.openSky !== null) {
+    details.push(
+      env.openSky
+        ? "openSky=true"
+        : env.skyBlocker !== null
+          ? `openSky=false blocked by ${env.skyBlocker}`
+          : "openSky=false"
+    );
+  }
+  if (env.openWater !== null) details.push(`openWater5x4x5=${String(env.openWater)}`);
+  const posLabel = `(${env.bobberPos.x},${env.bobberPos.y},${env.bobberPos.z})`;
+  return details.length > 0
+    ? ` (bobber in water @${posLabel}; ${details.join(", ")})`
+    : ` (bobber in water @${posLabel})`;
 }
 
 interface FishingRegistryInfo {
@@ -182,7 +349,7 @@ export async function executeFishCast(
   if (!Number.isInteger(request.maxWaitMs) || request.maxWaitMs < MIN_WAIT_MS || request.maxWaitMs > MAX_WAIT_MS) {
     reject("invalid_input", `maxWaitMs must be an integer between ${MIN_WAIT_MS} and ${MAX_WAIT_MS}`);
   }
-  assertTimeoutBound(request.timeoutMs, 36_000, "timeoutMs");
+  assertTimeoutBound(request.timeoutMs, MAX_TIMEOUT_MS, "timeoutMs");
   const { bot } = execution;
   const activateItem = bot.activateItem?.bind(bot);
   const client = bot._client;
@@ -210,6 +377,9 @@ export async function executeFishCast(
 
   let bobberId: number | null = null;
   let spawnBobberPos: Vec3Point | null = null;
+  let bobberSpawnedAt: number | null = null;
+  let bobberEnv: BobberEnvironmentFacts | null = null;
+  let castStartedAt = execution.now();
   let castInvoked = false;
   let reeled = false;
 
@@ -221,6 +391,44 @@ export async function executeFishCast(
     }
     return spawnBobberPos;
   };
+
+  const captureFinalBobberEnv = (): BobberEnvironmentFacts | null => {
+    if (bobberEnv !== null) return bobberEnv;
+    if (typeof bot.blockAt !== "function") return null;
+    const pos = currentBobberPos();
+    if (pos === null) return null;
+    const contact = inspectBobberContact(bot, pos);
+    if (contact.kind === "in_water") {
+      bobberEnv = sampleWaterEnvironment(bot, contact.waterCell, contact.bobberBlock);
+      return bobberEnv;
+    }
+    if (contact.kind === "out_of_water") {
+      bobberEnv = Object.freeze({
+        bobberPos: Object.freeze({ ...contact.pos }),
+        bobberInWater: false,
+        bobberBlock: contact.block,
+        openSky: null,
+        skyBlocker: null,
+        openWater: null,
+        waterSurfaceCells: null,
+      });
+      return bobberEnv;
+    }
+    return null;
+  };
+
+  const serializeBobberEnv = (env: BobberEnvironmentFacts | null) =>
+    env === null
+      ? {}
+      : {
+          bobberPos: env.bobberPos,
+          bobberInWater: env.bobberInWater,
+          bobberBlock: env.bobberBlock,
+          openSky: env.openSky,
+          skyBlocker: env.skyBlocker,
+          openWater: env.openWater,
+          waterSurfaceCells: env.waterSurfaceCells,
+        };
 
   const reelIfOut = (): boolean => {
     if (reeled || !castInvoked) return false;
@@ -239,6 +447,7 @@ export async function executeFishCast(
 
   type WaitOutcome =
     | { readonly kind: "bite"; readonly signal: BiteSignalKind }
+    | { readonly kind: "not_in_water"; readonly pos: MinecraftBlockPosition; readonly block: string; readonly elapsedMs: number }
     | { readonly kind: "timeout" }
     | { readonly kind: "bobber_lost" }
     | { readonly kind: "cancelled" }
@@ -247,6 +456,66 @@ export async function executeFishCast(
   const waitOutcome = await new Promise<WaitOutcome>((resolve) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let landingInterval: ReturnType<typeof setInterval> | null = null;
+    let prevSamplePos: Vec3Point | null = null;
+
+    const stopLandingProbe = (): void => {
+      if (landingInterval !== null) {
+        clearInterval(landingInterval);
+        landingInterval = null;
+      }
+    };
+
+    const probeBobberLanding = (): void => {
+      if (settled || bobberId === null || bobberEnv !== null) {
+        if (bobberEnv !== null) stopLandingProbe();
+        return;
+      }
+      const pos = currentBobberPos();
+      if (pos === null) return;
+      const nowMs = execution.now();
+      const elapsedSinceSpawn = bobberSpawnedAt === null ? 0 : nowMs - bobberSpawnedAt;
+      const contact = inspectBobberContact(bot, pos);
+      if (contact.kind === "in_water") {
+        bobberEnv = sampleWaterEnvironment(bot, contact.waterCell, contact.bobberBlock);
+        stopLandingProbe();
+        return;
+      }
+      if (contact.kind === "out_of_water") {
+        // Do not trust entity.onGround: prismarine-entity initializes onGround=true for all
+        // newly spawned entities and mineflayer never updates it for fishing_bobber projectiles.
+        const stationary =
+          prevSamplePos !== null &&
+          Math.hypot(pos.x - prevSamplePos.x, pos.y - prevSamplePos.y, pos.z - prevSamplePos.z) <=
+            LANDING_STATIONARY_EPSILON;
+        if (
+          contact.groundedSurface &&
+          ((stationary && elapsedSinceSpawn >= LANDING_MIN_STATIONARY_MS) ||
+            elapsedSinceSpawn >= LANDING_SETTLE_MS)
+        ) {
+          bobberEnv = Object.freeze({
+            bobberPos: Object.freeze({ ...contact.pos }),
+            bobberInWater: false,
+            bobberBlock: contact.block,
+            openSky: null,
+            skyBlocker: null,
+            openWater: null,
+            waterSurfaceCells: null,
+          });
+          finish({
+            kind: "not_in_water",
+            pos: contact.pos,
+            block: contact.block,
+            elapsedMs: Math.max(0, Math.round(nowMs - castStartedAt)),
+          });
+          return;
+        }
+      }
+      prevSamplePos = pos;
+      if (elapsedSinceSpawn >= LANDING_MAX_CHECK_MS) {
+        stopLandingProbe();
+      }
+    };
 
     const onSpawnEntity = (packet: unknown): void => {
       if (settled || bobberId !== null || !isRecord(packet)) return;
@@ -262,6 +531,7 @@ export async function executeFishCast(
       }
       bobberId = entityId;
       spawnBobberPos = readPoint(packet);
+      bobberSpawnedAt = execution.now();
     };
 
     const onEntityMetadata = (packet: unknown): void => {
@@ -315,6 +585,7 @@ export async function executeFishCast(
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
+      stopLandingProbe();
       client.removeListener!("spawn_entity", onSpawnEntity);
       client.removeListener!("entity_metadata", onEntityMetadata);
       client.removeListener!("sound_effect", onSoundPacket);
@@ -339,6 +610,7 @@ export async function executeFishCast(
     }
 
     try {
+      castStartedAt = execution.now();
       castInvoked = true;
       activateItem(false);
     } catch (error) {
@@ -349,6 +621,9 @@ export async function executeFishCast(
 
     if (!settled) {
       timer = setTimeout(() => finish({ kind: "timeout" }), request.maxWaitMs);
+      if (typeof bot.blockAt === "function") {
+        landingInterval = setInterval(probeBobberLanding, LANDING_POLL_MS);
+      }
     }
   });
 
@@ -368,6 +643,7 @@ export async function executeFishCast(
   }
 
   if (waitOutcome.kind === "cancelled") {
+    const finalEnv = captureFinalBobberEnv();
     reelIfOut();
     const stopReason = execution.abortCause() ?? "aborted";
     return Object.freeze({
@@ -382,6 +658,7 @@ export async function executeFishCast(
           biteSignal: null,
           reeled,
           caughtItems: [],
+          ...serializeBobberEnv(finalEnv),
         }),
       ]),
       effectsKnown: true,
@@ -390,6 +667,31 @@ export async function executeFishCast(
       summary: reeled
         ? "fishing cast cancelled and reeled in"
         : "fishing cast cancelled",
+    });
+  }
+
+  if (waitOutcome.kind === "not_in_water") {
+    reelIfOut();
+    const { pos, block, elapsedMs } = waitOutcome;
+    return Object.freeze({
+      status: "partial",
+      sdkOutcome: "returned",
+      observedOutcome: "not_observed",
+      stopReason: "bobber_not_in_water",
+      expectedEffects,
+      observedEffects: Object.freeze([
+        readbackEffect(execution, "fishing.result", "self", {
+          biteObserved: false,
+          biteSignal: null,
+          reeled,
+          caughtItems: [],
+          ...serializeBobberEnv(bobberEnv),
+        }),
+      ]),
+      effectsKnown: true,
+      attribution: "not_observed",
+      evidenceRefs: Object.freeze([`readback:${execution.actionId}:fishing`]),
+      summary: `fishing bobber landed out of water at (${pos.x},${pos.y},${pos.z}) on ${block} and was reeled in after ${elapsedMs}ms`,
     });
   }
 
@@ -407,6 +709,7 @@ export async function executeFishCast(
           biteSignal: null,
           reeled: false,
           caughtItems,
+          ...serializeBobberEnv(bobberEnv),
         }),
       ]),
       effectsKnown: true,
@@ -417,7 +720,9 @@ export async function executeFishCast(
   }
 
   if (waitOutcome.kind === "timeout") {
+    const finalEnv = captureFinalBobberEnv();
     reelIfOut();
+    const envNote = finalEnv !== null && finalEnv.bobberInWater ? formatBobberEnvironmentNote(finalEnv) : "";
     return Object.freeze({
       status: "partial",
       sdkOutcome: "returned",
@@ -430,16 +735,18 @@ export async function executeFishCast(
           biteSignal: null,
           reeled,
           caughtItems: [],
+          ...serializeBobberEnv(finalEnv),
         }),
       ]),
       effectsKnown: true,
       attribution: "not_observed",
       evidenceRefs: Object.freeze([`readback:${execution.actionId}:fishing`]),
-      summary: `fishing cast completed and reeled in after ${request.maxWaitMs}ms with no bite observed`,
+      summary: `fishing cast completed and reeled in after ${request.maxWaitMs}ms with no bite observed${envNote}`,
     });
   }
 
-  // Bite observed: reel in immediately and check for observed inventory gain.
+  // Bite observed: sample bobber environment before reeling in, then check pickup gain.
+  const finalEnv = captureFinalBobberEnv();
   reelIfOut();
   const caughtItems = await waitForPickupDelta(execution, inventoryBefore);
   const catchText =
@@ -459,6 +766,7 @@ export async function executeFishCast(
         biteSignal: waitOutcome.signal,
         reeled,
         caughtItems,
+        ...serializeBobberEnv(finalEnv),
       }),
     ]),
     effectsKnown: true,

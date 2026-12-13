@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "fish.once",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Cast a fishing rod once at the optional water surface cell, wait up to maxWaitMs (default 25000ms) for an observed bite (bobber biting metadata, splash sound, or fishing particles), reel in, and report observed inventory gains without fabricating a catch.",
+    "description": "Cast a fishing rod once at an explicit water cell (omitting aim casts along current facing without auto-finding water), reel in early with bobber_not_in_water if the bobber settles on dry blocks, wait up to maxWaitMs (default 25000ms, max 60000ms) for an observed bite, and report observed openSky/openWater facts and inventory gains.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.fish.once.input",
       "version": "1"

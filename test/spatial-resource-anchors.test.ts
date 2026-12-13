@@ -1258,3 +1258,138 @@ test("overworld lava creates 16m patch resource anchors with bilingual recall wh
     ["lava"]
   );
 });
+
+test("open_water anchors index 3x3+ DDA-visible water surfaces while ignoring 1x1/2x2 farm pits and revoking covered or replaced water", async (t) => {
+  assert.equal(isResourceAnchorBlock("water", "overworld"), false);
+  assert.equal(isResourceAnchorBlock("open_water", "overworld"), true);
+  assert.equal(isResourceAnchorBlock("open_water", "the_nether"), false);
+  assert.equal(resourceMergeRadius("open_water"), 16);
+
+  const { memory, dispose } = await createSpatialHarness();
+  t.after(dispose);
+  await memory.initialize();
+
+  const overworldCtx = contextFor(memory, "overworld");
+  const netherCtx = contextFor(memory, "the_nether");
+
+  // Non-qualifying water bodies: 1x1 farm irrigation pit, 1x2 trough, 2x2 pit,
+  // local_sensor water behind walls, and nether water must never index.
+  const nonQualifying: Array<ReturnType<typeof blockObservation>> = [
+    blockObservation({ x: 87, y: 80, z: 42 }, "water", { observedAt: BASE_TIME }),
+    blockObservation({ x: 100, y: 80, z: 42 }, "water", { observedAt: BASE_TIME }),
+    blockObservation({ x: 101, y: 80, z: 42 }, "water", { observedAt: BASE_TIME }),
+    blockObservation({ x: 110, y: 80, z: 42 }, "water", { observedAt: BASE_TIME }),
+    blockObservation({ x: 111, y: 80, z: 42 }, "water", { observedAt: BASE_TIME }),
+    blockObservation({ x: 110, y: 80, z: 43 }, "water", { observedAt: BASE_TIME }),
+    blockObservation({ x: 111, y: 80, z: 43 }, "water", { observedAt: BASE_TIME }),
+  ];
+  // 4x4 local_sensor-only water pocket must stay unindexed (zero-x-ray).
+  for (let dx = 0; dx < 4; dx += 1) {
+    for (let dz = 0; dz < 4; dz += 1) {
+      nonQualifying.push(
+        blockObservation({ x: 140 + dx, y: 62, z: 40 + dz }, "water", {
+          origin: "local_sensor",
+          observedAt: BASE_TIME,
+        })
+      );
+    }
+  }
+  await memory.ingestSnapshot(snapshotOf(nonQualifying, { dimension: "overworld", capturedAt: BASE_TIME }));
+
+  const netherWater: Array<ReturnType<typeof blockObservation>> = [];
+  for (let dx = 0; dx < 3; dx += 1) {
+    for (let dz = 0; dz < 3; dz += 1) {
+      netherWater.push(blockObservation({ x: dx, y: 32, z: dz }, "water", { observedAt: BASE_TIME }));
+    }
+  }
+  await memory.ingestSnapshot(snapshotOf(netherWater, { dimension: "the_nether", capturedAt: BASE_TIME }));
+
+  assert.deepEqual((await memory.searchAnchors({ scope: overworldCtx.spatialScope, query: "water" }, overworldCtx)).anchors, []);
+  assert.deepEqual((await memory.searchAnchors({ scope: netherCtx.spatialScope, query: "water" }, netherCtx)).anchors, []);
+
+  // A 3x3 DDA-visible swamp lake at y=62 (with underwater y=61 beneath it) plus
+  // a separate lava pool and amethyst/dripstone blocks for alias disambiguation.
+  const lakeObs: Array<ReturnType<typeof blockObservation>> = [
+    blockObservation({ x: -30, y: 40, z: -30 }, "lava", { observedAt: BASE_TIME + 10 }),
+    blockObservation({ x: -30, y: 45, z: -20 }, "amethyst_cluster", { observedAt: BASE_TIME + 10 }),
+    blockObservation({ x: -30, y: 45, z: -10 }, "pointed_dripstone", { observedAt: BASE_TIME + 10 }),
+  ];
+  for (let dx = 0; dx < 3; dx += 1) {
+    for (let dz = 0; dz < 3; dz += 1) {
+      lakeObs.push(blockObservation({ x: 40 + dx, y: 62, z: 48 + dz }, "water", { observedAt: BASE_TIME + 10 }));
+      lakeObs.push(blockObservation({ x: 40 + dx, y: 61, z: 48 + dz }, "water", { observedAt: BASE_TIME + 10 }));
+    }
+  }
+  await memory.ingestSnapshot(snapshotOf(lakeObs, { dimension: "overworld", capturedAt: BASE_TIME + 10 }));
+
+  const waterLookupCases = [
+    ["water", ["open_water"]],
+    ["open_water", ["open_water"]],
+    ["lake", ["open_water"]],
+    ["pond", ["open_water"]],
+    ["river", ["open_water"]],
+    ["水面", ["open_water"]],
+    ["水域", ["open_water"]],
+    ["湖泊", ["open_water"]],
+    ["河流", ["open_water"]],
+    ["找水", ["open_water"]],
+    ["lava lake", ["lava"]],
+    ["lava pool", ["lava"]],
+    ["岩浆湖", ["lava"]],
+    ["紫水晶", ["amethyst_cluster"]],
+    ["滴水石", ["pointed_dripstone"]],
+  ] as const;
+
+  for (const [query, expected] of waterLookupCases) {
+    const res = await memory.searchAnchors({ scope: overworldCtx.spatialScope, query, limit: 8 }, overworldCtx);
+    assert.deepEqual(res.anchors.map(({ label }) => label), expected, query);
+  }
+
+  const lakeRes = await memory.searchAnchors({ scope: overworldCtx.spatialScope, query: "water", limit: 8 }, overworldCtx);
+  assert.equal(lakeRes.anchors.length, 1);
+  assert.equal(lakeRes.anchors[0]!.coordinates[1], 62, "indexes surface layer y=62 rather than underwater y=61");
+  assert.equal(lakeRes.anchors[0]!.observedCount, 9);
+  assert.match(lakeRes.anchors[0]!.note ?? "", /open water body/);
+  assert.doesNotMatch(lakeRes.anchors[0]!.note ?? "", /block\.mine/);
+
+  // Casting lava over one edge (obsidian at x=40) shrinks the surface below 3x3 and revokes the stale open_water anchor.
+  const shrinkObs = [
+    blockObservation({ x: 40, y: 62, z: 48 }, "obsidian", { observedAt: BASE_TIME + 50 }),
+    blockObservation({ x: 40, y: 62, z: 49 }, "obsidian", { observedAt: BASE_TIME + 50 }),
+    blockObservation({ x: 40, y: 62, z: 50 }, "obsidian", { observedAt: BASE_TIME + 50 }),
+  ];
+  await memory.ingestSnapshot(snapshotOf(shrinkObs, { dimension: "overworld", capturedAt: BASE_TIME + 50 }));
+
+  const afterShrink = await memory.searchAnchors({ scope: overworldCtx.spatialScope, query: "water" }, overworldCtx);
+  assert.deepEqual(afterShrink.anchors, [], "shrinking below 3x3 revokes open_water");
+  const afterObsidian = await memory.searchAnchors({ scope: overworldCtx.spatialScope, query: "obsidian" }, overworldCtx);
+  assert.deepEqual(afterObsidian.anchors.map(({ label }) => label), ["obsidian"]);
+
+  // Covering a separate 3x3 lake from above at y+1 also revokes open_water.
+  const lake2: Array<ReturnType<typeof blockObservation>> = [];
+  for (let dx = 0; dx < 3; dx += 1) {
+    for (let dz = 0; dz < 3; dz += 1) {
+      lake2.push(blockObservation({ x: 80 + dx, y: 62, z: 80 + dz }, "water", { observedAt: BASE_TIME + 70 }));
+    }
+  }
+  await memory.ingestSnapshot(snapshotOf(lake2, { dimension: "overworld", capturedAt: BASE_TIME + 70 }));
+  assert.equal((await memory.searchAnchors({ scope: overworldCtx.spatialScope, query: "water" }, overworldCtx)).anchors.length, 1);
+  await memory.ingestSnapshot(snapshotOf([
+    blockObservation({ x: 80, y: 63, z: 80 }, "stone", { observedAt: BASE_TIME + 80 }),
+  ], { dimension: "overworld", capturedAt: BASE_TIME + 80 }));
+  assert.deepEqual(
+    (await memory.searchAnchors({ scope: overworldCtx.spatialScope, query: "water" }, overworldCtx)).anchors,
+    [],
+    "covering surface water at y+1 drops below 9 open surface cells and revokes open_water"
+  );
+
+  // Explicit unmatched query target reports water/open_water when absent.
+  assert.deepEqual(
+    findUnmatchedExplicitQueryTargets("water iron_ore", [{ label: "iron_ore" }], [{ label: "iron_ore", count: 1 }]),
+    ["water"]
+  );
+  assert.deepEqual(
+    findUnmatchedExplicitQueryTargets("water iron_ore", [{ label: "open_water" }, { label: "iron_ore" }], [{ label: "open_water", count: 1 }, { label: "iron_ore", count: 1 }]),
+    []
+  );
+});

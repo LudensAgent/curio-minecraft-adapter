@@ -11,7 +11,10 @@ import { finiteNumber, isRecord, normalizeYaw } from "../actions/targets.ts";
 import { matchesSpatialMobOverviewQuery } from "../spatial/semantics.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import { isCarriedEdibleItem, summarizeCarriedEdibleItems } from "../perception/food.ts";
-import type { MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type {
+  MinecraftBlockPosition,
+  MinecraftObservationSnapshot,
+} from "../perception/snapshot.ts";
 import type { MinecraftTravelRequest } from "../navigation/types.ts";
 import type {
   MinecraftObserveEntitiesRequest,
@@ -487,6 +490,11 @@ export async function fishOnce(
       biteObserved?: boolean | null;
       biteSignal?: string | null;
       caughtItems?: readonly { readonly item: string; readonly count: number }[];
+      bobberPos?: MinecraftBlockPosition | null;
+      bobberInWater?: boolean | null;
+      bobberBlock?: string | null;
+      openSky?: boolean | null;
+      openWater?: boolean | null;
       heldBefore: string | null;
       heldAfter: string | null;
       maxWaitMs: number | null;
@@ -507,6 +515,11 @@ export async function fishOnce(
       biteObserved: fields.biteObserved ?? null,
       ...(fields.biteSignal === undefined ? {} : { biteSignal: fields.biteSignal }),
       ...(fields.caughtItems === undefined ? {} : { caughtItems: Object.freeze([...fields.caughtItems]) }),
+      ...(fields.bobberPos === undefined ? {} : { bobberPos: fields.bobberPos }),
+      ...(fields.bobberInWater === undefined ? {} : { bobberInWater: fields.bobberInWater }),
+      ...(fields.bobberBlock === undefined ? {} : { bobberBlock: fields.bobberBlock }),
+      ...(fields.openSky === undefined ? {} : { openSky: fields.openSky }),
+      ...(fields.openWater === undefined ? {} : { openWater: fields.openWater }),
       requestedWaitMs: fields.maxWaitMs,
       heldBefore: fields.heldBefore,
       heldAfter: fields.heldAfter,
@@ -515,7 +528,7 @@ export async function fishOnce(
 
   try {
     if (request.aim !== undefined) assertBlockPosition(request.aim, "aim");
-    const maxWaitMs = boundedInteger(request.maxWaitMs, "maxWaitMs", 1000, 30_000, 25_000);
+    const maxWaitMs = boundedInteger(request.maxWaitMs, "maxWaitMs", 1000, 60_000, 25_000);
     before = deps.body.captureSnapshot();
     const heldBefore = heldItemOf(before).item?.name ?? null;
     const inventory = inventoryCounts(before);
@@ -555,7 +568,13 @@ export async function fishOnce(
           z: request.aim.z + 0.5,
         };
         const horiz = Math.hypot(targetPoint.x - feet.x, targetPoint.z - feet.z);
-        const rawPitch = Math.atan2(targetPoint.y - (feet.y + 1.62), Math.max(0.001, horiz));
+        // Compensate MC 1.20.1 bobber gravity drop (~0.03 blocks/tick^2) so
+        // mid-range and tight-cell casts land on the aimed water surface.
+        const gravityCompensation = Math.min(2.5, 0.02 * horiz * horiz);
+        const rawPitch = Math.atan2(
+          targetPoint.y + gravityCompensation - (feet.y + 1.62),
+          Math.max(0.001, horiz)
+        );
         const pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, rawPitch));
         const look = await deps.body.actions.look({
           yaw: yawToward(feet, targetPoint),
@@ -596,6 +615,18 @@ export async function fishOnce(
       const fishRecord = isRecord(rawFish) ? rawFish : null;
       const biteObserved = typeof fishRecord?.biteObserved === "boolean" ? fishRecord.biteObserved : null;
       const biteSignal = typeof fishRecord?.biteSignal === "string" ? fishRecord.biteSignal : null;
+      const rawBobberPos = isRecord(fishRecord?.bobberPos) ? fishRecord.bobberPos : null;
+      const bobberPos =
+        rawBobberPos !== null &&
+        typeof rawBobberPos.x === "number" && Number.isInteger(rawBobberPos.x) &&
+        typeof rawBobberPos.y === "number" && Number.isInteger(rawBobberPos.y) &&
+        typeof rawBobberPos.z === "number" && Number.isInteger(rawBobberPos.z)
+          ? Object.freeze({ x: rawBobberPos.x, y: rawBobberPos.y, z: rawBobberPos.z })
+          : null;
+      const bobberInWater = typeof fishRecord?.bobberInWater === "boolean" ? fishRecord.bobberInWater : null;
+      const bobberBlock = typeof fishRecord?.bobberBlock === "string" ? fishRecord.bobberBlock : null;
+      const openSky = typeof fishRecord?.openSky === "boolean" ? fishRecord.openSky : null;
+      const openWater = typeof fishRecord?.openWater === "boolean" ? fishRecord.openWater : null;
       const receiptCaught = Array.isArray(fishRecord?.caughtItems)
         ? fishRecord.caughtItems.flatMap((entry) =>
             isRecord(entry) && typeof entry.item === "string" && typeof entry.count === "number" && entry.count > 0
@@ -616,7 +647,10 @@ export async function fishOnce(
       }
       const usePerformed =
         receipt.status === "completed" ||
-        (receipt.status === "partial" && (receipt.stopReason === "no_bite" || receipt.stopReason === "bobber_lost"));
+        (receipt.status === "partial" &&
+          (receipt.stopReason === "no_bite" ||
+            receipt.stopReason === "bobber_lost" ||
+            receipt.stopReason === "bobber_not_in_water"));
       return finish(
         mapped.status,
         mapped.stopReason,
@@ -626,6 +660,11 @@ export async function fishOnce(
           biteObserved,
           biteSignal,
           caughtItems,
+          ...(bobberPos === null ? {} : { bobberPos }),
+          ...(bobberInWater === null ? {} : { bobberInWater }),
+          ...(bobberBlock === null ? {} : { bobberBlock }),
+          ...(openSky === null ? {} : { openSky }),
+          ...(openWater === null ? {} : { openWater }),
           heldBefore,
           heldAfter,
           maxWaitMs,

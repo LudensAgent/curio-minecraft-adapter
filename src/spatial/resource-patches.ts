@@ -120,6 +120,10 @@ export class ResourcePatchIndex {
     return this.cells.has(key);
   }
 
+  trackedLabel(key: string): string | undefined {
+    return this.cells.get(key)?.label;
+  }
+
   seed(facts: FactStore): void {
     this.entries.clear();
     this.buckets.clear();
@@ -319,7 +323,7 @@ export class ResourcePatchIndex {
       }
       const stairEndpoints = bottom === undefined || top === undefined ? ""
         : `stairEndpoints: bottom=(${bottom.x},${bottom.y},${bottom.z}) -> top=(${top.x},${top.y},${top.z}); `;
-      const kind = radius === 16 ? "resource patch" : "vein/cluster";
+      const kind = label === "open_water" ? "open water body" : radius === 16 ? "resource patch" : "vein/cluster";
       const offset = center !== undefined && center.length >= 3
         ? formatRelativeBlockOffset(
             closest.x + 0.5 - center[0]!,
@@ -330,7 +334,10 @@ export class ResourcePatchIndex {
       const relTag = offset === "" ? "" : `, ${offset}`;
       const description = count === 1
         ? `R=${radius}m area: only 1 observed cell (span 1x1x1m${relTag} — isolated single block observed so far, NOT a multi-block ${kind})`
-        : `R=${radius}m approximate ${kind} (y=${minY === maxY ? minY : `${minY}..${maxY}`}, ~${count} observed cells, span ${span[0]}x${span[1]}x${span[2]}m${relTag})`;
+        : `R=${radius}m approximate ${kind} (y=${minY === maxY ? minY : `${minY}..${maxY}`}, ~${count} observed ${label === "open_water" ? "surface cells" : "cells"}, span ${span[0]}x${span[1]}x${span[2]}m${relTag})`;
+      const sampleHint = label === "open_water"
+        ? `area reference only — samplePosition=(${closest.x},${closest.y},${closest.z}) is the closest remembered water surface cell (usable with move.travel_to reach-block or arrival.allowFrontier: true; verify live on arrival)`
+        : `area reference only — samplePosition=(${closest.x},${closest.y},${closest.z}) is the closest remembered member block (usable with move.travel_to reach-block or arrival.allowFrontier: true; verify live before block.mine)`;
       return {
         ...base,
         coordinates: Object.freeze([closest.x, closest.y, closest.z] as const),
@@ -338,7 +345,7 @@ export class ResourcePatchIndex {
         observedCount: count,
         patchCount: count,
         span,
-        note: `${description}; ${stairEndpoints}area reference only — samplePosition=(${closest.x},${closest.y},${closest.z}) is the closest remembered member block (usable with move.travel_to reach-block or arrival.allowFrontier: true; verify live before block.mine)`,
+        note: `${description}; ${stairEndpoints}${sampleHint}`,
       };
     });
   }

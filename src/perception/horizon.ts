@@ -67,7 +67,7 @@ export const DEFAULT_HORIZON_SCAN_CONFIG: MinecraftHorizonScanConfig =
   Object.freeze({
     maxDistance: 160,
     azimuthCount: 72,
-    pitchAnglesDegrees: Object.freeze([-16, -8, -4, -2, 0, 4, 12]),
+    pitchAnglesDegrees: Object.freeze([-28, -16, -8, -4, -2, 0, 4, 12]),
     maxDdaSteps: 96_000,
     minOpenHorizonDistance: 36,
     minLandmarkDistance: 24,
@@ -86,6 +86,7 @@ export interface MinecraftHorizonLandSample {
 export interface MinecraftHorizonOctantSummary {
   readonly octant: MinecraftHorizonOctantName;
   readonly maxVisibleDistance: number;
+  readonly waterY: number | null;
   readonly nearestWaterDistance: number | null;
   readonly farthestWaterDistance: number | null;
   readonly shoreBeyondWater: MinecraftHorizonLandSample | null;
@@ -265,11 +266,20 @@ export function resolveHorizonScanConfig(
   });
 }
 
+interface MutableWaterBand {
+  readonly y: number;
+  readonly cells: Set<string>;
+  nearestDistance: number;
+  farthestDistance: number;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
 interface MutableOctantStats {
   maxVisibleDistance: number;
-  nearestWaterDistance: number | null;
-  farthestWaterDistance: number | null;
-  maxWaterY: number | null;
+  waterBands: Map<number, MutableWaterBand>;
   landHits: MinecraftHorizonLandSample[];
   unloadedAtHorizon: boolean;
   unloadedDistance: number | null;
@@ -278,9 +288,7 @@ interface MutableOctantStats {
 function emptyOctantStats(): MutableOctantStats {
   return {
     maxVisibleDistance: 0,
-    nearestWaterDistance: null,
-    farthestWaterDistance: null,
-    maxWaterY: null,
+    waterBands: new Map(),
     landHits: [],
     unloadedAtHorizon: false,
     unloadedDistance: null,
@@ -411,21 +419,33 @@ export async function scanMinecraftHorizon(
     if (surface === null) continue;
 
     if (surface.name === "water") {
-      if (
-        bucket.nearestWaterDistance === null ||
-        surface.distance < bucket.nearestWaterDistance
-      ) {
-        bucket.nearestWaterDistance = surface.distance;
+      const waterY = surface.position.y;
+      let band = bucket.waterBands.get(waterY);
+      if (band === undefined) {
+        band = {
+          y: waterY,
+          cells: new Set(),
+          nearestDistance: surface.distance,
+          farthestDistance: surface.distance,
+          minX: surface.position.x,
+          maxX: surface.position.x,
+          minZ: surface.position.z,
+          maxZ: surface.position.z,
+        };
+        bucket.waterBands.set(waterY, band);
+      } else {
+        if (surface.distance < band.nearestDistance) {
+          band.nearestDistance = surface.distance;
+        }
+        if (surface.distance > band.farthestDistance) {
+          band.farthestDistance = surface.distance;
+        }
+        if (surface.position.x < band.minX) band.minX = surface.position.x;
+        if (surface.position.x > band.maxX) band.maxX = surface.position.x;
+        if (surface.position.z < band.minZ) band.minZ = surface.position.z;
+        if (surface.position.z > band.maxZ) band.maxZ = surface.position.z;
       }
-      if (
-        bucket.farthestWaterDistance === null ||
-        surface.distance > bucket.farthestWaterDistance
-      ) {
-        bucket.farthestWaterDistance = surface.distance;
-      }
-      if (bucket.maxWaterY === null || surface.position.y > bucket.maxWaterY) {
-        bucket.maxWaterY = surface.position.y;
-      }
+      band.cells.add(`${surface.position.x},${surface.position.z}`);
     } else if (surface.name !== "lava") {
       bucket.landHits.push({
         distance: surface.distance,
@@ -473,6 +493,37 @@ export async function scanMinecraftHorizon(
         if (raw.maxVisibleDistance > maxVisibleDistance) {
           maxVisibleDistance = raw.maxVisibleDistance;
         }
+        let bestWaterBand: {
+          readonly band: MutableWaterBand;
+          readonly horizontalExtent: number;
+        } | null = null;
+        for (const band of raw.waterBands.values()) {
+          const horizontalExtent = Math.hypot(
+            band.maxX - band.minX,
+            band.maxZ - band.minZ
+          );
+          const radialSpan = band.farthestDistance - band.nearestDistance;
+          // Require a multi-cell horizontal water span so 1x1/2x2 farm
+          // irrigation puddles never fabricate a coastal `water->land` signal.
+          const qualifies =
+            (band.cells.size >= 3 && horizontalExtent >= 4) ||
+            (config.azimuthCount < 32 && band.cells.size >= 2 && radialSpan >= 8);
+          if (!qualifies) continue;
+          if (
+            bestWaterBand === null ||
+            horizontalExtent > bestWaterBand.horizontalExtent ||
+            (horizontalExtent === bestWaterBand.horizontalExtent &&
+              (band.cells.size > bestWaterBand.band.cells.size ||
+                (band.cells.size === bestWaterBand.band.cells.size &&
+                  band.nearestDistance < bestWaterBand.band.nearestDistance)))
+          ) {
+            bestWaterBand = { band, horizontalExtent };
+          }
+        }
+        const nearestWaterDistance = bestWaterBand?.band.nearestDistance ?? null;
+        const farthestWaterDistance = bestWaterBand?.band.farthestDistance ?? null;
+        const waterY = bestWaterBand?.band.y ?? null;
+
         let farthestLand: MinecraftHorizonLandSample | null = null;
         let shoreBeyondWater: MinecraftHorizonLandSample | null = null;
         for (const hit of raw.landHits) {
@@ -480,10 +531,10 @@ export async function scanMinecraftHorizon(
             farthestLand = hit;
           }
           if (
-            raw.nearestWaterDistance !== null &&
+            nearestWaterDistance !== null &&
             hit.distance >= 16 &&
-            hit.distance > raw.nearestWaterDistance + 4 &&
-            (raw.maxWaterY === null || hit.y >= raw.maxWaterY) &&
+            hit.distance > nearestWaterDistance + 4 &&
+            (waterY === null || hit.y >= waterY) &&
             (shoreBeyondWater === null || hit.distance < shoreBeyondWater.distance)
           ) {
             shoreBeyondWater = hit;
@@ -492,14 +543,15 @@ export async function scanMinecraftHorizon(
         return Object.freeze({
           octant,
           maxVisibleDistance: Math.round(raw.maxVisibleDistance),
+          waterY,
           nearestWaterDistance:
-            raw.nearestWaterDistance === null
+            nearestWaterDistance === null
               ? null
-              : Math.round(raw.nearestWaterDistance),
+              : Math.round(nearestWaterDistance),
           farthestWaterDistance:
-            raw.farthestWaterDistance === null
+            farthestWaterDistance === null
               ? null
-              : Math.round(raw.farthestWaterDistance),
+              : Math.round(farthestWaterDistance),
           shoreBeyondWater:
             shoreBeyondWater === null
               ? null
@@ -591,8 +643,20 @@ export function formatHorizonObservation(
   const octantParts: string[] = [];
   for (const entry of result.octants) {
     if (entry.shoreBeyondWater !== null) {
+      const waterRange =
+        entry.nearestWaterDistance !== null &&
+        entry.farthestWaterDistance !== null &&
+        entry.farthestWaterDistance > entry.nearestWaterDistance
+          ? `${entry.nearestWaterDistance}..${entry.farthestWaterDistance}m`
+          : entry.nearestWaterDistance !== null
+            ? `${entry.nearestWaterDistance}m`
+            : "";
+      const waterTag =
+        entry.waterY !== null
+          ? `water(y=${entry.waterY}${waterRange ? `, ${waterRange}` : ""})`
+          : "water";
       octantParts.push(
-        `${entry.octant} water->land${formatLandTag(entry.shoreBeyondWater)}`
+        `${entry.octant} ${waterTag}->land${formatLandTag(entry.shoreBeyondWater)}`
       );
       continue;
     }
@@ -606,7 +670,13 @@ export function formatHorizonObservation(
         entry.farthestWaterDistance,
         entry.unloadedDistance ?? 0
       );
-      const suffix = entry.unloadedAtHorizon ? " (unloaded)" : "";
+      const waterMeta: string[] = [];
+      if (entry.waterY !== null) waterMeta.push(`y=${entry.waterY}`);
+      if (entry.nearestWaterDistance !== null) {
+        waterMeta.push(`from ${entry.nearestWaterDistance}m`);
+      }
+      if (entry.unloadedAtHorizon) waterMeta.push("unloaded");
+      const suffix = waterMeta.length > 0 ? ` (${waterMeta.join(", ")})` : "";
       octantParts.push(`${entry.octant} open water >=${extent}m${suffix}`);
       continue;
     }

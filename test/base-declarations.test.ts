@@ -124,7 +124,7 @@ test("committed Base declarations parse and match the manifest summary", async (
     "vehicle.drive",
     "vehicle.mount",
   ]);
-  const upgradedTo102 = new Set(["block.mine", "interact", "shield.guard"]);
+  const upgradedTo102 = new Set(["block.mine", "fish.once", "interact", "shield.guard"]);
   const upgradedTo103 = new Set(["block.gather", "move.explore_toward", "build.apply_batch", "item.use"]);
   const upgradedTo105 = new Set(["spatial.query"]);
   const upgradedTo106 = new Set(["entity.engage"]);

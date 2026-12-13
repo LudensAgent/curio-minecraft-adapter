@@ -51,6 +51,32 @@
           }
         }
       },
+      "bobberPos": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number"
+          },
+          "y": {
+            "type": "number"
+          },
+          "z": {
+            "type": "number"
+          }
+        }
+      },
+      "bobberInWater": {
+        "type": "boolean"
+      },
+      "bobberBlock": {
+        "type": "string"
+      },
+      "openSky": {
+        "type": "boolean"
+      },
+      "openWater": {
+        "type": "boolean"
+      },
       "stopReason": {
         "type": "string"
       },
@@ -62,7 +88,12 @@
       "stopReason",
       "summary",
       "usePerformed",
-      "aim"
+      "aim",
+      "bobberPos",
+      "bobberInWater",
+      "bobberBlock",
+      "openSky",
+      "openWater"
     ]
   }
 }

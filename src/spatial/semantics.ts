@@ -94,7 +94,7 @@ function isBulkResourceBlock(name: string): boolean {
 
 export function isResourceAnchorBlock(name: string, dim?: string): boolean {
   const bare = name.toLowerCase().replace(/^minecraft:/, "");
-  if (bare === "lava") return dim !== "the_nether";
+  if (bare === "lava" || bare === "open_water") return dim !== "the_nether";
   return EXACT_RESOURCE_BLOCKS.has(bare) || bare.endsWith("_ore") ||
     bare.endsWith("_stairs") || bare.endsWith("_fence_gate") || bare.endsWith("_wool") ||
     isBulkResourceBlock(bare) || RESOURCE_DEPOSIT_BLOCKS.has(bare);
@@ -103,7 +103,7 @@ export function isResourceAnchorBlock(name: string, dim?: string): boolean {
 export function resourceMergeRadius(rawName: string): ResourceMergeRadius {
   const name = rawName.toLowerCase().replace(/^minecraft:/, "");
   if (EXACT_RESOURCE_BLOCKS.has(name)) return 0;
-  return isBulkResourceBlock(name) || name === "lava" ? 16 : 6;
+  return isBulkResourceBlock(name) || name === "lava" || name === "open_water" ? 16 : 6;
 }
 
 export function isContainerAnchorBlock(name: string): boolean {
@@ -218,6 +218,15 @@ const ENGLISH_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
   ["golem", ["iron_golem"]],
   ["golems", ["iron_golem"]],
   ["iron_golems", ["iron_golem"]],
+  ["water", ["open_water"]],
+  ["pond", ["open_water"]],
+  ["ponds", ["open_water"]],
+  ["river", ["open_water"]],
+  ["rivers", ["open_water"]],
+  ["ocean", ["open_water"]],
+  ["oceans", ["open_water"]],
+  ["sea", ["open_water"]],
+  ["swamp", ["open_water"]],
 ]);
 
 const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
@@ -299,6 +308,8 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/菌光体/u, ["shroomlight"]],
   [/岩浆块/u, ["magma_block"]],
   [/熔岩|岩浆(?!块)/u, ["lava"]],
+  [/(?<!岩浆|熔岩)湖|水面|水域|河(?:流|岸|边)?|池塘|水塘|大水|海洋/u, ["open_water"]],
+  [/(?<!岩浆|熔岩|药|泥|墨|滴)水(?!晶|桶|果|肺)/u, ["open_water"]],
   [/镶金黑石/u, ["gilded_blackstone"]],
   [NETHER_BRICKS_CJK, ["nether_bricks"]],
   [FORTRESS_CJK, FORTRESS],
@@ -446,6 +457,9 @@ export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonl
   const darkOak = wood && rawTokens.includes("dark") && rawTokens.includes("oak");
   const block = !ore && (rawTokens.includes("block") || rawTokens.includes("blocks"));
   const driedKelp = block && rawTokens.includes("dried") && rawTokens.includes("kelp");
+  const hasLava = rawTokens.includes("lava") || /熔岩|岩浆(?!块)/u.test(text);
+  const hasStandaloneWaterBodyWord =
+    !hasLava && rawTokens.some((token) => /^(?:lake|lakes|pool|pools)$/.test(token));
   const expanded = [...new Set([
     ...rawTokens.flatMap((token) => {
       if (ore && ORE_STEMS.has(token)) return [`${token}_ore`];
@@ -456,6 +470,7 @@ export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonl
       if (block && BLOCK_STEMS.has(token)) return [`${token}_block`];
       return [token, ...(ENGLISH_ALIASES.get(token) ?? [])];
     }),
+    ...(hasStandaloneWaterBodyWord ? ["open_water"] : []),
     ...CJK_ALIASES.flatMap(([pattern, aliases]) => pattern.test(text) ? aliases : []),
     ...(GATE_LANDMARK_TERMS.test(text) ? ["fence_gate"] : []),
     ...(text.replace(/矿床|河床|岩床|海床|机床|苗床/gu, "").includes("床") ? ["bed"] : []),
@@ -484,6 +499,8 @@ export function findUnmatchedExplicitQueryTargets(
   for (const token of rawTokens) {
     if (
       token === "lava" ||
+      token === "water" ||
+      token === "open_water" ||
       EXACT_RESOURCE_BLOCKS.has(token) ||
       STATION_BLOCKS.has(token) ||
       CONTAINER_BLOCKS.has(token) ||
@@ -498,6 +515,7 @@ export function findUnmatchedExplicitQueryTargets(
     for (const alias of aliases) {
       if (
         alias === "lava" ||
+        alias === "open_water" ||
         EXACT_RESOURCE_BLOCKS.has(alias) ||
         STATION_BLOCKS.has(alias) ||
         CONTAINER_BLOCKS.has(alias) ||

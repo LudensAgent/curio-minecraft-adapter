@@ -316,7 +316,7 @@ export interface MinecraftUseItemHoldActionRequest extends MinecraftActionReques
 }
 
 export interface MinecraftFishCastActionRequest extends MinecraftActionRequestBase {
-  /** Maximum time to wait for an observed bite before reeling in (1000-30000 ms). */
+  /** Maximum time to wait for an observed bite before reeling in (1000-60000 ms). */
   readonly maxWaitMs: number;
   /** Exact inventory slot containing `fishing_rod`, when specified. */
   readonly inventorySlot?: number;

@@ -2413,12 +2413,71 @@ export function createMinecraftSpatialMemory(
     return collapseBedPlaces(factPages((after) => active.facts.places({ dim, after })), sessionId);
   }
 
+  const OPEN_WATER_ABOVE_ALLOWLIST: ReadonlySet<string> = new Set([
+    "air", "cave_air", "void_air", "lily_pad",
+  ]);
+
+  function isOpenWaterSurfaceVoxel(
+    active: SpatialSession,
+    dim: string,
+    x: number,
+    y: number,
+    z: number
+  ): Observation | null {
+    const cell = active.voxel.cellAt(dim, x, y, z);
+    if (!cell.observed) return null;
+    const obs = cell.evidence.observation;
+    if (obs.source !== "vision" && obs.source !== "agent_action") return null;
+    if (obs.state.name.replace(/^minecraft:/, "") !== "water") return null;
+    const above = active.voxel.cellAt(dim, x, y + 1, z);
+    if (above.observed) {
+      const aboveName = above.evidence.observation.state.name.replace(/^minecraft:/, "");
+      if (!OPEN_WATER_ABOVE_ALLOWLIST.has(aboveName)) return null;
+    }
+    return obs;
+  }
+
+  function collectOpenWaterNeighborhood(
+    active: SpatialSession,
+    dim: string,
+    pos: MinecraftBlockPosition
+  ): readonly Observation[] | null {
+    const center = isOpenWaterSurfaceVoxel(active, dim, pos.x, pos.y, pos.z);
+    if (center === null) return null;
+    const members: Observation[] = [];
+    let minX = pos.x;
+    let maxX = pos.x;
+    let minZ = pos.z;
+    let maxZ = pos.z;
+    for (let dx = -2; dx <= 2; dx += 1) {
+      for (let dz = -2; dz <= 2; dz += 1) {
+        const member = dx === 0 && dz === 0
+          ? center
+          : isOpenWaterSurfaceVoxel(active, dim, pos.x + dx, pos.y, pos.z + dz);
+        if (member === null) continue;
+        members.push(member);
+        if (member.pos.x < minX) minX = member.pos.x;
+        if (member.pos.x > maxX) maxX = member.pos.x;
+        if (member.pos.z < minZ) minZ = member.pos.z;
+        if (member.pos.z > maxZ) maxZ = member.pos.z;
+      }
+    }
+    return members.length >= 9 && maxX - minX >= 2 && maxZ - minZ >= 2 ? members : null;
+  }
+
   function syncSemanticAnchors(
     active: SpatialSession,
     observations: readonly Observation[],
     sensorContacts?: ReadonlySet<Observation>
   ): void {
     const resourceBatch: ResourceCellSyncInput[] = [];
+    const resourceBatchKeys = new Set<string>();
+    const shrunkWaterChecks: Array<{
+      readonly dim: string;
+      readonly pos: MinecraftBlockPosition;
+      readonly observedAt: number;
+      readonly source: { readonly source: Observation["source"]; readonly sessionId: string };
+    }> = [];
     for (const obs of observations) {
       const rawName = obs.state.name.replace(/^minecraft:/, "");
       const cellKey = `${obs.dim}:${coordinateKey(obs.pos)}`;
@@ -2437,12 +2496,21 @@ export function createMinecraftSpatialMemory(
       const isContainer = isContainerAnchorBlock(rawName);
       const indexesPlace = isStation || isPlaceFixture;
       const existingPlace = trackedPlaceCells.get(cellKey);
-      const tracksResource = resourcePatches.hasTrackedCell(cellKey);
+      const trackedResLabel = resourcePatches.trackedLabel(cellKey);
+      const tracksResource = trackedResLabel !== undefined;
+      const isWaterSurfaceCandidate =
+        rawName === "water" && obs.dim !== "the_nether" && mayIndexAnchor;
+      const coversTrackedWater =
+        !OPEN_WATER_ABOVE_ALLOWLIST.has(rawName) &&
+        resourcePatches.trackedLabel(
+          `${obs.dim}:${obs.pos.x},${obs.pos.y - 1},${obs.pos.z}`
+        ) === "open_water";
       const existingContainer = trackedContainerCells.get(cellKey);
       const recordedPlaced = placedBlocks.get(cellKey);
       const placedChanged =
         recordedPlaced !== undefined && recordedPlaced !== rawName.toLowerCase();
       if (existingPlace === undefined && !tracksResource && !placedChanged &&
+          !isWaterSurfaceCandidate && !coversTrackedWater &&
           (existingContainer === undefined || existingContainer.gone) &&
           !(mayIndexAnchor && (indexesPlace || isResource || isContainer))) continue;
 
@@ -2457,11 +2525,54 @@ export function createMinecraftSpatialMemory(
         placedBlocksDirty = true;
       }
 
-      if (tracksResource || (isResource && mayIndexAnchor)) {
+      if (coversTrackedWater) {
+        shrunkWaterChecks.push({
+          dim: obs.dim,
+          pos: { x: obs.pos.x, y: obs.pos.y - 1, z: obs.pos.z },
+          observedAt: obs.observedAt,
+          source: provenance,
+        });
+      }
+
+      if (isWaterSurfaceCandidate) {
+        const openWaterMembers = collectOpenWaterNeighborhood(active, obs.dim, obs.pos);
+        if (openWaterMembers !== null) {
+          if (!resourceBatchKeys.has(cellKey)) {
+            resourceBatchKeys.add(cellKey);
+            resourceBatch.push({
+              dim: obs.dim, pos: obs.pos, rawName: "open_water", isResource: true, mayIndexAnchor: true,
+              observedAt: obs.observedAt, source: provenance,
+            });
+          }
+          for (const member of openWaterMembers) {
+            const memberKey = `${member.dim}:${coordinateKey(member.pos)}`;
+            if (resourceBatchKeys.has(memberKey) || resourcePatches.trackedLabel(memberKey) === "open_water") {
+              continue;
+            }
+            resourceBatchKeys.add(memberKey);
+            resourceBatch.push({
+              dim: member.dim, pos: member.pos, rawName: "open_water", isResource: true, mayIndexAnchor: true,
+              observedAt: member.observedAt,
+              source: { source: member.source, sessionId: member.sessionId },
+            });
+          }
+        } else if (trackedResLabel === "open_water") {
+          resourceBatchKeys.add(cellKey);
+          resourceBatch.push({
+            dim: obs.dim, pos: obs.pos, rawName, isResource: false, mayIndexAnchor,
+            observedAt: obs.observedAt, source: provenance,
+          });
+          shrunkWaterChecks.push({ dim: obs.dim, pos: obs.pos, observedAt: obs.observedAt, source: provenance });
+        }
+      } else if (tracksResource || (isResource && mayIndexAnchor)) {
+        resourceBatchKeys.add(cellKey);
         resourceBatch.push({
           dim: obs.dim, pos: obs.pos, rawName, isResource, mayIndexAnchor,
           observedAt: obs.observedAt, source: provenance,
         });
+        if (trackedResLabel === "open_water") {
+          shrunkWaterChecks.push({ dim: obs.dim, pos: obs.pos, observedAt: obs.observedAt, source: provenance });
+        }
       }
 
       const placeId = isPlaceFixture ? `place:${cellKey}` : `station:${cellKey}`;
@@ -2542,6 +2653,33 @@ export function createMinecraftSpatialMemory(
           trackedContainerCells.set(cellKey, record);
         } catch {
           // Ignore already-gone or mismatched records.
+        }
+      }
+    }
+    if (shrunkWaterChecks.length > 0) {
+      const checkedNeighborKeys = new Set<string>();
+      for (const check of shrunkWaterChecks) {
+        for (let dx = -2; dx <= 2; dx += 1) {
+          for (let dz = -2; dz <= 2; dz += 1) {
+            const nx = check.pos.x + dx;
+            const ny = check.pos.y;
+            const nz = check.pos.z + dz;
+            const neighborKey = `${check.dim}:${nx},${ny},${nz}`;
+            if (checkedNeighborKeys.has(neighborKey) || resourceBatchKeys.has(neighborKey)) continue;
+            checkedNeighborKeys.add(neighborKey);
+            if (resourcePatches.trackedLabel(neighborKey) !== "open_water") continue;
+            if (collectOpenWaterNeighborhood(active, check.dim, { x: nx, y: ny, z: nz }) !== null) continue;
+            resourceBatchKeys.add(neighborKey);
+            resourceBatch.push({
+              dim: check.dim,
+              pos: { x: nx, y: ny, z: nz },
+              rawName: "water",
+              isResource: false,
+              mayIndexAnchor: false,
+              observedAt: check.observedAt,
+              source: check.source,
+            });
+          }
         }
       }
     }
