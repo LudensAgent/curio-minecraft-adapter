@@ -1313,7 +1313,7 @@
         {
           "path": "skills/base/build-apply-batch.skill.json",
           "skillId": "build.apply_batch",
-          "version": "1.0.3",
+          "version": "1.0.4",
           "bindingKey": "minecraft-mineflayer/base/build_apply_batch",
           "implementationId": "minecraft.base.build_apply_batch",
           "implementationVersion": "1.0.0"
@@ -1753,13 +1753,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json",
-        "sha256": "sha256:03ab9108fa69dd76f1ca2d82a646ec9ad0e5f8f0db9e94adbfa0cf27d287075f",
-        "bytes": 4304
+        "sha256": "sha256:ea8ab787b50150300eae8e4e425f6ce8b25c5c751f9b170a0c5974f13444a597",
+        "bytes": 6035
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.output.contract.json",
-        "sha256": "sha256:023bc998bc544f4a5f2c9452a9e7b9375755195c06ea1aa466358f056a8e25cf",
-        "bytes": 2402
+        "sha256": "sha256:543adf839935dd78b22deaf20cd959596ec9408ca4feda69534d24ed8ebe4e32",
+        "bytes": 2523
       },
       {
         "path": "contracts/minecraft-java-1.20.1/chat-send.input.contract.json",
@@ -2503,8 +2503,8 @@
       },
       {
         "path": "skills/base/build-apply-batch.skill.json",
-        "sha256": "sha256:639eb70f885ada9bbf6564f0e8f8b6b83f4116f57de124d63f39a31283a55153",
-        "bytes": 1808
+        "sha256": "sha256:af12d8a5223a7b72fbc29213c2fd0e703ee742cd2e7a956493f5b4ffe7644b2f",
+        "bytes": 1986
       },
       {
         "path": "skills/base/chat-send.skill.json",

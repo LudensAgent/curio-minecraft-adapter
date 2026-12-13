@@ -1263,10 +1263,23 @@ export type MinecraftBuildBatchStepInput = MinecraftBuildBatchEdit & (
   | { readonly position?: never; readonly positions: readonly MinecraftBlockPosition[] }
 );
 
+export interface MinecraftBuildBatchRepositionPolicy {
+  /** Caller-authorized maximum number of bounded vantage walks (integer 1..8). Omitting reposition disables all walking. */
+  readonly maxMoves: number;
+  /** Optional caller-supplied safe standing cells (1..8) preferred before searching local walkable stances. */
+  readonly vantages?: readonly MinecraftBlockPosition[];
+  /** Maximum distance per bounded walk in blocks (integer 1..16, default 12). */
+  readonly maxMoveDistance?: number;
+}
+
 export interface MinecraftBuildBatchRequest {
-  /** Caller-selected steps that expand to 1..16 edits, executed in order with no auto-navigation or item substitution. */
+  /** Caller-selected steps that expand to 1..48 edits, executed in order with no item substitution or unauthorized terrain edits. */
   readonly steps: readonly MinecraftBuildBatchStepInput[];
   readonly maxDurationMs?: number;
+  /** Optional caller-authorized bounded vantage repositioning. Omitted = strictly stationary from current stance. */
+  readonly reposition?: MinecraftBuildBatchRepositionPolicy;
+  /** Optional distance in [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches. */
+  readonly stopOnHostileDistance?: number;
   readonly signal?: AbortSignal;
 }
 
@@ -1284,6 +1297,7 @@ export interface MinecraftBuildBatchResult extends MinecraftCapabilityResultBase
   readonly requestedSteps: number;
   readonly completedCount: number;
   readonly failedIndex: number | null;
+  readonly movesUsed?: number;
   readonly stepOutcomes: readonly MinecraftBuildBatchStepOutcome[];
 }
 

@@ -59,6 +59,7 @@ import {
   type MinecraftBlockReadFact,
 } from "../perception/blocks.ts";
 import type {
+  MinecraftBuildBatchRepositionPolicy,
   MinecraftBuildBatchRequest,
   MinecraftBuildBatchResult,
   MinecraftBuildBatchStep,
@@ -4955,7 +4956,38 @@ export async function gather(
   }
 }
 
+const MAX_BUILD_BATCH_STEPS = 48;
+const MAX_BUILD_BATCH_REPOSITION_MOVES = 8;
+const MAX_BUILD_BATCH_REPOSITION_VANTAGES = 8;
+const MAX_BUILD_BATCH_REPOSITION_DISTANCE = 16;
+const DEFAULT_BUILD_BATCH_REPOSITION_DISTANCE = 12;
 const DEFAULT_BUILD_BATCH_MAX_DURATION_MS = 20_000;
+const DEFAULT_BUILD_BATCH_ASSISTED_MAX_DURATION_MS = 60_000;
+const MAX_BUILD_BATCH_MAX_DURATION_MS = 120_000;
+const BUILD_BATCH_ASSIST_REACH = 4.15;
+const BUILD_BATCH_POST_MOVE_REACH = 4.35;
+const UNSAFE_VANTAGE_FOOTING_BLOCKS: ReadonlySet<string> = new Set([
+  "lava",
+  "flowing_lava",
+  "water",
+  "flowing_water",
+  "magma_block",
+  "campfire",
+  "soul_campfire",
+  "cactus",
+  "sweet_berry_bush",
+  "fire",
+  "soul_fire",
+  "wither_rose",
+  "powder_snow",
+]);
+const REPOSITION_ELIGIBLE_STOP_REASONS: ReadonlySet<string> = new Set([
+  "out_of_reach",
+  "body_in_target",
+  "target_overlaps_body",
+  "support_face_not_visible",
+  "target_occluded",
+]);
 const CONTINUABLE_GEOMETRY_STOP_REASONS = new Set([
   "out_of_reach",
   "support_face_not_visible",
@@ -4964,6 +4996,162 @@ const CONTINUABLE_GEOMETRY_STOP_REASONS = new Set([
   "target_occluded",
   "target_not_replaceable",
 ]);
+
+function isSafeVantageFooting(fact: MinecraftBlockReadFact | undefined): boolean {
+  if (fact === undefined || fact.status !== "observed" || fact.block === null) return false;
+  const bare = fact.block.replace(/^minecraft:/, "");
+  if (UNSAFE_VANTAGE_FOOTING_BLOCKS.has(bare)) return false;
+  return isSupportBlock(fact);
+}
+
+function isSafeVantageBodyCell(fact: MinecraftBlockReadFact | undefined): boolean {
+  if (fact === undefined || fact.status !== "observed" || fact.block === null) return false;
+  const bare = fact.block.replace(/^minecraft:/, "");
+  if (UNSAFE_VANTAGE_FOOTING_BLOCKS.has(bare) || FLUID_BLOCKS.has(bare)) return false;
+  return isPassableBlock(fact);
+}
+
+/**
+ * Selects the best observed safe, walkable standing cell within `maxMoveDistance`
+ * that can reach `targetPos` without colliding with it (for colliding placements)
+ * or standing directly atop it (for mines). Caller-supplied vantages are preferred
+ * first, then local walkable stances maximizing coverage of upcoming batch steps.
+ */
+function chooseBuildBatchVantage(input: {
+  readonly body: MinecraftCapabilityDependencies["body"];
+  readonly feet: MinecraftCapabilityVec3;
+  readonly targetPos: MinecraftBlockPosition;
+  readonly stepKind: MinecraftBuildBatchStep["kind"];
+  readonly avoidOverlap: boolean;
+  readonly upcomingPositions: readonly MinecraftBlockPosition[];
+  readonly callerVantages: readonly MinecraftBlockPosition[];
+  readonly maxMoveDistance: number;
+  readonly triedVantageKeys: ReadonlySet<string>;
+}): MinecraftBlockPosition | null {
+  const {
+    body,
+    feet,
+    targetPos,
+    stepKind,
+    avoidOverlap,
+    upcomingPositions,
+    callerVantages,
+    maxMoveDistance,
+    triedVantageKeys,
+  } = input;
+  const actorCellKey = cellKey({
+    x: Math.floor(feet.x),
+    y: Math.floor(feet.y),
+    z: Math.floor(feet.z),
+  });
+  const callerVantageKeys = new Set(callerVantages.map(cellKey));
+  const candidateByKey = new Map<string, MinecraftBlockPosition>();
+  const addCandidate = (pos: MinecraftBlockPosition) => {
+    const key = cellKey(pos);
+    if (key === actorCellKey || triedVantageKeys.has(key) || candidateByKey.has(key)) return;
+    const distFromActor = Math.hypot(pos.x + 0.5 - feet.x, pos.y - feet.y, pos.z + 0.5 - feet.z);
+    if (distFromActor > maxMoveDistance) return;
+    if (avoidOverlap && bodyOverlapsCell({ x: pos.x + 0.5, y: pos.y, z: pos.z + 0.5 }, targetPos)) {
+      return;
+    }
+    // Never stand directly on top of a block about to be mined.
+    if (
+      stepKind === "mine" &&
+      pos.x === targetPos.x &&
+      pos.y === targetPos.y + 1 &&
+      pos.z === targetPos.z
+    ) {
+      return;
+    }
+    const candEye = { x: pos.x + 0.5, y: pos.y + EYE_HEIGHT, z: pos.z + 0.5 };
+    if (distanceToBlockSurface(candEye, targetPos) > BUILD_BATCH_ASSIST_REACH) return;
+    candidateByKey.set(key, pos);
+  };
+
+  for (const vantage of callerVantages) {
+    addCandidate(vantage);
+  }
+  for (let dy = -2; dy <= 2; dy += 1) {
+    for (let dx = -3; dx <= 3; dx += 1) {
+      for (let dz = -3; dz <= 3; dz += 1) {
+        if (dx * dx + dz * dz > 13) continue;
+        addCandidate({ x: targetPos.x + dx, y: targetPos.y + dy, z: targetPos.z + dz });
+      }
+    }
+  }
+  if (candidateByKey.size === 0) return null;
+
+  const probeCells = new Map<string, MinecraftBlockPosition>();
+  for (const pos of candidateByKey.values()) {
+    for (const dy of [-1, 0, 1]) {
+      const cell = { x: pos.x, y: pos.y + dy, z: pos.z };
+      probeCells.set(cellKey(cell), cell);
+    }
+  }
+  const factByKey = new Map<string, MinecraftBlockReadFact>();
+  const allProbes = [...probeCells.values()];
+  for (let offset = 0; offset < allProbes.length; offset += MAX_BLOCK_READS) {
+    for (const fact of body.readBlocks(allProbes.slice(offset, offset + MAX_BLOCK_READS)).facts) {
+      factByKey.set(cellKey(fact.position), fact);
+    }
+  }
+
+  const actorY = Math.floor(feet.y);
+  let best: {
+    readonly pos: MinecraftBlockPosition;
+    readonly isCallerVantage: number;
+    readonly upcomingCovered: number;
+    readonly sameLevel: number;
+    readonly distFromActor: number;
+  } | null = null;
+
+  for (const [key, pos] of candidateByKey) {
+    const footing = factByKey.get(cellKey({ x: pos.x, y: pos.y - 1, z: pos.z }));
+    const bodyLow = factByKey.get(key);
+    const bodyHigh = factByKey.get(cellKey({ x: pos.x, y: pos.y + 1, z: pos.z }));
+    if (!isSafeVantageFooting(footing) || !isSafeVantageBodyCell(bodyLow) || !isSafeVantageBodyCell(bodyHigh)) {
+      continue;
+    }
+    const candEye = { x: pos.x + 0.5, y: pos.y + EYE_HEIGHT, z: pos.z + 0.5 };
+    const candFeet = { x: pos.x + 0.5, y: pos.y, z: pos.z + 0.5 };
+    let upcomingCovered = 0;
+    for (const nextPos of upcomingPositions) {
+      if (
+        distanceToBlockSurface(candEye, nextPos) <= BUILD_BATCH_ASSIST_REACH &&
+        !bodyOverlapsCell(candFeet, nextPos)
+      ) {
+        upcomingCovered += 1;
+      }
+    }
+    const entry = {
+      pos,
+      isCallerVantage: callerVantageKeys.has(key) ? 1 : 0,
+      upcomingCovered,
+      sameLevel: pos.y === actorY ? 1 : 0,
+      distFromActor: Math.hypot(pos.x + 0.5 - feet.x, pos.y - feet.y, pos.z + 0.5 - feet.z),
+    };
+    const isBetter =
+      best === null
+        ? true
+        : entry.isCallerVantage !== best.isCallerVantage
+          ? entry.isCallerVantage > best.isCallerVantage
+          : entry.upcomingCovered !== best.upcomingCovered
+            ? entry.upcomingCovered > best.upcomingCovered
+            : entry.sameLevel !== best.sameLevel
+              ? entry.sameLevel > best.sameLevel
+              : Math.abs(entry.distFromActor - best.distFromActor) > 1e-6
+                ? entry.distFromActor < best.distFromActor
+                : entry.pos.x !== best.pos.x
+                  ? entry.pos.x < best.pos.x
+                  : entry.pos.y !== best.pos.y
+                    ? entry.pos.y < best.pos.y
+                    : entry.pos.z < best.pos.z;
+    if (isBetter) {
+      best = entry;
+    }
+  }
+  return best?.pos ?? null;
+}
 
 function observedBatchHand(snapshot: MinecraftObservationSnapshot) {
   const hand = observationOf(snapshot, "self.held_item");
@@ -4992,8 +5180,8 @@ export function readBuildBatchStepPositions(
     fail(field, "must specify exactly one of position or positions");
   }
   if (positions === undefined) return [readPosition(position, `${field}.position`)];
-  if (!Array.isArray(positions) || positions.length < 1 || positions.length > 16) {
-    fail(`${field}.positions`, "must be an array of 1 to 16 block positions");
+  if (!Array.isArray(positions) || positions.length < 1 || positions.length > MAX_BUILD_BATCH_STEPS) {
+    fail(`${field}.positions`, `must be an array of 1 to ${MAX_BUILD_BATCH_STEPS} block positions`);
   }
   if (step.kind === "place" && positions.length > 1 && step.support !== undefined) {
     fail(`${field}.support`, "is specific to a single-cell place step");
@@ -5018,6 +5206,8 @@ export async function applyBuildBatch(
   let slowMineCount = 0;
   let requestedSteps = 0;
   let currentIndex = 0;
+  let movesUsed = 0;
+  let repositionAuthorized = false;
 
   const finish = (
     status: MinecraftCapabilityStatus,
@@ -5046,11 +5236,12 @@ export async function applyBuildBatch(
     const noHarvestNote = noHarvestCount === 0
       ? ""
       : ` (no-drop harvest: ${noHarvestCount} mine step(s) could not harvest with held ${[...noHarvestHeldItems].join(", ")}; pass tool: { item } on mine steps)`;
+    const moveNote = movesUsed === 0 ? "" : `; ${movesUsed} reposition move(s)`;
     return {
       ...capabilityResultBase(context, {
         status,
         stopReason,
-        summary: `${summary}${slowMineNote}${noHarvestNote}`,
+        summary: `${summary}${moveNote}${slowMineNote}${noHarvestNote}`,
         beforeCaptureId: before?.captureId ?? null,
         afterCaptureId: after?.captureId ?? null,
         actions,
@@ -5059,35 +5250,85 @@ export async function applyBuildBatch(
       requestedSteps,
       completedCount,
       failedIndex,
+      ...(repositionAuthorized || movesUsed > 0 ? { movesUsed } : {}),
       stepOutcomes: stepOutcomes.sort((a, b) => a.index - b.index),
     };
   };
 
   try {
-    if (!Array.isArray(request.steps) || request.steps.length < 1 || request.steps.length > 16) {
+    if (!Array.isArray(request.steps) || request.steps.length < 1 || request.steps.length > MAX_BUILD_BATCH_STEPS) {
       return finish(
         "rejected",
         "invalid_input",
-        "steps must be an array of 1 to 16 caller-selected edit steps",
+        `steps must be an array of 1 to ${MAX_BUILD_BATCH_STEPS} caller-selected edit steps`,
         0,
         null,
         null
       );
     }
     requestedSteps = request.steps.length;
-    const maxDurationMs = boundedInteger(
-      request.maxDurationMs,
-      "maxDurationMs",
-      500,
-      60_000,
-      DEFAULT_BUILD_BATCH_MAX_DURATION_MS
-    );
+    const stopOnHostileDistance = validateStopOnHostileDistance(request.stopOnHostileDistance);
 
     const readPos = (value: unknown, name: string): MinecraftBlockPosition => {
       assertBlockPosition(value, name);
       const rec = value as MinecraftBlockPosition;
       return { x: rec.x, y: rec.y, z: rec.z };
     };
+
+    let reposition: {
+      readonly maxMoves: number;
+      readonly vantages: readonly MinecraftBlockPosition[];
+      readonly maxMoveDistance: number;
+    } | undefined;
+    if (request.reposition !== undefined) {
+      if (!isRecord(request.reposition)) {
+        throw new Error("reposition must be an object");
+      }
+      const rawReposition = request.reposition as Readonly<Record<string, unknown>>;
+      if (rawReposition.maxMoves === undefined) {
+        throw new Error(`reposition.maxMoves must be an integer in [1, ${MAX_BUILD_BATCH_REPOSITION_MOVES}]`);
+      }
+      const maxMoves = boundedInteger(
+        rawReposition.maxMoves,
+        "reposition.maxMoves",
+        1,
+        MAX_BUILD_BATCH_REPOSITION_MOVES,
+        1
+      );
+      const maxMoveDistance = boundedInteger(
+        rawReposition.maxMoveDistance,
+        "reposition.maxMoveDistance",
+        1,
+        MAX_BUILD_BATCH_REPOSITION_DISTANCE,
+        DEFAULT_BUILD_BATCH_REPOSITION_DISTANCE
+      );
+      let vantages: readonly MinecraftBlockPosition[] = [];
+      if (rawReposition.vantages !== undefined) {
+        if (
+          !Array.isArray(rawReposition.vantages) ||
+          rawReposition.vantages.length < 1 ||
+          rawReposition.vantages.length > MAX_BUILD_BATCH_REPOSITION_VANTAGES
+        ) {
+          throw new Error(
+            `reposition.vantages must be an array of 1 to ${MAX_BUILD_BATCH_REPOSITION_VANTAGES} block positions`
+          );
+        }
+        vantages = Array.from(rawReposition.vantages, (entry, index) =>
+          readPos(entry, `reposition.vantages[${index}]`)
+        );
+      }
+      reposition = { maxMoves, vantages, maxMoveDistance };
+      repositionAuthorized = true;
+    }
+    const maxDurationMs = boundedInteger(
+      request.maxDurationMs,
+      "maxDurationMs",
+      500,
+      MAX_BUILD_BATCH_MAX_DURATION_MS,
+      reposition === undefined
+        ? DEFAULT_BUILD_BATCH_MAX_DURATION_MS
+        : DEFAULT_BUILD_BATCH_ASSISTED_MAX_DURATION_MS
+    );
 
     // Validate all steps before dispatching any side effect.
     const expandedSteps = Array.from(request.steps, (raw: unknown, i) => {
@@ -5098,8 +5339,8 @@ export async function applyBuildBatch(
       });
       return positions.map((position) => ({ raw, i, position }));
     }).flat();
-    if (expandedSteps.length > 16) {
-      throw new Error("steps must expand to at most 16 caller-selected edits");
+    if (expandedSteps.length > MAX_BUILD_BATCH_STEPS) {
+      throw new Error(`steps must expand to at most ${MAX_BUILD_BATCH_STEPS} caller-selected edits`);
     }
     requestedSteps = expandedSteps.length;
 
@@ -5221,6 +5462,7 @@ export async function applyBuildBatch(
     }
 
     before = deps.body.captureSnapshot();
+    const hostileWatch = createHostileApproachWatch(stopOnHostileDistance, before);
     let lastSnap: MinecraftObservationSnapshot = before;
     let completedCount = 0;
     const pinnedSlotOf = (step: (typeof validatedSteps)[number]): { item: string; slot: number } | undefined =>
@@ -5450,7 +5692,178 @@ export async function applyBuildBatch(
       }
     }
 
-    for (const { step, index: i } of orderedSteps()) {
+    const attemptRepositionForStep = async (
+      step: MinecraftBuildBatchStep,
+      stepIndex: number,
+      stepLabel: string,
+      targetPos: MinecraftBlockPosition,
+      avoidOverlap: boolean,
+      triedVantageKeys: Set<string>,
+      upcomingPositions: readonly MinecraftBlockPosition[]
+    ): Promise<
+      | { readonly kind: "moved" }
+      | { readonly kind: "terminal"; readonly result: MinecraftBuildBatchResult }
+    > => {
+      if (reposition === undefined) {
+        return {
+          kind: "terminal",
+          result: finish(
+            completedCount > 0 ? "partial" : "blocked",
+            "out_of_reach",
+            `build.apply_batch completed ${completedCount}/${requestedSteps} steps; ${stepLabel} is outside reach`,
+            completedCount,
+            stepIndex,
+            await captureAndFlushSpatial()
+          ),
+        };
+      }
+      const stopTerminal = async (
+        status: MinecraftCapabilityStatus,
+        stopReason: string,
+        summary: string
+      ): Promise<{ readonly kind: "terminal"; readonly result: MinecraftBuildBatchResult }> => {
+        const snap = await captureAndFlushSpatial();
+        const obs = deps.body.readBlocks([step.position]).facts[0];
+        stepOutcomes.push({
+          index: stepIndex,
+          kind: step.kind,
+          position: step.position,
+          status: status === "cancelled" || stopReason === "aborted" ? "cancelled" : "blocked",
+          alreadySatisfied: false,
+          stopReason,
+          observedBlock: obs?.status === "observed" ? obs.block : null,
+        });
+        diagnostics.push(`${stepLabel} reposition stopped: ${stopReason}`);
+        return {
+          kind: "terminal",
+          result: finish(status, stopReason, summary, completedCount, stepIndex, snap),
+        };
+      };
+      if (deps.navigation === undefined) {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          "navigation_unavailable",
+          `build.apply_batch completed ${completedCount}/${requestedSteps} steps; ${stepLabel} requires repositioning but navigation is unavailable`
+        );
+      }
+      if (movesUsed >= reposition.maxMoves) {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          "move_budget_exhausted",
+          `build.apply_batch completed ${completedCount}/${requestedSteps} steps; ${stepLabel} requires repositioning beyond reposition.maxMoves (${reposition.maxMoves})`
+        );
+      }
+      lastSnap = deps.body.captureSnapshot();
+      const hostileBeforeMove = hostileWatch?.check(lastSnap) ?? null;
+      if (hostileBeforeMove !== null) {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          "observed_hostile",
+          `build.apply_batch stopped before reposition for ${stepLabel}: observed approaching hostile ${hostileBeforeMove.summary} (within stopOnHostileDistance=${hostileWatch!.maxDistance}m; ${completedCount}/${requestedSteps} steps completed)`
+        );
+      }
+      const currentFeet = feetOf(lastSnap);
+      if (currentFeet === null) {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          "position_unknown",
+          `build.apply_batch completed ${completedCount}/${requestedSteps} steps; cannot reposition for ${stepLabel} without observed position`
+        );
+      }
+      const vantage = chooseBuildBatchVantage({
+        body: deps.body,
+        feet: currentFeet,
+        targetPos,
+        stepKind: step.kind,
+        avoidOverlap,
+        upcomingPositions,
+        callerVantages: reposition.vantages,
+        maxMoveDistance: reposition.maxMoveDistance,
+        triedVantageKeys,
+      });
+      if (vantage === null) {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          "unreachable_vantage",
+          `build.apply_batch completed ${completedCount}/${requestedSteps} steps; no safe walkable vantage found within ${reposition.maxMoveDistance}m for ${stepLabel}`
+        );
+      }
+      triedVantageKeys.add(cellKey(vantage));
+      const remainingMs = Math.floor(deadline - context.now());
+      if (remainingMs < 500) {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          "timeout",
+          `build.apply_batch reached maxDurationMs (${maxDurationMs}ms) before repositioning for ${stepLabel}`
+        );
+      }
+      // Strictly non-editing walk: editAuthorization is intentionally omitted.
+      const travel = await deps.navigation.travelTo({
+        delegationId: `build-batch-${context.startedAt}-${movesUsed + 1}`,
+        target: { kind: "cell", position: vantage },
+        arrival: { kind: "near", radius: 0.75, metric: "3d" },
+        budget: {
+          maxDistance: reposition.maxMoveDistance + 4,
+          maxWallTimeMs: Math.min(8_000, remainingMs),
+          maxReplans: 2,
+        },
+        ...(stopOnHostileDistance === undefined ? {} : { stopOnHostileDistance }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      });
+      movesUsed += 1;
+      for (const travelAction of travel.actions) {
+        actions.push(actionRef(travelAction));
+      }
+      diagnostics.push(
+        `${stepLabel} reposition #${movesUsed} -> (${vantage.x},${vantage.y},${vantage.z}): ${travel.status}${travel.stopReason ? ` (${travel.stopReason})` : ""}`
+      );
+      lastSnap = deps.body.captureSnapshot();
+      if (travel.stopReason === "observed_hostile") {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          "observed_hostile",
+          `build.apply_batch stopped during reposition for ${stepLabel}: ${travel.summary}`
+        );
+      }
+      if (travel.status === "CANCELLED" || request.signal?.aborted) {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "cancelled",
+          "aborted",
+          `build.apply_batch cancelled during reposition for ${stepLabel} after ${completedCount}/${requestedSteps} steps`
+        );
+      }
+      const hostileAfterMove = hostileWatch?.check(lastSnap) ?? null;
+      if (hostileAfterMove !== null) {
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          "observed_hostile",
+          `build.apply_batch stopped after reposition for ${stepLabel}: observed approaching hostile ${hostileAfterMove.summary} (within stopOnHostileDistance=${hostileWatch!.maxDistance}m; ${completedCount}/${requestedSteps} steps completed)`
+        );
+      }
+      const afterFeet = feetOf(lastSnap);
+      const afterEye =
+        finiteVec3(jsonValue(lastSnap, "self.eye_position", "minecraft.vec3.v1")) ??
+        (afterFeet === null ? null : { x: afterFeet.x, y: afterFeet.y + EYE_HEIGHT, z: afterFeet.z });
+      const reachedTarget =
+        afterEye !== null &&
+        distanceToBlockSurface(afterEye, targetPos) <= BUILD_BATCH_POST_MOVE_REACH &&
+        (!avoidOverlap || afterFeet === null || !bodyOverlapsCell(afterFeet, targetPos));
+      if (travel.status !== "ARRIVED" && !reachedTarget) {
+        const moveStopReason = travel.stopReason || "unreachable_vantage";
+        return stopTerminal(
+          completedCount > 0 ? "partial" : "blocked",
+          moveStopReason,
+          `build.apply_batch completed ${completedCount}/${requestedSteps} steps; reposition for ${stepLabel} stopped: ${travel.summary}`
+        );
+      }
+      return { kind: "moved" };
+    };
+
+    const stepStream = reposition !== undefined ? indexedSteps : orderedSteps();
+    let stepLoopCount = 0;
+    for (const { step, index: i } of stepStream) {
+      const isFirstStep = stepLoopCount === 0;
+      stepLoopCount += 1;
       currentIndex = i;
       if (request.signal?.aborted) {
         lastSnap = await captureAndFlushSpatial();
@@ -5478,6 +5891,24 @@ export async function applyBuildBatch(
 
       const stepPosKey = cellKey(step.position);
       const stepLabel = `step[${i}] (${step.kind}@${stepPosKey})`;
+      if (hostileWatch !== null) {
+        const hostileSnap = isFirstStep && movesUsed === 0
+          ? before
+          : deps.body.captureSnapshot({ includeNotableBlocks: false });
+        lastSnap = hostileSnap;
+        const hostileHit = hostileWatch.check(hostileSnap);
+        if (hostileHit !== null) {
+          lastSnap = await captureAndFlushSpatial();
+          return finish(
+            completedCount > 0 ? "partial" : "blocked",
+            "observed_hostile",
+            `build.apply_batch stopped at ${stepLabel}: observed approaching hostile ${hostileHit.summary} (within stopOnHostileDistance=${hostileWatch.maxDistance}m; ${completedCount}/${requestedSteps} steps completed)`,
+            completedCount,
+            i,
+            lastSnap
+          );
+        }
+      }
       if (blockedPositions.has(stepPosKey)) {
         const stopReason = "prior_step_at_position_failed";
         stepOutcomes.push({
@@ -5576,8 +6007,49 @@ export async function applyBuildBatch(
           );
         }
       }
+      const avoidOverlap = step.kind === "place" && !isNonCollidingPlaceItem(bareItem);
+      const upcomingPositions = reposition === undefined
+        ? []
+        : indexedSteps.slice(i + 1, i + 17).map((entry) => entry.step.position);
+      const triedVantageKeys = new Set<string>();
+      let repositionedThisStep = false;
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
       let receipt: MinecraftActionResult;
-      let actionPosition = step.position;
+      let actionPosition =
+        step.kind === "place" &&
+        aboveFarmland !== undefined &&
+        satisfactionFact.status === "observed" &&
+        AIR_BLOCKS.has(satisfactionFact.block ?? "")
+          ? aboveFarmland
+          : step.position;
+      if (reposition !== undefined && !repositionedThisStep && attempt === 0) {
+        const poseSnap = isFirstStep && movesUsed === 0
+          ? lastSnap
+          : deps.body.captureSnapshot({ includeNotableBlocks: false });
+        lastSnap = poseSnap;
+        const curFeet = feetOf(poseSnap);
+        const curEye =
+          finiteVec3(jsonValue(poseSnap, "self.eye_position", "minecraft.vec3.v1")) ??
+          (curFeet === null ? null : { x: curFeet.x, y: curFeet.y + EYE_HEIGHT, z: curFeet.z });
+        const needsProactiveMove =
+          curEye !== null &&
+          (distanceToBlockSurface(curEye, actionPosition) > BUILD_BATCH_ASSIST_REACH ||
+            (avoidOverlap && curFeet !== null && bodyOverlapsCell(curFeet, actionPosition)));
+        if (needsProactiveMove) {
+          const moved = await attemptRepositionForStep(
+            step,
+            i,
+            stepLabel,
+            actionPosition,
+            avoidOverlap,
+            triedVantageKeys,
+            upcomingPositions
+          );
+          if (moved.kind === "terminal") return moved.result;
+          repositionedThisStep = true;
+        }
+      }
       if (step.kind === "place") {
         let { support, face } = step;
         if (
@@ -5851,10 +6323,32 @@ export async function applyBuildBatch(
             }
           }
         }
-        continue;
+        break;
       }
 
       const stopReason = receipt.stopReason ?? receipt.status;
+      if (
+        reposition !== undefined &&
+        !repositionedThisStep &&
+        attempt === 0 &&
+        receipt.sdkOutcome === "not_invoked" &&
+        !unknownOutcome &&
+        receipt.status !== "cancelled" &&
+        REPOSITION_ELIGIBLE_STOP_REASONS.has(stopReason)
+      ) {
+        const moved = await attemptRepositionForStep(
+          step,
+          i,
+          stepLabel,
+          actionPosition,
+          avoidOverlap,
+          triedVantageKeys,
+          upcomingPositions
+        );
+        if (moved.kind === "terminal") return moved.result;
+        repositionedThisStep = true;
+        continue;
+      }
       const mappedOutcomeStatus: MinecraftBuildBatchStepOutcome["status"] =
         receipt.status === "cancelled"
           ? "cancelled"
@@ -5918,7 +6412,7 @@ export async function applyBuildBatch(
       ) {
         firstFailure ??= { index: i, stopReason, overallStatus, detail: failureDetail };
         blockedPositions.add(stepPosKey);
-        continue;
+        break;
       }
       lastSnap = unknownOutcome ? lastSnap : await captureAndFlushSpatial();
       return finish(
@@ -5929,6 +6423,7 @@ export async function applyBuildBatch(
         i,
         unknownOutcome ? null : lastSnap
       );
+      }
     }
 
     lastSnap = await captureAndFlushSpatial();

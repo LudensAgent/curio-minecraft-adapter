@@ -44,6 +44,7 @@ export type {
   MinecraftApproachRequest,
   MinecraftApproachResult,
   MinecraftApproachTarget,
+  MinecraftBuildBatchRepositionPolicy,
   MinecraftBuildBatchRequest,
   MinecraftBuildBatchResult,
   MinecraftBuildBatchStep,

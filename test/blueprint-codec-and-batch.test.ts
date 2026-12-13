@@ -884,13 +884,13 @@ test("block.gather support coordinates can feed a single use_item step through e
 test("build.apply_batch bounds and validates expanded targets before dispatch", async (t) => {
   const position = { x: 64, y: 64, z: -229 };
   const second = { x: 65, y: 64, z: -229 };
-  const sixteen = Array.from({ length: 16 }, (_, index) => ({ ...position, x: 64 + index }));
+  const fortyEight = Array.from({ length: 48 }, (_, index) => ({ ...position, x: 64 + index }));
   const mine = { kind: "mine", position };
   const build = createCapabilityTemplates({}).find(
     ({ bindingKey }) => bindingKey === "minecraft-mineflayer/base/build_apply_batch"
   )!;
-  assert.deepEqual(build.declareEffects?.({ steps: [{ kind: "mine", positions: sixteen }] }), [
-    { effectKey: "block:edit", amount: 16 },
+  assert.deepEqual(build.declareEffects?.({ steps: [{ kind: "mine", positions: fortyEight }] }), [
+    { effectKey: "block:edit", amount: 48 },
   ]);
   const adapter = createActionAdapter(createActionTransport());
   const deps = { body: { ...adapter, captureSnapshot: () => assert.fail("invalid batch was dispatched") } };
@@ -899,9 +899,9 @@ test("build.apply_batch bounds and validates expanded targets before dispatch", 
     ["both forms", [{ ...mine, positions: [second] }]],
     ["neither form", [{ kind: "mine" }]],
     ["empty positions", [{ kind: "mine", positions: [] }]],
-    ["oversized positions", [{ kind: "mine", positions: [...sixteen, second] }]],
+    ["oversized positions", [{ kind: "mine", positions: [...fortyEight, second] }]],
     ["fractional coordinate", [{ kind: "mine", positions: [{ ...position, y: 1.5 }] }]],
-    ["too many expanded steps", [mine, { kind: "mine", positions: sixteen }]],
+    ["too many expanded steps", [mine, { kind: "mine", positions: fortyEight }]],
     ["specific support on a multi-cell place", [{
       kind: "place", item: "stone", positions: [position, second], support: { ...position, y: 63 },
     }]],
@@ -1532,4 +1532,390 @@ test("MINECRAFT_BLUEPRINT_DESIGN_SPEC declares placement geometry failure reason
     "invalid_substrate",
   ]);
   assert.equal(reasons.includes("target_occluded"), false);
+});
+
+test("build.apply_batch opt-in reposition executes multi-vantage batches strictly within caller bounds and autonomy invariants", async (t) => {
+  const makeSnapshotWithPose = (
+    id: string,
+    feet: { readonly x: number; readonly y: number; readonly z: number },
+    hostile?: { readonly entityId: string; readonly name: string; readonly distance: number; readonly position: { readonly x: number; readonly y: number; readonly z: number } }
+  ): MinecraftObservationSnapshot => ({
+    captureId: id,
+    capturedAt: 1_000,
+    worldIdentity: "world-1",
+    dimension: "overworld",
+    sourceEpoch: 1,
+    environmentRevision: "rev-1",
+    observations: [
+      {
+        observationId: `${id}:pos`,
+        key: "self.position",
+        subject: { kind: "self" },
+        property: { namespace: "minecraft", name: "self.position" },
+        status: "observed",
+        value: { type: "json", schemaId: "minecraft.vec3.v1", value: feet },
+      },
+      {
+        observationId: `${id}:eye`,
+        key: "self.eye_position",
+        subject: { kind: "self" },
+        property: { namespace: "minecraft", name: "self.eye_position" },
+        status: "observed",
+        value: { type: "json", schemaId: "minecraft.vec3.v1", value: { x: feet.x, y: feet.y + 1.62, z: feet.z } },
+      },
+      {
+        observationId: `${id}:onground`,
+        key: "self.on_ground",
+        subject: { kind: "self" },
+        property: { namespace: "minecraft", name: "self.on_ground" },
+        status: "observed",
+        value: { type: "boolean", value: true },
+      },
+      ...(hostile === undefined
+        ? []
+        : [
+            {
+              observationId: `${id}:e:type`,
+              key: `entity.${hostile.entityId}.type`,
+              subject: { kind: "entity", entityId: hostile.entityId },
+              property: { namespace: "minecraft", name: "entity.type" },
+              status: "observed",
+              value: { type: "string", value: "hostile" },
+            },
+            {
+              observationId: `${id}:e:name`,
+              key: `entity.${hostile.entityId}.name`,
+              subject: { kind: "entity", entityId: hostile.entityId },
+              property: { namespace: "minecraft", name: "entity.name" },
+              status: "observed",
+              value: { type: "string", value: hostile.name },
+            },
+            {
+              observationId: `${id}:e:dist`,
+              key: `entity.${hostile.entityId}.distance`,
+              subject: { kind: "entity", entityId: hostile.entityId },
+              property: { namespace: "minecraft", name: "entity.distance" },
+              status: "observed",
+              value: { type: "number", value: hostile.distance },
+            },
+            {
+              observationId: `${id}:e:pos`,
+              key: `entity.${hostile.entityId}.position`,
+              subject: { kind: "entity", entityId: hostile.entityId },
+              property: { namespace: "minecraft", name: "entity.position" },
+              status: "observed",
+              value: { type: "json", schemaId: "minecraft.vec3.v1", value: hostile.position },
+            },
+          ]),
+    ],
+    diagnostics: [],
+  }) as unknown as MinecraftObservationSnapshot;
+
+  const makeMockWorld = (options?: {
+    readonly floorBlock?: string;
+    readonly startFeet?: { readonly x: number; readonly y: number; readonly z: number };
+    readonly failFirstPlaceReason?: string;
+    readonly hostileOnCapture?: number;
+    readonly travelStatus?: "ARRIVED" | "BLOCKED" | "CANCELLED";
+    readonly travelStopReason?: string;
+    readonly includeNavigation?: boolean;
+  }) => {
+    const floorBlock = options?.floorBlock ?? "stone";
+    let actorFeet = options?.startFeet ?? { x: 0.5, y: 64, z: 0.5 };
+    const worldBlocks = new Map<string, string>();
+    const setBlock = (x: number, y: number, z: number, name: string) => {
+      worldBlocks.set(`${x},${y},${z}`, name);
+    };
+    for (let x = -4; x <= 22; x += 1) {
+      for (let z = -4; z <= 4; z += 1) {
+        setBlock(x, 63, z, floorBlock);
+        setBlock(x, 64, z, "air");
+        setBlock(x, 65, z, "air");
+      }
+    }
+    let captures = 0;
+    let firstPlaceFailed = false;
+    const travelRequests: Array<Parameters<NonNullable<MinecraftCapabilityDependencies["navigation"]>["travelTo"]>[0]> = [];
+    const placedCells: Array<{ readonly x: number; readonly y: number; readonly z: number; readonly item: string }> = [];
+    const minedCells: Array<{ readonly x: number; readonly y: number; readonly z: number }> = [];
+    let combatCalls = 0;
+
+    const body: MinecraftCapabilityBody = {
+      readEnvironmentIdentity: () => ({
+        worldIdentity: "world-1",
+        dimension: "overworld",
+        sourceEpoch: 1,
+        environmentRevision: "rev-1",
+      }),
+      readHealth: () => ({ state: "ready" }),
+      captureSnapshot: () => {
+        captures += 1;
+        const hostile =
+          options?.hostileOnCapture !== undefined && captures >= options.hostileOnCapture
+            ? { entityId: "e-creeper", name: "creeper", distance: 3.2, position: { x: actorFeet.x + 3, y: actorFeet.y, z: actorFeet.z } }
+            : undefined;
+        return makeSnapshotWithPose(`cap-${captures}`, actorFeet, hostile);
+      },
+      readBlocks: (positions) => ({
+        facts: positions.map((position) => ({
+          position,
+          status: "observed" as const,
+          block: worldBlocks.get(`${position.x},${position.y},${position.z}`) ?? "air",
+          properties: null,
+        })),
+      }),
+      actions: {
+        placeCell: async (req) => {
+          const eye = { x: actorFeet.x, y: actorFeet.y + 1.62, z: actorFeet.z };
+          const dx = Math.max(req.position.x - eye.x, 0, eye.x - (req.position.x + 1));
+          const dy = Math.max(req.position.y - eye.y, 0, eye.y - (req.position.y + 1));
+          const dz = Math.max(req.position.z - eye.z, 0, eye.z - (req.position.z + 1));
+          const surfaceDist = Math.hypot(dx, dy, dz);
+          if (surfaceDist > 4.5) {
+            return { ...fakeReceipt("a-oor", "place_block", "rejected", "out_of_reach", "target out of reach"), sdkOutcome: "not_invoked" } as MinecraftActionResult;
+          }
+          if (options?.failFirstPlaceReason !== undefined && !firstPlaceFailed) {
+            firstPlaceFailed = true;
+            return {
+              ...fakeReceipt("a-geom", "place_block", "rejected", options.failFirstPlaceReason, options.failFirstPlaceReason),
+              sdkOutcome: "not_invoked",
+            } as MinecraftActionResult;
+          }
+          setBlock(req.position.x, req.position.y, req.position.z, req.expectedPlacedBlock ?? req.item);
+          placedCells.push({ ...req.position, item: req.item });
+          return fakeReceipt(`a-place-${placedCells.length}`, "place_block", "completed", null, "placed");
+        },
+        mineCell: async (req) => {
+          setBlock(req.position.x, req.position.y, req.position.z, "air");
+          minedCells.push({ ...req.position });
+          return fakeReceipt(`a-mine-${minedCells.length}`, "mine_block", "completed", null, "mined");
+        },
+        useItem: async () => fakeReceipt("a-use", "use_item", "completed", null, "used"),
+        hitEntity: async () => {
+          combatCalls += 1;
+          return fakeReceipt("a-hit", "hit_entity", "completed", null, "hit");
+        },
+      } as unknown as MinecraftCapabilityBody["actions"],
+    } as unknown as MinecraftCapabilityBody;
+
+    const navigation: MinecraftCapabilityDependencies["navigation"] =
+      options?.includeNavigation === false
+        ? undefined
+        : {
+            travelTo: async (req) => {
+              travelRequests.push(req);
+              const status = options?.travelStatus ?? "ARRIVED";
+              if (status === "ARRIVED") {
+                actorFeet = {
+                  x: Math.floor(req.target.position.x) + 0.5,
+                  y: Math.floor(req.target.position.y),
+                  z: Math.floor(req.target.position.z) + 0.5,
+                };
+              }
+              return {
+                status,
+                stopReason: options?.travelStopReason ?? (status === "ARRIVED" ? "" : "blocked"),
+                delegationId: req.delegationId,
+                taskKind: "travel",
+                originalTarget: req.target,
+                arrival: req.arrival ?? { kind: "exact" },
+                targetSource: null,
+                allowedModes: ["walk"],
+                scope: null,
+                start: actorFeet,
+                lastPosition: actorFeet,
+                lastMeasure: null,
+                progress: { distanceMoved: 3, bestDistanceToTarget: 0, replans: 0, steps: 3 },
+                budget: { wallTimeMs: 50, distanceMoved: 3, replans: 0 },
+                trace: [actorFeet],
+                segments: [],
+                actions: [fakeReceipt(`a-nav-${travelRequests.length}`, "walk_waypoints", status === "ARRIVED" ? "completed" : "failed", null, "walked")],
+                evidence: { observedPath: true },
+                continuation: null,
+                displacementUnknown: false,
+                diagnostics: [],
+                summary: status === "ARRIVED" ? "arrived" : (options?.travelStopReason ?? "blocked"),
+              } as unknown as Awaited<ReturnType<NonNullable<MinecraftCapabilityDependencies["navigation"]>["travelTo"]>>;
+            },
+          };
+
+    return { deps: { body, ...(navigation === undefined ? {} : { navigation }) } as MinecraftCapabilityDependencies, setBlock, travelRequests, placedCells, minedCells, getCombatCalls: () => combatCalls };
+  };
+
+  await t.test("executes 10-cell row spanning >9 blocks via caller vantage + local stance with zero editAuthorization", async () => {
+    const world = makeMockWorld();
+    const positions = Array.from({ length: 10 }, (_, idx) => ({ x: 1 + idx, y: 64, z: 2 }));
+    const result = await applyBuildBatch(world.deps, {
+      steps: [{ kind: "place", item: "cobblestone", positions }],
+      reposition: { maxMoves: 4, vantages: [{ x: 6, y: 64, z: 0 }], maxMoveDistance: 12 },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.completedCount, 10);
+    assert.ok((result.movesUsed ?? 0) >= 1 && (result.movesUsed ?? 0) <= 4);
+    assert.deepEqual(
+      world.placedCells.map(({ x, y, z, item }) => [x, y, z, item]),
+      positions.map(({ x, y, z }) => [x, y, z, "cobblestone"])
+    );
+    assert.deepEqual(world.travelRequests[0]?.target.position, { x: 6, y: 64, z: 0 }, "prefers caller-supplied vantage first");
+    assert.ok(
+      world.travelRequests.every((req) => req.editAuthorization === undefined),
+      "reposition never authorizes terrain editing during navigation"
+    );
+    assert.equal(world.getCombatCalls(), 0);
+  });
+
+  await t.test("reactively repositions once on support_face_not_visible and completes on retry", async () => {
+    const world = makeMockWorld({ failFirstPlaceReason: "support_face_not_visible" });
+    const result = await applyBuildBatch(world.deps, {
+      steps: [{ kind: "place", item: "oak_planks", position: { x: 2, y: 64, z: 0 } }],
+      reposition: { maxMoves: 2 },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.completedCount, 1);
+    assert.equal(result.movesUsed, 1);
+    assert.equal(world.travelRequests.length, 1);
+    assert.equal(world.travelRequests[0]?.editAuthorization, undefined);
+  });
+
+  await t.test("never selects a vantage directly on top of a block scheduled for mining", async () => {
+    const world = makeMockWorld({ startFeet: { x: 0.5, y: 64, z: 0.5 } });
+    // Target to mine is (8,63,0) with only (8,64,0) directly on top and (7,64,0) beside it safe.
+    for (let x = 5; x <= 11; x += 1) {
+      for (let z = -3; z <= 3; z += 1) {
+        world.setBlock(x, 63, z, "lava");
+      }
+    }
+    world.setBlock(8, 63, 0, "stone");
+    world.setBlock(7, 63, 0, "stone");
+    const result = await applyBuildBatch(world.deps, {
+      steps: [{ kind: "mine", position: { x: 8, y: 63, z: 0 } }],
+      reposition: { maxMoves: 2, vantages: [{ x: 8, y: 64, z: 0 }], maxMoveDistance: 12 },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.deepEqual(world.travelRequests[0]?.target.position, { x: 7, y: 64, z: 0 }, "skips standing atop mined target even when listed in vantages");
+  });
+
+  await t.test("enforces bounded stops: move budget, missing nav, unsafe terrain, hostile approach, and cancellation", async () => {
+    const controller = new AbortController();
+    const cases = [
+      {
+        label: "move_budget_exhausted stops partially after maxMoves=1",
+        setup: () => makeMockWorld(),
+        request: {
+          steps: [
+            { kind: "place" as const, item: "cobblestone", positions: [{ x: 1, y: 64, z: 2 }, { x: 7, y: 64, z: 2 }, { x: 18, y: 64, z: 2 }] },
+          ],
+          reposition: { maxMoves: 1, maxMoveDistance: 12 },
+        },
+        expectedStatus: "partial",
+        expectedStopReason: "move_budget_exhausted",
+        expectedCompleted: 2,
+        expectedMoves: 1,
+      },
+      {
+        label: "navigation_unavailable blocks cleanly when move is needed without navigation seam",
+        setup: () => makeMockWorld({ includeNavigation: false }),
+        request: {
+          steps: [{ kind: "place" as const, item: "cobblestone", position: { x: 8, y: 64, z: 2 } }],
+          reposition: { maxMoves: 2 },
+        },
+        expectedStatus: "blocked",
+        expectedStopReason: "navigation_unavailable",
+        expectedCompleted: 0,
+        expectedMoves: 0,
+      },
+      {
+        label: "unreachable_vantage rejects unsafe lava surroundings",
+        setup: () => makeMockWorld({ floorBlock: "lava" }),
+        request: {
+          steps: [{ kind: "place" as const, item: "cobblestone", position: { x: 8, y: 64, z: 2 } }],
+          reposition: { maxMoves: 2 },
+        },
+        expectedStatus: "blocked",
+        expectedStopReason: "unreachable_vantage",
+        expectedCompleted: 0,
+        expectedMoves: 0,
+      },
+      {
+        label: "stopOnHostileDistance aborts immediately on approaching hostile without combat",
+        setup: () => makeMockWorld({ hostileOnCapture: 2 }),
+        request: {
+          steps: [{ kind: "place" as const, item: "cobblestone", positions: [{ x: 2, y: 64, z: 0 }, { x: 3, y: 64, z: 0 }] }],
+          stopOnHostileDistance: 8,
+        },
+        expectedStatus: "partial",
+        expectedStopReason: "observed_hostile",
+        expectedCompleted: 1,
+        expectedMoves: undefined,
+      },
+      {
+        label: "hostile stop propagated from reposition navigation aborts cleanly",
+        setup: () => makeMockWorld({ travelStatus: "BLOCKED", travelStopReason: "observed_hostile" }),
+        request: {
+          steps: [{ kind: "place" as const, item: "cobblestone", position: { x: 8, y: 64, z: 2 } }],
+          reposition: { maxMoves: 2 },
+          stopOnHostileDistance: 8,
+        },
+        expectedStatus: "blocked",
+        expectedStopReason: "observed_hostile",
+        expectedCompleted: 0,
+        expectedMoves: 1,
+      },
+      {
+        label: "cancellation during reposition returns cancelled/aborted",
+        setup: () => makeMockWorld({ travelStatus: "CANCELLED", travelStopReason: "aborted" }),
+        request: {
+          steps: [{ kind: "place" as const, item: "cobblestone", position: { x: 8, y: 64, z: 2 } }],
+          reposition: { maxMoves: 2 },
+          signal: controller.signal,
+        },
+        expectedStatus: "cancelled",
+        expectedStopReason: "aborted",
+        expectedCompleted: 0,
+        expectedMoves: 1,
+        expectedFailedStepStatus: "cancelled",
+      },
+      {
+        label: "cancellation during reposition after completed step returns partial with cancelled stepOutcome",
+        setup: () => makeMockWorld({ travelStatus: "CANCELLED", travelStopReason: "aborted" }),
+        request: {
+          steps: [
+            { kind: "place" as const, item: "cobblestone", positions: [{ x: 1, y: 64, z: 2 }, { x: 8, y: 64, z: 2 }] },
+          ],
+          reposition: { maxMoves: 2 },
+          signal: controller.signal,
+        },
+        expectedStatus: "partial",
+        expectedStopReason: "aborted",
+        expectedCompleted: 1,
+        expectedMoves: 1,
+        expectedFailedStepStatus: "cancelled",
+      },
+    ] as const;
+
+    for (const row of cases) {
+      const world = row.setup();
+      const result = await applyBuildBatch(world.deps, row.request as MinecraftBuildBatchRequest);
+      assert.equal(result.status, row.expectedStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectedStopReason, `${row.label}: ${result.summary}`);
+      assert.equal(result.completedCount, row.expectedCompleted, row.label);
+      assert.equal(result.movesUsed, row.expectedMoves, row.label);
+      if ("expectedFailedStepStatus" in row) {
+        const failedStep = result.stepOutcomes.find((s) => s.index === result.failedIndex);
+        assert.equal(failedStep?.status, row.expectedFailedStepStatus, row.label);
+      }
+      assert.equal(world.getCombatCalls(), 0, `${row.label}: never engages combat`);
+    }
+  });
+
+  await t.test("negative autonomy: stationary batch without reposition never calls navigation even when steps are out of reach", async () => {
+    const world = makeMockWorld();
+    const result = await applyBuildBatch(world.deps, {
+      steps: [{ kind: "place", item: "cobblestone", position: { x: 10, y: 64, z: 2 } }],
+    });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "out_of_reach");
+    assert.equal(result.movesUsed, undefined);
+    assert.equal(world.travelRequests.length, 0, "must never walk when reposition is omitted");
+  });
 });

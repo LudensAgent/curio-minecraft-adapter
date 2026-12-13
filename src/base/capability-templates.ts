@@ -20,6 +20,7 @@ import {
 import { DEFAULT_DRIVE_MAX_DURATION_MS } from "../capabilities/vehicle.ts";
 import { OBSERVED_ENTITY_TYPES, type MinecraftObserveEntitiesRequest } from "../capabilities/types.ts";
 import type {
+  MinecraftBuildBatchRepositionPolicy,
   MinecraftBuildBatchStep,
   MinecraftCapabilities,
   MinecraftEngageTargetSpec,
@@ -1442,6 +1443,8 @@ interface ExcavateInput {
 interface BuildApplyBatchInput {
   readonly steps: readonly MinecraftBuildBatchStep[];
   readonly maxDurationMs?: number;
+  readonly reposition?: MinecraftBuildBatchRepositionPolicy;
+  readonly stopOnHostileDistance?: number;
 }
 
 function readBuildApplyBatchInput(
@@ -1450,10 +1453,10 @@ function readBuildApplyBatchInput(
   const raw = readObject(
     inputs,
     "inputs",
-    ["steps", "maxDurationMs"],
+    ["steps", "maxDurationMs", "reposition", "stopOnHostileDistance"],
     ["steps"]
   );
-  const rawSteps = readArray(raw.steps, "inputs.steps", 1, 16);
+  const rawSteps = readArray(raw.steps, "inputs.steps", 1, 48);
   const expandedSteps = Array.from(rawSteps, (entry, idx) => {
     const field = `inputs.steps[${idx}]`;
     const obj = readObject(
@@ -1477,8 +1480,8 @@ function readBuildApplyBatchInput(
     return readBuildBatchStepPositions(obj, field, readPosition, inputFail)
       .map((position) => ({ field, obj, position }));
   }).flat();
-  if (expandedSteps.length > 16) {
-    inputFail("inputs.steps", "must expand to at most 16 caller-selected edits");
+  if (expandedSteps.length > 48) {
+    inputFail("inputs.steps", "must expand to at most 48 caller-selected edits");
   }
   const steps = expandedSteps.map(({ field, obj, position }): MinecraftBuildBatchStep => {
     const kind = obj.kind;
@@ -1649,11 +1652,51 @@ function readBuildApplyBatchInput(
     raw.maxDurationMs,
     "inputs.maxDurationMs",
     500,
-    60_000
+    120_000
+  );
+  const reposition: MinecraftBuildBatchRepositionPolicy | undefined =
+    raw.reposition === undefined
+      ? undefined
+      : (() => {
+          const obj = readObject(
+            raw.reposition,
+            "inputs.reposition",
+            ["maxMoves", "vantages", "maxMoveDistance"],
+            ["maxMoves"]
+          );
+          const maxMoves = readInteger(
+            obj.maxMoves,
+            "inputs.reposition.maxMoves",
+            1,
+            8
+          );
+          const vantages =
+            obj.vantages === undefined
+              ? undefined
+              : readArray(obj.vantages, "inputs.reposition.vantages", 1, 8).map(
+                  (entry, index) =>
+                    readPosition(entry, `inputs.reposition.vantages[${index}]`)
+                );
+          const maxMoveDistance = readOptionalInteger(
+            obj.maxMoveDistance,
+            "inputs.reposition.maxMoveDistance",
+            1,
+            16
+          );
+          return {
+            maxMoves,
+            ...(vantages === undefined ? {} : { vantages }),
+            ...(maxMoveDistance === undefined ? {} : { maxMoveDistance }),
+          };
+        })();
+  const stopOnHostileDistance = readOptionalStopOnHostileDistance(
+    raw.stopOnHostileDistance
   );
   return {
     steps,
     ...(maxDurationMs === undefined ? {} : { maxDurationMs }),
+    ...(reposition === undefined ? {} : { reposition }),
+    ...(stopOnHostileDistance === undefined ? {} : { stopOnHostileDistance }),
   };
 }
 
@@ -4084,13 +4127,15 @@ export function createCapabilityTemplates(
       noun: "build batch",
       seam: "capabilities",
       preconditions: [
-        "the caller supplies 1 to 16 explicit cell edits in order after expanding any positions arrays",
-        "all target cells are expected to be within reach from the current standing position; never auto-navigates, gathers, or substitutes materials",
-        "stops immediately on the first blocker, out-of-reach cell, missing item/tool, timeout, or cancellation",
+        "the caller supplies 1 to 48 explicit cell edits in order after expanding any positions arrays",
+        "stationary by default (no walking); when opt-in reposition is supplied, executes only bounded non-editing walks to safe nearby vantages without altering targets, substituting items/tools, editing terrain to pathfind, or engaging hostiles",
+        "stops immediately on the first blocker, missing item/tool, approaching hostile (when stopOnHostileDistance is set), move/time budget limit, or cancellation",
       ],
       inputConstraints: {
-        steps: "1–16 ordered cell edits after expansion. Each step has kind place|mine|use_item and exactly one of position: {x,y,z} or positions: [{x,y,z}, ...]. Omit support on multi-cell place steps. Specify face to derive a support for each cell or omit face for automatic attachment. Pass tool:{item,inventorySlot?} on mine. Set sneak:true on place to ledge-bridge. Use expectedBlock on mine/use_item for strict block-type guarding.",
-        maxDurationMs: "optional integer 500–60000 ms (default 20000)",
+        steps: "1–48 ordered cell edits after expansion. Each step has kind place|mine|use_item and exactly one of position: {x,y,z} or positions: [{x,y,z}, ...]. Omit support on multi-cell place steps. Specify face to derive a support for each cell or omit face for automatic attachment. Pass tool:{item,inventorySlot?} on mine. Set sneak:true on place to ledge-bridge. Use expectedBlock on mine/use_item for strict block-type guarding.",
+        maxDurationMs: "optional integer 500–120000 ms (default 20000 stationary, 60000 with reposition)",
+        reposition: "optional { maxMoves: 1..8, vantages?: [{x,y,z}] (1..8), maxMoveDistance?: 1..16 (default 12) } authorizing bounded non-editing walks to safe nearby vantages",
+        stopOnHostileDistance: "optional finite number 2–16 blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
       },
       effects: [
         {
@@ -4099,7 +4144,7 @@ export function createCapabilityTemplates(
         },
       ],
       evidence: [
-        "per-step action receipts, readback block names, completedCount, failedIndex, and stepOutcomes[]",
+        "per-step action receipts, readback block names, completedCount, failedIndex, movesUsed (when repositioning), and stepOutcomes[]",
         "the durable B06 operation record keyed by the L4 operationId",
       ],
       read: readBuildApplyBatchInput,
@@ -4112,6 +4157,12 @@ export function createCapabilityTemplates(
           ...(input.maxDurationMs === undefined
             ? {}
             : { maxDurationMs: input.maxDurationMs }),
+          ...(input.reposition === undefined
+            ? {}
+            : { reposition: input.reposition }),
+          ...(input.stopOnHostileDistance === undefined
+            ? {}
+            : { stopOnHostileDistance: input.stopOnHostileDistance }),
           ...(request.signal === undefined ? {} : { signal: request.signal }),
         });
         return {
@@ -4120,6 +4171,7 @@ export function createCapabilityTemplates(
             requestedSteps: result.requestedSteps,
             completedCount: result.completedCount,
             ...(result.failedIndex === null ? {} : { failedIndex: result.failedIndex }),
+            ...(result.movesUsed === undefined ? {} : { movesUsed: result.movesUsed }),
             stepOutcomes: result.stepOutcomes.map((step) => ({
               index: step.index,
               kind: step.kind,

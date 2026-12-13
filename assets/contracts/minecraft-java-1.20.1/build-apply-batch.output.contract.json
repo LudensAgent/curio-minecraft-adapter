@@ -49,9 +49,14 @@
         "integer": true,
         "minimum": 0
       },
+      "movesUsed": {
+        "type": "number",
+        "integer": true,
+        "minimum": 0
+      },
       "stepOutcomes": {
         "type": "array",
-        "maxItems": 16,
+        "maxItems": 48,
         "items": {
           "type": "object",
           "fields": {
@@ -109,7 +114,8 @@
     "optional": [
       "stopReason",
       "summary",
-      "failedIndex"
+      "failedIndex",
+      "movesUsed"
     ]
   }
 }

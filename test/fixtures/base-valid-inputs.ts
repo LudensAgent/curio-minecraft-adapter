@@ -458,6 +458,12 @@ export const BASE_VALID_INPUTS: Readonly<
       },
     ],
     maxDurationMs: 5_000,
+    reposition: {
+      maxMoves: 2,
+      vantages: [CELL],
+      maxMoveDistance: 8,
+    },
+    stopOnHostileDistance: 8,
   },
   "minecraft-mineflayer/base/retreat": {
     fromEntityId: "minecraft:entity:7",

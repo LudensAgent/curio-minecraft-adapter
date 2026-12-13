@@ -8,8 +8,8 @@
     "fields": {
       "steps": {
         "type": "array",
-        "maxItems": 16,
-        "description": "Ordered steps must expand to 1 to 16 total cell edits.",
+        "maxItems": 48,
+        "description": "Ordered steps must expand to 1 to 48 total cell edits.",
         "items": {
           "type": "object",
           "fields": {
@@ -52,8 +52,8 @@
                   "z": { "type": "number", "integer": true }
                 }
               },
-              "maxItems": 16,
-              "description": "1 to 16 exact targets expanded in order. Specify either position or positions. Omit support for a multi-cell place step."
+              "maxItems": 48,
+              "description": "1 to 48 exact targets expanded in order. Specify either position or positions. Omit support for a multi-cell place step."
             },
             "item": {
               "type": "string"
@@ -141,11 +141,57 @@
         "type": "number",
         "integer": true,
         "minimum": 500,
-        "maximum": 60000
+        "maximum": 120000
+      },
+      "reposition": {
+        "type": "object",
+        "description": "Optional caller-authorized bounded non-editing vantage walks when a step is out of reach, overlaps the actor, or is occluded. Omit to stay strictly stationary.",
+        "fields": {
+          "maxMoves": {
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 8,
+            "description": "Maximum bounded vantage walks allowed during this batch."
+          },
+          "vantages": {
+            "type": "array",
+            "maxItems": 8,
+            "description": "Optional caller-supplied standing cells (e.g. from blueprint__plan candidateVantages/nextVantages) preferred before searching local walkable stances.",
+            "items": {
+              "type": "object",
+              "fields": {
+                "x": { "type": "number", "integer": true },
+                "y": { "type": "number", "integer": true },
+                "z": { "type": "number", "integer": true }
+              }
+            }
+          },
+          "maxMoveDistance": {
+            "type": "number",
+            "integer": true,
+            "minimum": 1,
+            "maximum": 16,
+            "description": "Maximum travel distance per reposition walk in blocks (default 12)."
+          }
+        },
+        "optional": [
+          "vantages",
+          "maxMoveDistance"
+        ]
+      },
+      "stopOnHostileDistance": {
+        "type": "number",
+        "minimum": 2,
+        "maximum": 16,
+        "unit": "block",
+        "description": "Optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches."
       }
     },
     "optional": [
-      "maxDurationMs"
+      "maxDurationMs",
+      "reposition",
+      "stopOnHostileDistance"
     ]
   },
   "output": {

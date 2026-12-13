@@ -125,7 +125,8 @@ test("committed Base declarations parse and match the manifest summary", async (
     "vehicle.mount",
   ]);
   const upgradedTo102 = new Set(["block.mine", "fish.once", "interact", "shield.guard"]);
-  const upgradedTo103 = new Set(["block.gather", "move.explore_toward", "build.apply_batch", "item.use"]);
+  const upgradedTo103 = new Set(["block.gather", "move.explore_toward", "item.use"]);
+  const upgradedTo104 = new Set(["build.apply_batch"]);
   const upgradedTo105 = new Set(["spatial.query"]);
   const upgradedTo106 = new Set(["entity.engage"]);
   const upgradedTo107 = new Set(["block.excavate"]);
@@ -138,6 +139,7 @@ test("committed Base declarations parse and match the manifest summary", async (
         : upgradedTo107.has(asset.declaration.definition.skillId) ? "1.0.7"
         : upgradedTo106.has(asset.declaration.definition.skillId) ? "1.0.6"
         : upgradedTo105.has(asset.declaration.definition.skillId) ? "1.0.5"
+        : upgradedTo104.has(asset.declaration.definition.skillId) ? "1.0.4"
         : upgradedTo103.has(asset.declaration.definition.skillId) ? "1.0.3"
         : upgradedTo102.has(asset.declaration.definition.skillId) ? "1.0.2"
         : upgradedTo101.has(asset.declaration.definition.skillId) ? "1.0.1" : "1.0.0",
