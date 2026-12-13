@@ -15,6 +15,7 @@ import {
   isPlaceFixtureBlock,
   isResourceAnchorBlock,
   STATION_BLOCKS,
+  STRUCTURAL_BULK_RESOURCE_BLOCKS,
 } from "../spatial/semantics.ts";
 import { compassLabelFromBearing } from "./sound.ts";
 import {
@@ -180,9 +181,32 @@ const LOW_SALIENCE_HORIZON_LANDMARKS: ReadonlySet<string> = new Set([
   "stripped_warped_stem",
   "crimson_fungus",
   "warped_fungus",
+  "nether_quartz_ore",
+  "nether_gold_ore",
+  "glowstone",
+  "magma_block",
+  "shroomlight",
+]);
+
+const HIGH_SALIENCE_HORIZON_BLOCKS: ReadonlySet<string> = new Set([
+  "nether_brick_stairs",
+  "spawner",
+  "ancient_debris",
+  "gilded_blackstone",
+  "obsidian",
+  "crying_obsidian",
+  "nether_wart",
+  "sea_lantern",
+  "bone_block",
 ]);
 
 function isLowSalienceHorizonLandmark(name: string): boolean {
+  if (
+    STRUCTURAL_BULK_RESOURCE_BLOCKS.has(name) ||
+    HIGH_SALIENCE_HORIZON_BLOCKS.has(name)
+  ) {
+    return false;
+  }
   return (
     LOW_SALIENCE_HORIZON_LANDMARKS.has(name) ||
     name.endsWith("_log") ||
@@ -191,6 +215,24 @@ function isLowSalienceHorizonLandmark(name: string): boolean {
     name.endsWith("_stairs") ||
     name.endsWith("_fence_gate")
   );
+}
+
+/**
+ * Ranks semantic horizon hits so structural landmarks, stations, containers,
+ * and rare deposits are never crowded out of bounded landmark/anchor caps by
+ * ubiquitous cliffside bulk blocks.
+ */
+function horizonSalienceTier(name: string): 0 | 1 | 2 {
+  if (
+    STRUCTURAL_BULK_RESOURCE_BLOCKS.has(name) ||
+    HIGH_SALIENCE_HORIZON_BLOCKS.has(name) ||
+    STATION_BLOCKS.has(name) ||
+    isContainerAnchorBlock(name) ||
+    isPlaceFixtureBlock(name)
+  ) {
+    return 0;
+  }
+  return isLowSalienceHorizonLandmark(name) ? 2 : 1;
 }
 
 function isSemanticAnchorSurface(name: string, dim: string): boolean {
@@ -457,11 +499,7 @@ export async function scanMinecraftHorizon(
     if (isSemanticAnchorSurface(surface.name, scope.dimension)) {
       const key = landmarkBucketKey(surface.name, surface.position);
       const prevAnchor = anchorByBucket.get(key);
-      if (
-        prevAnchor === undefined
-          ? anchorByBucket.size < config.maxAnchorSurfaces
-          : surface.distance < prevAnchor.distance
-      ) {
+      if (prevAnchor === undefined || surface.distance < prevAnchor.distance) {
         anchorByBucket.set(key, surface);
       }
       if (
@@ -579,6 +617,7 @@ export async function scanMinecraftHorizon(
     : [...landmarkByBucket.values()]
         .sort(
           (left, right) =>
+            horizonSalienceTier(left.name) - horizonSalienceTier(right.name) ||
             left.distance - right.distance ||
             left.name.localeCompare(right.name)
         )
@@ -588,7 +627,13 @@ export async function scanMinecraftHorizon(
   const anchorSurfaces = discarded
     ? []
     : [...anchorByBucket.values()]
-        .sort((left, right) => left.distance - right.distance)
+        .sort(
+          (left, right) =>
+            horizonSalienceTier(left.name) - horizonSalienceTier(right.name) ||
+            left.distance - right.distance ||
+            left.name.localeCompare(right.name)
+        )
+        .slice(0, config.maxAnchorSurfaces)
         .map((surface) => Object.freeze(surface));
 
   const status: MinecraftHorizonScanStatus = discarded

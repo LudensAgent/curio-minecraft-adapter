@@ -2283,7 +2283,7 @@ export function createMinecraftNavigation(
             const backtrackMargin =
               corridor.maxLateral === 0
                 ? 0.05
-                : Math.min(2, corridor.maxLateral);
+                : Math.min(12, Math.max(2, Math.floor(corridor.maxLateral / 3)));
             return {
               origin: corridor.origin,
               bearing: corridor.bearing,
@@ -9029,7 +9029,7 @@ export function createMinecraftNavigation(
       bearing: intent.bearing,
       maxLateral: intent.maxLateral,
       maxAlong: intent.distance,
-      anchorY: intent.origin.y,
+      anchorY: feet.y,
       from: feet,
       shapeProvider: rules.shapeProvider,
       maxColumns: 128,

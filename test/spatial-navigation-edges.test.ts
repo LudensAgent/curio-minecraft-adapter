@@ -350,6 +350,46 @@ test("frontier probing rejects malformed input and reports truncation and gaps",
     assert.equal(truncated.frontier, null);
     assert.equal(truncated.truncated, true);
     assert.ok(truncated.scan.unknown >= 0);
+
+    // Long corridor with wide maxLateral where far chunks (along=17..100) are
+    // unobserved `no_record` void must skip unobserved void and find the actual
+    // observed frontier instead of burning maxColumns=128 at along=99..100.
+    const wideVoid = await h.memory.probeRouteFrontier({
+      ...base,
+      maxLateral: 45,
+      maxAlong: 100,
+      maxColumns: 128,
+      maxCells: 4096,
+    });
+    assert.ok(wideVoid.frontier !== null, `expected observed frontier, got ${JSON.stringify(wideVoid)}`);
+    assert.ok(wideVoid.frontier.along >= 2 && wideVoid.frontier.along <= 20, JSON.stringify(wideVoid.frontier));
+
+    // When observed columns exceed maxColumns, strided 2D sampling across the
+    // observed corridor still locates a frontier rather than scanning only one row.
+    const strided = await h.memory.probeRouteFrontier({
+      ...base,
+      maxLateral: 4,
+      maxAlong: 16,
+      maxColumns: 12,
+      maxCells: 4096,
+    });
+    assert.equal(strided.truncated, true);
+    assert.ok(strided.frontier !== null, `expected strided observed frontier, got ${JSON.stringify(strided)}`);
+
+    // Corridor pointing entirely into unobserved `no_record` void reports
+    // unknown > 0 and truncated when skipped columns exceed maxColumns.
+    const allUnobserved = await h.memory.probeRouteFrontier({
+      ...base,
+      bearing: { x: -1, z: 0 },
+      origin: { x: -500.5, y: 64, z: 0.5 },
+      from: { x: -500.5, y: 64, z: 0.5 },
+      maxLateral: 10,
+      maxAlong: 40,
+      maxColumns: 32,
+    });
+    assert.equal(allUnobserved.frontier, null);
+    assert.ok(allUnobserved.scan.unknown > 0);
+    assert.equal(allUnobserved.truncated, true);
   } finally {
     await h.dispose();
   }

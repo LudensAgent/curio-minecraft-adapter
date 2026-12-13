@@ -239,4 +239,59 @@ test("explore_toward reports factual observed lateral and vertical openings on s
     assert.equal(res.status, "BLOCKED", res.summary);
     assert.match(res.summary, /nearbyObservedOpenings=N 2m, S 2m, above \+2y @\(-1,66,0\), below -3y @\(0,61,0\)/, res.summary);
   });
+
+  await t.test("concave 4-block rock pocket detours laterally when maxLateral permits backtracking, but stays blocked at maxLateral=0", async (subtest) => {
+    const blocks = new Map<string, string>();
+    // Floor y=63, air y=64..66 across x=-6..14, z=-6..2.
+    for (let x = -6; x <= 14; x += 1) {
+      for (let z = -6; z <= 2; z += 1) {
+        blocks.set(`${x},63,${z}`, "netherrack");
+        for (let y = 64; y <= 66; y += 1) {
+          blocks.set(`${x},${y},${z}`, "air");
+        }
+      }
+    }
+    // U-shaped rock pocket around origin (0,64,0) open only to the west (-X) for 4 blocks:
+    // North wall at z=-1 across x=-3..1; South wall at z=1 across x=-3..1; East wall at x=1 across z=-1..1.
+    // To reach east (x>=2), the body must backtrack west to x=-4 (4 blocks behind origin) then swing north at z=-2.
+    for (let y = 64; y <= 66; y += 1) {
+      for (let x = -3; x <= 1; x += 1) {
+        blocks.set(`${x},${y},-1`, "netherrack");
+        blocks.set(`${x},${y},1`, "netherrack");
+      }
+      blocks.set(`1,${y},0`, "netherrack");
+    }
+
+    const cases = [
+      {
+        label: "maxLateral=15 backs out 4 blocks and detours around pocket",
+        maxLateral: 15,
+        expectedStatus: "STOPPED",
+        expectedStopReason: "distance_met",
+      },
+      {
+        label: "maxLateral=0 enforces strict straight corridor without backtracking",
+        maxLateral: 0,
+        expectedStatus: "BLOCKED",
+        expectedStopReason: "no_path_geometry",
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      const env = await makeExploreWorld(blocks);
+      subtest.after(() => env.harness.dispose());
+
+      const res = await env.nav.exploreToward({
+        delegationId: `concave-pocket-${tc.maxLateral}`,
+        direction: "E",
+        distance: 10,
+        maxLateral: tc.maxLateral,
+      });
+      assert.equal(res.status, tc.expectedStatus, `${tc.label}: ${res.summary}`);
+      assert.equal(res.stopReason, tc.expectedStopReason, `${tc.label}: ${res.summary}`);
+      if (tc.expectedStopReason === "distance_met") {
+        assert.ok(res.progress.along >= 9, `${tc.label}: expected along>=9, got ${res.progress.along}`);
+      }
+    }
+  });
 });

@@ -13,6 +13,8 @@ import type { MinecraftFootprintFact } from "./footprints.ts";
 const CHUNK_SIZE = 16;
 const MAX_GRID_CELLS = 16;
 const MAX_SUMMARY_BOX_CHUNKS = 16_384;
+const MIN_WRAPPING_GAP_SPLIT_CHUNKS = 64;
+const MIN_WRAPPING_GAP_SPLIT_SPAN = 4;
 
 export const MAX_COVERAGE_SPAN_BLOCKS = 1024;
 export const DEFAULT_COVERAGE_RADIUS_BLOCKS = 256;
@@ -41,6 +43,13 @@ export interface MinecraftSpatialCoverageGap {
   };
 }
 
+export interface MinecraftSpatialCoverageQuadrant {
+  readonly label: "NW" | "NE" | "SW" | "SE";
+  readonly observedChunks: number;
+  readonly totalChunks: number;
+  readonly coveragePct: number;
+}
+
 export interface MinecraftSpatialCoverageResult {
   readonly bounds: MinecraftSpatialCoverageBounds;
   readonly observedChunks: number;
@@ -51,6 +60,8 @@ export interface MinecraftSpatialCoverageResult {
   readonly legend: string;
   readonly largestGaps: readonly MinecraftSpatialCoverageGap[];
   readonly truncated: boolean;
+  readonly quadrantSplit?: { readonly x: number; readonly z: number };
+  readonly quadrants?: readonly MinecraftSpatialCoverageQuadrant[];
 }
 
 export interface QueryObservedCoverageOptions {
@@ -190,71 +201,34 @@ export function queryObservedCoverage(
   }
 
   const ref = options.referencePosition ?? null;
-  const visitedMask = new Uint8Array(totalChunks);
-  const queue = new Int32Array(totalChunks);
-  const components: RawGapComponent[] = [];
-
-  for (let start = 0; start < totalChunks; start += 1) {
-    if (observed[start] === 1 || visitedMask[start] === 1) continue;
-    let head = 0;
-    let tail = 0;
-    queue[tail++] = start;
-    visitedMask[start] = 1;
-
+  const buildGapComponent = (
+    memberIndices: readonly number[],
+    observedAdjacentBoundary: readonly (readonly [number, number])[],
+    allBoundary: readonly (readonly [number, number])[]
+  ): RawGapComponent => {
     let minCompCx = Number.POSITIVE_INFINITY;
     let maxCompCx = Number.NEGATIVE_INFINITY;
     let minCompCz = Number.POSITIVE_INFINITY;
     let maxCompCz = Number.NEGATIVE_INFINITY;
     let sumCx = 0;
     let sumCz = 0;
-    const boundaryChunks: Array<readonly [number, number]> = [];
-
-    while (head < tail) {
-      const idx = queue[head++]!;
-      const lx = idx % width;
-      const lz = Math.floor(idx / width);
-      const cx = minCx + lx;
-      const cz = minCz + lz;
+    for (const idx of memberIndices) {
+      const cx = minCx + (idx % width);
+      const cz = minCz + Math.floor(idx / width);
       if (cx < minCompCx) minCompCx = cx;
       if (cx > maxCompCx) maxCompCx = cx;
       if (cz < minCompCz) minCompCz = cz;
       if (cz > maxCompCz) maxCompCz = cz;
       sumCx += cx;
       sumCz += cz;
-
-      let isBoundary = false;
-      const neighbors: ReadonlyArray<readonly [number, number]> = [
-        [lx - 1, lz],
-        [lx + 1, lz],
-        [lx, lz - 1],
-        [lx, lz + 1],
-      ];
-      for (const [nx, nz] of neighbors) {
-        if (nx < 0 || nx >= width || nz < 0 || nz >= depth) {
-          isBoundary = true;
-          continue;
-        }
-        const nIdx = nz * width + nx;
-        if (observed[nIdx] === 1) {
-          isBoundary = true;
-        } else if (visitedMask[nIdx] === 0) {
-          visitedMask[nIdx] = 1;
-          queue[tail++] = nIdx;
-        }
-      }
-      if (isBoundary) {
-        boundaryChunks.push([cx, cz]);
-      }
     }
-
-    const count = tail;
+    const count = memberIndices.length;
     const centroidCx = sumCx / count;
     const centroidCz = sumCz / count;
     let bestCx = minCompCx;
     let bestCz = minCompCz;
     let bestCentroidDistSq = Number.POSITIVE_INFINITY;
-    for (let i = 0; i < count; i += 1) {
-      const idx = queue[i]!;
+    for (const idx of memberIndices) {
       const cx = minCx + (idx % width);
       const cz = minCz + Math.floor(idx / width);
       const d2 = (cx - centroidCx) ** 2 + (cz - centroidCz) ** 2;
@@ -279,18 +253,160 @@ export function queryObservedCoverage(
           ? "here"
           : (compassLabelFromBearing(Math.atan2(-dx, -dz)) ?? "here");
     }
-
-    components.push({
+    return {
       chunks: count,
       minCx: minCompCx,
       maxCx: maxCompCx,
       minCz: minCompCz,
       maxCz: maxCompCz,
       center,
-      boundaryChunks,
+      boundaryChunks:
+        observedAdjacentBoundary.length > 0
+          ? observedAdjacentBoundary
+          : allBoundary,
       ...(distance === undefined ? {} : { distance }),
       ...(bearing === undefined ? {} : { bearing }),
-    });
+    };
+  };
+
+  const visitedMask = new Uint8Array(totalChunks);
+  const queue = new Int32Array(totalChunks);
+  const components: RawGapComponent[] = [];
+
+  for (let start = 0; start < totalChunks; start += 1) {
+    if (observed[start] === 1 || visitedMask[start] === 1) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    visitedMask[start] = 1;
+
+    let minCompLx = width;
+    let maxCompLx = -1;
+    let minCompLz = depth;
+    let maxCompLz = -1;
+    const observedAdjacentBoundary: Array<readonly [number, number]> = [];
+    const allBoundary: Array<readonly [number, number]> = [];
+
+    while (head < tail) {
+      const idx = queue[head++]!;
+      const lx = idx % width;
+      const lz = Math.floor(idx / width);
+      const cx = minCx + lx;
+      const cz = minCz + lz;
+      if (lx < minCompLx) minCompLx = lx;
+      if (lx > maxCompLx) maxCompLx = lx;
+      if (lz < minCompLz) minCompLz = lz;
+      if (lz > maxCompLz) maxCompLz = lz;
+
+      let touchesObserved = false;
+      let touchesEdge = false;
+      const neighbors: ReadonlyArray<readonly [number, number]> = [
+        [lx - 1, lz],
+        [lx + 1, lz],
+        [lx, lz - 1],
+        [lx, lz + 1],
+      ];
+      for (const [nx, nz] of neighbors) {
+        if (nx < 0 || nx >= width || nz < 0 || nz >= depth) {
+          touchesEdge = true;
+          continue;
+        }
+        const nIdx = nz * width + nx;
+        if (observed[nIdx] === 1) {
+          touchesObserved = true;
+        } else if (visitedMask[nIdx] === 0) {
+          visitedMask[nIdx] = 1;
+          queue[tail++] = nIdx;
+        }
+      }
+      if (touchesObserved) {
+        observedAdjacentBoundary.push([cx, cz]);
+      }
+      if (touchesObserved || touchesEdge) {
+        allBoundary.push([cx, cz]);
+      }
+    }
+
+    const count = tail;
+    const spanX = maxCompLx - minCompLx + 1;
+    const spanZ = maxCompLz - minCompLz + 1;
+    // A large blank component whose bounding box encloses observed chunks
+    // wraps around explored terrain like a ring; splitting it into quadrant
+    // sub-regions keeps each gap's center, bearing, and nearest-visited point
+    // anchored in its actual blank sector rather than an average across sides.
+    let bboxObserved = 0;
+    if (
+      count >= MIN_WRAPPING_GAP_SPLIT_CHUNKS &&
+      spanX >= MIN_WRAPPING_GAP_SPLIT_SPAN &&
+      spanZ >= MIN_WRAPPING_GAP_SPLIT_SPAN
+    ) {
+      for (let lz = minCompLz; lz <= maxCompLz; lz += 1) {
+        const rowOffset = lz * width;
+        for (let lx = minCompLx; lx <= maxCompLx; lx += 1) {
+          if (observed[rowOffset + lx] === 1) bboxObserved += 1;
+        }
+      }
+    }
+
+    if (bboxObserved > 0) {
+      const splitLx = minCompLx + Math.floor(spanX / 2);
+      const splitLz = minCompLz + Math.floor(spanZ / 2);
+      const quadMembers: [number[], number[], number[], number[]] = [[], [], [], []];
+      const quadObsBoundary: [
+        Array<readonly [number, number]>,
+        Array<readonly [number, number]>,
+        Array<readonly [number, number]>,
+        Array<readonly [number, number]>,
+      ] = [[], [], [], []];
+      const quadAllBoundary: [
+        Array<readonly [number, number]>,
+        Array<readonly [number, number]>,
+        Array<readonly [number, number]>,
+        Array<readonly [number, number]>,
+      ] = [[], [], [], []];
+      for (let i = 0; i < count; i += 1) {
+        const idx = queue[i]!;
+        const lx = idx % width;
+        const lz = Math.floor(idx / width);
+        const cx = minCx + lx;
+        const cz = minCz + lz;
+        const q = (lz >= splitLz ? 2 : 0) + (lx >= splitLx ? 1 : 0);
+        quadMembers[q]!.push(idx);
+        let touchesObserved = false;
+        let touchesSubEdge =
+          lx === minCompLx ||
+          lx === maxCompLx ||
+          lx === splitLx - 1 ||
+          lx === splitLx ||
+          lz === minCompLz ||
+          lz === maxCompLz ||
+          lz === splitLz - 1 ||
+          lz === splitLz;
+        const neighbors: ReadonlyArray<readonly [number, number]> = [
+          [lx - 1, lz],
+          [lx + 1, lz],
+          [lx, lz - 1],
+          [lx, lz + 1],
+        ];
+        for (const [nx, nz] of neighbors) {
+          if (nx >= 0 && nx < width && nz >= 0 && nz < depth && observed[nz * width + nx] === 1) {
+            touchesObserved = true;
+            break;
+          }
+        }
+        if (touchesObserved) quadObsBoundary[q]!.push([cx, cz]);
+        if (touchesObserved || touchesSubEdge) quadAllBoundary[q]!.push([cx, cz]);
+      }
+      for (let q = 0; q < 4; q += 1) {
+        if (quadMembers[q]!.length === 0) continue;
+        components.push(
+          buildGapComponent(quadMembers[q]!, quadObsBoundary[q]!, quadAllBoundary[q]!)
+        );
+      }
+    } else {
+      const members = Array.from(queue.subarray(0, count));
+      components.push(buildGapComponent(members, observedAdjacentBoundary, allBoundary));
+    }
   }
 
   components.sort((a, b) => {
@@ -389,6 +505,39 @@ export function queryObservedCoverage(
     gridRows.push(`Z=${rowLabels[gr]!.padStart(maxLabelWidth)}: ${chars}`);
   }
 
+  let quadrantSplit: { readonly x: number; readonly z: number } | undefined;
+  let quadrants: readonly MinecraftSpatialCoverageQuadrant[] | undefined;
+  if (width >= 2 && depth >= 2) {
+    const midLx = Math.floor(width / 2);
+    const midLz = Math.floor(depth / 2);
+    quadrantSplit = Object.freeze({
+      x: (minCx + midLx) * CHUNK_SIZE,
+      z: (minCz + midLz) * CHUNK_SIZE,
+    });
+    const labels: readonly ("NW" | "NE" | "SW" | "SE")[] = ["NW", "NE", "SW", "SE"];
+    const obsCounts = [0, 0, 0, 0];
+    const totCounts = [0, 0, 0, 0];
+    for (let lz = 0; lz < depth; lz += 1) {
+      const rowOffset = lz * width;
+      const zBit = lz >= midLz ? 2 : 0;
+      for (let lx = 0; lx < width; lx += 1) {
+        const q = zBit + (lx >= midLx ? 1 : 0);
+        totCounts[q]! += 1;
+        obsCounts[q]! += observed[rowOffset + lx]!;
+      }
+    }
+    quadrants = Object.freeze(
+      labels.map((label, q) =>
+        Object.freeze({
+          label,
+          observedChunks: obsCounts[q]!,
+          totalChunks: totCounts[q]!,
+          coveragePct: roundOneDecimal((obsCounts[q]! / totCounts[q]!) * 100),
+        })
+      )
+    );
+  }
+
   const coveragePct = roundOneDecimal((observedChunks / totalChunks) * 100);
   return Object.freeze({
     bounds: alignedBounds,
@@ -400,6 +549,8 @@ export function queryObservedCoverage(
     legend: COVERAGE_GRID_LEGEND,
     largestGaps: Object.freeze(largestGaps),
     truncated: components.length > limit,
+    ...(quadrantSplit === undefined ? {} : { quadrantSplit }),
+    ...(quadrants === undefined ? {} : { quadrants }),
   });
 }
 
@@ -407,10 +558,26 @@ export function formatObservedCoverageSummary(
   coverage: MinecraftSpatialCoverageResult,
   dimension: string
 ): string {
-  const { bounds, observedChunks, totalChunks, coveragePct, gridCellBlocks, gridRows, legend, largestGaps } = coverage;
+  const {
+    bounds,
+    observedChunks,
+    totalChunks,
+    coveragePct,
+    gridCellBlocks,
+    gridRows,
+    legend,
+    largestGaps,
+    quadrantSplit,
+    quadrants,
+  } = coverage;
   const header =
     `spatial.query (coverage ${dimension}, x=${bounds.minX}..${bounds.maxX} z=${bounds.minZ}..${bounds.maxZ}): ` +
     `observed ${observedChunks}/${totalChunks} chunks (${coveragePct}%)`;
+  const quadrantSection =
+    quadrants !== undefined && quadrantSplit !== undefined
+      ? `; quadrants (split X=${quadrantSplit.x}, Z=${quadrantSplit.z}): ` +
+        quadrants.map((q) => `${q.label} ${q.coveragePct}%`).join(", ")
+      : "";
   const gapSection =
     largestGaps.length === 0
       ? "; no unobserved chunks in bounds"
@@ -430,7 +597,7 @@ export function formatObservedCoverageSummary(
           })
           .join("; ");
   const mapHeader = `\n2D map (cell=${gridCellBlocks}m, X=${bounds.minX}..${bounds.maxX}, ${legend}):`;
-  return `${header}${gapSection}${mapHeader}\n${gridRows.join("\n")}`;
+  return `${header}${quadrantSection}${gapSection}${mapHeader}\n${gridRows.join("\n")}`;
 }
 
 export interface ObservedBoxCoverageSummary {

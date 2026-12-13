@@ -5255,19 +5255,52 @@ export async function probeRouteFrontier(
     (_, index) => index - span
   ).sort((a, b) => Math.abs(a - lateral0) - Math.abs(b - lateral0));
 
-  const columns: {
+  interface FrontierCandidateColumn {
     readonly x: number;
     readonly z: number;
     readonly along: number;
     readonly lateral: number;
-  }[] = [];
+  }
+
+  // Skip chunks that have never been observed in spatial memory (`no_record`
+  // across all sections around `anchorY`) so `maxColumns` is spent on actual
+  // observed corridors rather than unloaded void near `maxAlong`.
+  const chunkObservedCache = new Map<string, boolean>();
+  const chunkHasObservedSection = (x: number, z: number): boolean => {
+    const cx = Math.floor(x / 16);
+    const cz = Math.floor(z / 16);
+    const cacheKey = `${cx},${cz}`;
+    const cached = chunkObservedCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    let hasObserved = false;
+    for (const key of columnSections(dim, x, z, anchorY)) {
+      const residency = runtime.map.sectionResidency({
+        worldId: runtime.map.worldId,
+        dim: key.dim,
+        cx: key.cx,
+        cz: key.cz,
+        sy: key.sy,
+      }).residency;
+      if (residency !== "no_record") {
+        hasObserved = true;
+        break;
+      }
+    }
+    chunkObservedCache.set(cacheKey, hasObserved);
+    return hasObserved;
+  };
+
+  const observedRows: FrontierCandidateColumn[][] = [];
   const seenColumns = new Set<string>();
+  let totalObservedCandidates = 0;
+  let skippedUnobservedColumns = 0;
   let truncated = false;
   for (
     let along = Math.floor(maxAlong);
     along > along0 + 1;
     along -= 1
   ) {
+    const row: FrontierCandidateColumn[] = [];
     for (const lateral of lateralOrder) {
       const x = Math.floor(
         origin.x + bearing.x * along + side.x * lateral
@@ -5278,13 +5311,68 @@ export async function probeRouteFrontier(
       const columnKey = `${x},${z}`;
       if (seenColumns.has(columnKey)) continue;
       seenColumns.add(columnKey);
-      columns.push({ x, z, along, lateral });
-      if (columns.length >= maxColumns) {
-        truncated = true;
-        break;
+      if (!chunkHasObservedSection(x, z)) {
+        skippedUnobservedColumns += 1;
+        continue;
+      }
+      row.push({ x, z, along, lateral });
+      totalObservedCandidates += 1;
+    }
+    if (row.length > 0) {
+      observedRows.push(row);
+    }
+  }
+
+  const columns: FrontierCandidateColumn[] = [];
+  if (maxColumns > 0) {
+    if (totalObservedCandidates <= maxColumns) {
+      for (const row of observedRows) {
+        for (const col of row) columns.push(col);
+      }
+    } else {
+      truncated = true;
+      const avgColsPerRow = totalObservedCandidates / observedRows.length;
+      const targetRows = Math.min(
+        observedRows.length,
+        Math.max(1, Math.round(Math.sqrt((maxColumns * observedRows.length) / Math.max(1, avgColsPerRow))))
+      );
+      const selectedRowIndices: number[] = [];
+      if (targetRows === 1) {
+        selectedRowIndices.push(0);
+      } else {
+        for (let i = 0; i < targetRows; i += 1) {
+          const idx = Math.round((i * (observedRows.length - 1)) / (targetRows - 1));
+          if (selectedRowIndices.at(-1) !== idx) selectedRowIndices.push(idx);
+        }
+      }
+      for (let r = 0; r < selectedRowIndices.length && columns.length < maxColumns; r += 1) {
+        const row = observedRows[selectedRowIndices[r]!]!;
+        const remainingRows = selectedRowIndices.length - r;
+        const remainingBudget = maxColumns - columns.length;
+        const take = Math.min(row.length, Math.max(1, Math.ceil(remainingBudget / remainingRows)));
+        if (take >= row.length) {
+          for (const col of row) {
+            if (columns.length >= maxColumns) break;
+            columns.push(col);
+          }
+        } else if (take === 1) {
+          columns.push(row[0]!);
+        } else {
+          let lastIdx = -1;
+          for (let j = 0; j < take && columns.length < maxColumns; j += 1) {
+            const idx = Math.round((j * (row.length - 1)) / (take - 1));
+            if (idx === lastIdx) continue;
+            lastIdx = idx;
+            columns.push(row[idx]!);
+          }
+        }
       }
     }
-    if (truncated) break;
+  } else if (totalObservedCandidates > 0 || skippedUnobservedColumns > 0) {
+    truncated = true;
+  }
+  if (totalObservedCandidates === 0 && skippedUnobservedColumns > maxColumns) {
+    truncated = true;
   }
 
   const sectionKeys = new Map<string, MinecraftRouteSectionKey>();
@@ -5318,7 +5406,7 @@ export async function probeRouteFrontier(
       columns: 0,
       cells: 0,
       knownBlocked: 0,
-      unknown: 0,
+      unknown: columns.length === 0 ? skippedUnobservedColumns : 0,
       stale: 0,
       unsupported: 0,
       notResident: 0,

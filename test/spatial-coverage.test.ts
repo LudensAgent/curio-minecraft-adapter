@@ -360,3 +360,66 @@ test("spatial.query surfaces coverage (2D blank map) in the 95-char preview and 
   const topFields = Object.keys(inputContract.input.fields).slice(0, 7);
   assert.ok(topFields.includes("bounds"), `expected bounds in top 7 fields, got ${topFields.join(", ")}`);
 });
+
+test("queryObservedCoverage splits wrapping blank rings by quadrant and reports quadrant coverage percentages", () => {
+  // 24x24 chunk box (X=-192..191, Z=-192..191 -> cx=-12..11, cz=-12..11).
+  // Explored core sits inside the NE quadrant (cx=2..7, cz=-8..-3), surrounded
+  // on all 4 sides by blank chunks that previously collapsed into 1 ring.
+  const observed = new Set<string>();
+  for (let cx = 2; cx <= 7; cx += 1) {
+    for (let cz = -8; cz <= -3; cz += 1) {
+      observed.add(`${cx},${cz}`);
+    }
+  }
+  const res = queryObservedCoverage({
+    dimension: "the_nether",
+    bounds: { minX: -192, maxX: 191, minZ: -192, maxZ: 191 },
+    hasObservedChunk: (cx, cz) => observed.has(`${cx},${cz}`),
+    footprints: [
+      fp("the_nether", 40, 75, -120, 100),
+      fp("the_nether", 120, 75, -56, 200),
+    ],
+    referencePosition: { x: 120, y: 75, z: -56 },
+    cellSize: 64,
+    limit: 5,
+  });
+
+  // Ring is split into 4 quadrant regions (144 chunks each for NW/SW/SE, 108 for NE).
+  assert.equal(res.largestGaps.length, 4);
+  const gapSizes = res.largestGaps.map((g) => g.chunks);
+  assert.deepEqual(gapSizes, [144, 144, 144, 108]);
+  // Every reported gap center lies in an unobserved chunk and stays within its own quadrant.
+  for (const gap of res.largestGaps) {
+    assert.equal(
+      observed.has(`${Math.floor(gap.center.x / 16)},${Math.floor(gap.center.z / 16)}`),
+      false
+    );
+    assert.ok(gap.bounds.maxX - gap.bounds.minX < 200, JSON.stringify(gap.bounds));
+    assert.ok(gap.bounds.maxZ - gap.bounds.minZ < 200, JSON.stringify(gap.bounds));
+  }
+  // Quadrant breakdown exposes NE=25% (36/144) vs 0% in NW/SW/SE.
+  assert.deepEqual(res.quadrantSplit, { x: 0, z: 0 });
+  assert.deepEqual(
+    res.quadrants?.map((q) => [q.label, q.coveragePct]),
+    [
+      ["NW", 0],
+      ["NE", 25],
+      ["SW", 0],
+      ["SE", 0],
+    ]
+  );
+
+  const summary = formatObservedCoverageSummary(res, "the_nether");
+  assert.match(summary, /quadrants \(split X=0, Z=0\): NW 0%, NE 25%, SW 0%, SE 0%/);
+  assert.doesNotMatch(summary, /540 chunks/);
+
+  // A 100% blank large box (0 observed inside bbox) must NOT be artificially split.
+  const allBlank = queryObservedCoverage({
+    dimension: "the_nether",
+    bounds: { minX: -192, maxX: 191, minZ: -192, maxZ: 191 },
+    hasObservedChunk: () => false,
+    cellSize: 64,
+  });
+  assert.equal(allBlank.largestGaps.length, 1);
+  assert.equal(allBlank.largestGaps[0]?.chunks, 576);
+});

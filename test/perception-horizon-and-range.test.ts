@@ -471,3 +471,61 @@ test("horizon scanner ignores 1x1/2x2 farm water puddles and reports true lower-
     });
   }
 });
+
+test("Nether horizon prioritizes structural fortress blocks over ubiquitous quartz/glowstone/magma in landmarks and anchorSurfaces", async () => {
+  const netherScope = Object.freeze({ ...SCOPE, dimension: "the_nether" });
+  const netherBounds = Object.freeze({ minY: 0, height: 128 });
+  const res = await scanMinecraftHorizon({
+    pose: { eye: { x: 0.5, y: 75.62, z: 0.5 }, yaw: 0, pitch: 0 },
+    bounds: netherBounds,
+    scope: netherScope,
+    config: resolveHorizonScanConfig({
+      maxDistance: 128,
+      azimuthCount: 36,
+      pitchAnglesDegrees: [-4, 0, 4],
+      maxLandmarks: 6,
+      maxAnchorSurfaces: 12,
+      softDeadlineMs: 1_000,
+      sliceBudgetMs: 500,
+    }),
+    readBlock: ({ x, y, z }: MinecraftVisibilityVec3): MinecraftVisibilityBlockSample => {
+      // Distant Nether fortress masonry at ~90m South (+Z, late in azimuth sweep).
+      if (z === 90 && Math.abs(x) <= 20 && y >= 72 && y <= 82) {
+        return blockSample(x >= 0 ? "nether_bricks" : "nether_brick_stairs", { biome: "nether_wastes" });
+      }
+      // Closer ring (radius ~36..44m) packed with ubiquitous Nether ores, glowstone, and magma.
+      const dist = Math.hypot(x, z);
+      if (z < 30 && dist >= 36 && dist <= 40 && y >= 70 && y <= 82) {
+        const ring = [
+          "nether_quartz_ore",
+          "glowstone",
+          "nether_gold_ore",
+          "magma_block",
+        ];
+        const idx = Math.abs(Math.floor(x / 16) * 3 + Math.floor(z / 16)) % ring.length;
+        return blockSample(ring[idx]!, { biome: "nether_wastes" });
+      }
+      if (y <= 60) return blockSample("netherrack", { biome: "nether_wastes" });
+      return blockSample("air");
+    },
+    now: () => 6_000,
+    yieldControl: async () => {},
+    isScopeCurrent: () => true,
+  });
+
+  assert.equal(res.status, "complete");
+  const landmarkNames = res.landmarks.map((l) => l.name);
+  assert.ok(landmarkNames.includes("nether_bricks"), `expected nether_bricks in landmarks, got ${JSON.stringify(landmarkNames)}`);
+  assert.ok(landmarkNames.includes("nether_brick_stairs"), `expected nether_brick_stairs in landmarks, got ${JSON.stringify(landmarkNames)}`);
+  for (const clutter of ["nether_quartz_ore", "glowstone", "nether_gold_ore", "magma_block"]) {
+    assert.equal(landmarkNames.includes(clutter), false, `${clutter} must not occupy headline landmarks`);
+  }
+  const anchorNames = res.anchorSurfaces.map((s) => s.name);
+  assert.ok(anchorNames.includes("nether_bricks"), `expected nether_bricks in anchorSurfaces, got ${JSON.stringify(anchorNames)}`);
+  assert.ok(anchorNames.includes("nether_brick_stairs"), `expected nether_brick_stairs in anchorSurfaces, got ${JSON.stringify(anchorNames)}`);
+  assert.ok(res.anchorSurfaces.length <= 12);
+
+  const formatted = formatHorizonObservation(res);
+  assert.ok(formatted !== null);
+  assert.match(formatted, /distant landmarks:.*nether_bricks@/);
+});

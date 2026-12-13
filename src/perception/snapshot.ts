@@ -3168,10 +3168,32 @@ const MOB_FLAG_AGGRESSIVE = 0x04;
 const ENDERMAN_SCREAMING_METADATA_INDEX = 17;
 const ENDERMAN_STARING_METADATA_INDEX = 18;
 
+/** Returns true when the transport populated at least one protocol metadata slot. */
+function hasObservedProtocolMetadata(metadata: unknown): boolean {
+  if (Array.isArray(metadata)) {
+    for (let index = 0; index < metadata.length; index += 1) {
+      if (metadata[index] !== undefined) return true;
+    }
+    return false;
+  }
+  const record = recordOf(metadata);
+  if (record === null) return false;
+  for (const value of Object.values(record)) {
+    if (value !== undefined) return true;
+  }
+  return false;
+}
+
 /** Returns the generic Mob aggressive flag, or null when metadata is unreadable. */
 export function readEntityAggression(entity: { metadata?: unknown }): boolean | null {
   if (entity.metadata == null) return null;
   const raw = readProtocolSlot(entity.metadata, MOB_FLAGS_METADATA_INDEX);
+  if (raw === undefined) {
+    // Minecraft Java 1.20.1 sends sparse entity metadata, omitting slots equal
+    // to their protocol default (Mob flags = 0 for right-handed calm mobs).
+    // When other metadata slots were delivered, an omitted slot 15 is 0.
+    return hasObservedProtocolMetadata(entity.metadata) ? false : null;
+  }
   if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
   return (raw & MOB_FLAG_AGGRESSIVE) !== 0;
 }
