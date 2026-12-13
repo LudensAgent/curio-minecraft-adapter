@@ -112,8 +112,10 @@ import {
   MINECRAFT_SPATIAL_FRAME_ID,
   MINECRAFT_SPATIAL_FRAME_REVISION,
   MINECRAFT_SPATIAL_PROVIDER_ID,
+  MINECRAFT_SPATIAL_RECALL_VOCABULARY,
   summarizeObservedBoxCoverage,
   type MinecraftSpatialMemory,
+  type MinecraftSpatialRecallConcept,
 } from "./spatial/index.ts";
 import { createMinecraftNavigation } from "./navigation/index.ts";
 import type { MinecraftNavigation } from "./navigation/types.ts";
@@ -4234,7 +4236,9 @@ export function createMinecraftAdapterModule(
               readonly generation: string;
             };
             readonly dimension?: string;
-          }): AdapterSpatialOptions | undefined => {
+          }): (AdapterSpatialOptions & {
+            readonly recallVocabulary?: readonly MinecraftSpatialRecallConcept[];
+          }) | undefined => {
             if (dimension === undefined) return undefined;
             const frameRef = spatialFrameRef();
             const feet = spatialAnchors.get(spatialAnchorKey(environment)) ?? null;
@@ -4258,6 +4262,7 @@ export function createMinecraftAdapterModule(
                 ),
               },
               sourceProviderId: MINECRAFT_SPATIAL_PROVIDER_ID,
+              recallVocabulary: MINECRAFT_SPATIAL_RECALL_VOCABULARY,
             };
           },
         }

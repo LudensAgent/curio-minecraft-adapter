@@ -21,6 +21,18 @@ export {
   type QueryObservedCoverageOptions,
 } from "./coverage.ts";
 export {
+  createPartitionSummaryIndex,
+  digestResidentSection,
+  digestSqliteSectionPayload,
+  MINECRAFT_SPATIAL_RECALL_VOCABULARY,
+  type MinecraftReadPartitionSummariesQuery,
+  type MinecraftReadPartitionSummariesResult,
+  type MinecraftSpatialPartitionSummary,
+  type MinecraftSpatialRecallConcept,
+  type MinecraftSpatialRecallPredicate,
+  type PartitionSummaryIndex,
+} from "./partition-summaries.ts";
+export {
   createMinecraftSpatialMemory,
   type CreateMinecraftSpatialMemoryOptions,
   type MinecraftSpatialActionIngestOptions,

@@ -84,8 +84,19 @@ import {
   MAX_RECENT_QUERIED_RESOURCES,
   type MinecraftRecentlyQueriedResource,
 } from "./recent-queried-resources.ts";
+import {
+  createPartitionSummaryIndex,
+  type MinecraftReadPartitionSummariesQuery,
+  type MinecraftReadPartitionSummariesResult,
+  type MinecraftSpatialPartitionSummary,
+} from "./partition-summaries.ts";
 
 export type { MinecraftRecentlyQueriedResource } from "./recent-queried-resources.ts";
+export type {
+  MinecraftReadPartitionSummariesQuery,
+  MinecraftReadPartitionSummariesResult,
+  MinecraftSpatialPartitionSummary,
+} from "./partition-summaries.ts";
 
 export type {
   SpatialAnchorFact,
@@ -340,6 +351,11 @@ export interface MinecraftSpatialMemory extends SpatialFactsPort {
     query: MinecraftSpatialAnchorSearchQuery,
     context: SpatialFactsContext
   ): Promise<MinecraftSpatialAnchorSearchResult>;
+  /** Bounded read of coarse observed partition summaries for game-agnostic L5.4 recall. */
+  readPartitionSummaries(
+    query: MinecraftReadPartitionSummariesQuery,
+    context: SpatialFactsContext
+  ): Promise<MinecraftReadPartitionSummariesResult>;
   /** Agent-authored named waypoint persistence in the spatial facts store. */
   markPlace(
     request: MinecraftSpatialMarkPlaceWriteRequest
@@ -905,6 +921,12 @@ function capabilitiesFor(): SpatialSpaceDescription["capabilities"] {
       ...common,
       representations: Object.freeze([SPATIAL_REPRESENTATION]),
       fields: Object.freeze(["occupancy"] as const),
+    }),
+    Object.freeze({
+      operationId: "spatial.read.partition-summaries/v1",
+      ...common,
+      representations: Object.freeze([SPATIAL_REPRESENTATION]),
+      fields: Object.freeze(["occupancy", "material"] as const),
     }),
     Object.freeze({
       operationId: "spatial.changes.partition-events/v1",
@@ -1973,6 +1995,68 @@ export function createMinecraftSpatialMemory(
       }
     } catch {
       recentQueriedResourcesDirty = true;
+      await rm(tmpPath, { force: true }).catch(() => {});
+    }
+  }
+
+  const partitionSummaries = createPartitionSummaryIndex();
+  const partitionSummariesPath =
+    resolved.databasePath === ":memory:"
+      ? null
+      : join(dirname(resolved.databasePath), "partition-summaries.json");
+  let partitionSummariesDirty = false;
+
+  function loadPartitionSummaries(): void {
+    partitionSummaries.clear();
+    partitionSummariesDirty = false;
+    if (partitionSummariesPath === null) return;
+    try {
+      partitionSummaries.load(
+        readFileSync(partitionSummariesPath, "utf8"),
+        resolved.backendWorldId
+      );
+    } catch {
+      // Missing or unreadable sidecar triggers lazy backfill without breaking spatial open.
+    }
+  }
+
+  function syncDirtyPartitionSummaries(active: SpatialSession, includeAllResident = false): void {
+    const keys = partitionSummaries.drainDirtyKeys();
+    for (const key of keys) {
+      const section = active.voxel.sectionAt(key.dim, key.cx * 16, key.sy * 16, key.cz * 16);
+      if (section !== null && partitionSummaries.updateFromSection(section)) {
+        partitionSummariesDirty = true;
+      }
+    }
+    if (includeAllResident) {
+      for (const key of active.voxel.residentSectionKeys()) {
+        const section = active.voxel.sectionAt(key.dim, key.cx * 16, key.sy * 16, key.cz * 16);
+        if (section !== null && partitionSummaries.updateFromSection(section)) {
+          partitionSummariesDirty = true;
+        }
+      }
+    }
+  }
+
+  async function persistPartitionSummaries(): Promise<void> {
+    if (partitionSummariesPath === null || !partitionSummariesDirty) return;
+    const tmpPath = `${partitionSummariesPath}.${ownerToken}.tmp`;
+    partitionSummariesDirty = false;
+    try {
+      await writeFile(tmpPath, partitionSummaries.serialize(resolved.backendWorldId), "utf8");
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await rename(tmpPath, partitionSummariesPath);
+          return;
+        } catch (error) {
+          const retryable = error instanceof Error && "code" in error &&
+            (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES");
+          if (!retryable || attempt === 3) throw error;
+        }
+        await delay(10 * attempt);
+      }
+    } catch {
+      partitionSummariesDirty = true;
       await rm(tmpPath, { force: true }).catch(() => {});
     }
   }
@@ -3627,6 +3711,7 @@ export function createMinecraftSpatialMemory(
 
   function onMapChange(report: ChangeReport): void {
     if (report.sections.length === 0) return;
+    partitionSummaries.markDirty(report.sections.map((section) => section.key));
     changeQueue.push(report);
     while (changeQueue.length > MAX_CHANGE_QUEUE) {
       changeQueue.shift();
@@ -3683,6 +3768,7 @@ export function createMinecraftSpatialMemory(
         seedTrackedAnchors(opened);
         loadPlacedBlocks();
         loadRecentQueriedResources();
+        loadPartitionSummaries();
         unsubscribeMap = opened.voxel.subscribeChanges(onMapChange, {
           onError: () => {
             changeDeliveryErrors += 1;
@@ -3729,8 +3815,10 @@ export function createMinecraftSpatialMemory(
         );
       }
       const result = await active.checkpoint();
+      syncDirtyPartitionSummaries(active);
       await persistPlacedBlocks();
       await persistRecentQueriedResources();
+      await persistPartitionSummaries();
       return result;
     })
       .then((result) => {
@@ -4076,24 +4164,83 @@ export function createMinecraftSpatialMemory(
         }
         return false;
       };
+      const isSegmentBodyBlocked = (
+        fromPos: MinecraftBlockPosition,
+        toPos: MinecraftBlockPosition
+      ): boolean => {
+        const distance = Math.hypot(
+          toPos.x - fromPos.x,
+          toPos.y - fromPos.y,
+          toPos.z - fromPos.z
+        );
+        const steps = Math.max(1, Math.ceil(distance / 0.5));
+        const checks: MinecraftBlockPosition[] = [];
+        for (let step = 1; step < steps; step += 1) {
+          const ratio = step / steps;
+          const x = Math.round(fromPos.x + (toPos.x - fromPos.x) * ratio);
+          const y = Math.round(fromPos.y + (toPos.y - fromPos.y) * ratio);
+          const z = Math.round(fromPos.z + (toPos.z - fromPos.z) * ratio);
+          checks.push({ x, y, z }, { x, y: y + 1, z });
+        }
+        if (checks.length === 0) return false;
+        return readBlocks(checks).facts.some(
+          (fact) =>
+            fact.status === "observed" &&
+            fact.block !== null &&
+            isCorridorBodyBlocked(fact.block)
+        );
+      };
+      const hasIncomingCorridorEdge = (cell: {
+        readonly bx: number;
+        readonly by: number;
+        readonly bz: number;
+      }): boolean => {
+        for (let dx = -1; dx <= 1; dx += 1) {
+          for (let dy = -1; dy <= 1; dy += 1) {
+            for (let dz = -1; dz <= 1; dz += 1) {
+              if (dx === 0 && dy === 0 && dz === 0) continue;
+              const slot = (dx + 1) * 9 + (dy + 1) * 3 + (dz + 1);
+              const direction = slot < 13 ? slot : slot - 1;
+              const neighbor = corridor.cell(
+                dimension,
+                cell.bx - dx,
+                cell.by - dy,
+                cell.bz - dz
+              );
+              if (neighbor !== null && (neighbor.outMask & (1 << direction)) !== 0) {
+                return true;
+              }
+            }
+          }
+        }
+        return false;
+      };
+      const isCorridorEndpointConnected = (
+        cell: NonNullable<ReturnType<typeof corridor.cell>>,
+        requireOutgoing: boolean
+      ): boolean =>
+        cell.outMask !== 0 || (!requireOutgoing && hasIncomingCorridorEdge(cell));
       // `CorridorLattice.findStartCell`/`findEndCell` snap purely by distance without
-      // checking standability; snapping to an observed-blocked bucket (e.g. a portal
-      // obsidian frame cell) cools the endpoint's own incident edges on attempt 0 and
-      // truncates the entire corridor to a short prefix. Prefer the nearest standable
-      // corridor bucket within the same bucket search window when the closest bucket
-      // is observed-unstandable.
+      // checking standability or outgoing/incoming connectivity; snapping to an
+      // observed-blocked bucket (e.g. a portal obsidian frame cell) cools the
+      // endpoint's incident edges on attempt 0, and snapping `from` to a newly-entered
+      // `outMask === 0` dead-end bucket immediately returns `null` even when an active
+      // corridor sits one bucket away. Prefer the nearest standable, connected bucket
+      // within the same bucket search window (never crossing an observed solid wall
+      // for start snaps).
       const selectStandableCorridorEndpoint = (
         point: MinecraftBlockPosition,
         bucketRadius: number,
-        maxFallbackDistance: number
+        maxFallbackDistance: number,
+        requireOutgoing: boolean
       ): MinecraftBlockPosition => {
         const bx = Math.floor(point.x / 2);
         const by = Math.floor(point.y / 2);
         const bz = Math.floor(point.z / 2);
         let nearestAny: ReturnType<typeof corridor.cell> = null;
         let nearestAnyDist = Number.POSITIVE_INFINITY;
-        let nearestStandable: ReturnType<typeof corridor.cell> = null;
-        let nearestStandableDist = Number.POSITIVE_INFINITY;
+        let nearestEligible: ReturnType<typeof corridor.cell> = null;
+        let nearestEligibleDist = Number.POSITIVE_INFINITY;
         for (let dx = -bucketRadius; dx <= bucketRadius; dx += 1) {
           for (let dy = -bucketRadius; dy <= bucketRadius; dy += 1) {
             for (let dz = -bucketRadius; dz <= bucketRadius; dz += 1) {
@@ -4108,18 +4255,30 @@ export function createMinecraftSpatialMemory(
                 nearestAny = cell;
                 nearestAnyDist = dist;
               }
-              if (dist <= maxFallbackDistance && dist < nearestStandableDist && isCorridorCellStandable(cell)) {
-                nearestStandable = cell;
-                nearestStandableDist = dist;
+              if (
+                dist <= maxFallbackDistance &&
+                dist < nearestEligibleDist &&
+                isCorridorEndpointConnected(cell, requireOutgoing) &&
+                isCorridorCellStandable(cell) &&
+                (!requireOutgoing || !isSegmentBodyBlocked(point, cell.anchor))
+              ) {
+                nearestEligible = cell;
+                nearestEligibleDist = dist;
               }
             }
           }
         }
-        if (nearestAny === null || isCorridorCellStandable(nearestAny)) return point;
-        return nearestStandable === null ? point : nearestStandable.anchor;
+        if (
+          nearestAny === null ||
+          (isCorridorEndpointConnected(nearestAny, requireOutgoing) &&
+            isCorridorCellStandable(nearestAny))
+        ) {
+          return point;
+        }
+        return nearestEligible === null ? point : nearestEligible.anchor;
       };
-      const resolvedFrom = selectStandableCorridorEndpoint(fromPoint, 1, 2.5);
-      const resolvedTo = selectStandableCorridorEndpoint(toPoint, 2, Number.POSITIVE_INFINITY);
+      const resolvedFrom = selectStandableCorridorEndpoint(fromPoint, 1, 3.5, true);
+      const resolvedTo = selectStandableCorridorEndpoint(toPoint, 2, Number.POSITIVE_INFINITY, false);
       const isSealedCorridorBlock = (
         fact: ReturnType<typeof readBlocks>["facts"][number]
       ): boolean => {
@@ -4733,6 +4892,56 @@ export function createMinecraftSpatialMemory(
         }
       }
       return anchorSearchResult(results, totalMatched, labelCounts);
+    },
+
+    async readPartitionSummaries(
+      query: MinecraftReadPartitionSummariesQuery,
+      context: SpatialFactsContext
+    ): Promise<MinecraftReadPartitionSummariesResult> {
+      assertContextMatches(query.scope, context);
+      context.signal?.throwIfAborted();
+      if (lifecycle !== "open" || session === null) {
+        return Object.freeze({
+          summaries: Object.freeze([]),
+          truncated: false,
+          totalPartitions: 0,
+          diagnostics: EMPTY_DIAGNOSTICS,
+        });
+      }
+      const active = session;
+      const dim = query.scope.spaceId;
+      if (partitionSummaries.backfillFromSqlite(resolved.databasePath, resolved.backendWorldId) > 0) {
+        partitionSummariesDirty = true;
+      }
+      syncDirtyPartitionSummaries(active, true);
+      context.signal?.throwIfAborted();
+      const maxPartitions = Math.max(
+        1,
+        Math.min(
+          SPATIAL_FACTS_LIMITS.maxPartitionsPerRead,
+          Math.floor(query.maxPartitions ?? SPATIAL_FACTS_LIMITS.maxPartitionsPerRead)
+        )
+      );
+      const projected = partitionSummaries.projectDimension({
+        dim,
+        frameRef: query.scope.frameRef,
+        currentSessionId: sessionId,
+        staleRestoredEvidence: resolved.staleRestoredEvidence,
+        ...(query.center === undefined ? {} : { center: query.center }),
+        maxPartitions,
+      });
+      return Object.freeze({
+        summaries: projected.summaries,
+        truncated: projected.truncated,
+        totalPartitions: projected.totalPartitions,
+        diagnostics: Object.freeze({
+          completeness: projected.truncated ? "partial" : "complete",
+          failedProviderIds: Object.freeze([]),
+          notQueriedProviderIds: Object.freeze([]),
+          truncated: projected.truncated,
+          issues: Object.freeze([]),
+        }),
+      });
     },
 
     async markPlace(

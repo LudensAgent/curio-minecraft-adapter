@@ -6864,13 +6864,44 @@ export function createMinecraftNavigation(
             scheduleRemaining(state) > 0
           ) {
             state.relayAttempted = true;
-            const corridorPlan = await prepareAndResolveCorridorRelayPlan(
+            let corridorPlan = await prepareAndResolveCorridorRelayPlan(
               state,
               feet,
               intent.target.position,
               intent.arrival.allowFrontier === true,
               signal
             );
+            if (
+              corridorPlan === null &&
+              typeof spatial.queryNearestCorridor === "function" &&
+              distance3d(feet, intent.target.position) > 8 &&
+              exhaustedSearchField(state.limits, state.used) === null &&
+              scheduleRemaining(state) > 0
+            ) {
+              const nearest = spatial.queryNearestCorridor({
+                dim: corridorRelayDimension(state),
+                target: feet,
+                maxRadius: 8,
+              });
+              if (nearest !== null && distance3d(feet, nearest.nearestPoint) > 2) {
+                const entry = nearest.nearestPoint;
+                const entryPlan = await prepareAndResolveCorridorRelayPlan(
+                  state,
+                  entry,
+                  intent.target.position,
+                  intent.arrival.allowFrontier === true,
+                  signal
+                );
+                if (entryPlan !== null) {
+                  const firstWp = entryPlan.waypoints[0];
+                  const waypoints =
+                    firstWp !== undefined && distance3d(entry, firstWp) <= 1.5
+                      ? entryPlan.waypoints
+                      : [entry, ...entryPlan.waypoints];
+                  corridorPlan = { ...entryPlan, waypoints };
+                }
+              }
+            }
             if (corridorPlan !== null) {
               applyCorridorRelayPlan(state, corridorPlan);
               state.lastSearch = null;

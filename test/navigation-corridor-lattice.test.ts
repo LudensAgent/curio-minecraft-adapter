@@ -3046,4 +3046,163 @@ test("corridor relay tool refusal preserves exact refusal without cooling corrid
       assert.match(result.diagnostics.join("\n"), /preferred measured corridor over unverified INSUFFICIENT_EVIDENCE partial prefix/);
     });
   }
+
+  await t.test("corridor start/end snapping escapes outMask=0 dead-end buckets without crossing solid walls", async (t) => {
+    const cases = [
+      {
+        name: "from on outMask=0 dead-end bucket escapes to adjacent connected bucket",
+        wallBetweenDeadEndAndCorridor: false,
+        from: point(90, 78, 60),
+        to: point(90, 72, 54),
+        expectResolved: true,
+        expectEnd: point(90, 72, 54),
+      },
+      {
+        name: "from on outMask=0 dead-end bucket refuses to snap through an observed solid wall",
+        wallBetweenDeadEndAndCorridor: true,
+        from: point(90, 78, 60),
+        to: point(90, 72, 54),
+        expectResolved: false,
+        expectEnd: null,
+      },
+      {
+        name: "to on outMask=0 bucket that still has an incoming edge remains valid",
+        wallBetweenDeadEndAndCorridor: false,
+        from: point(90, 78, 58),
+        to: point(90, 72, 54),
+        expectResolved: true,
+        expectEnd: point(90, 72, 54),
+      },
+      {
+        name: "to on completely isolated outMask=0 bucket falls back to nearest connected standable bucket",
+        wallBetweenDeadEndAndCorridor: false,
+        from: point(90, 78, 58),
+        to: point(90, 72, 52),
+        seedIsolatedGoal: point(90, 72, 52),
+        expectResolved: true,
+        expectEnd: point(90, 72, 54),
+      },
+    ] as const;
+
+    for (const row of cases) {
+      await t.test(row.name, async (t) => {
+        const harness = await createNavigationHarness();
+        t.after(() => harness.dispose());
+        // Seed a measured descending staircase from (90,78,58) down to (90,72,54).
+        const stairs = [
+          point(90, 78, 58),
+          point(90, 77, 57),
+          point(90, 76, 56),
+          point(90, 74, 55),
+          point(90, 72, 54),
+        ];
+        seedCorridor(harness.memory, stairs, "stairs");
+        // Simulate landing in a freshly-entered dead-end bucket (90,78,60) with outMask=0
+        // (isolated continuity gap after the staircase walk).
+        harness.memory.recordCorridorTransition({
+          dim: NAVIGATION_DIM,
+          position: point(90, 78, 60),
+          observedAt: NAVIGATION_NOW + 30_000,
+          operationId: "dead-end-step",
+        });
+        if ("seedIsolatedGoal" in row && row.seedIsolatedGoal !== undefined) {
+          harness.memory.recordCorridorTransition({
+            dim: NAVIGATION_DIM,
+            position: row.seedIsolatedGoal,
+            observedAt: NAVIGATION_NOW + 60_000,
+            operationId: "isolated-goal",
+          });
+        }
+        if (row.wallBetweenDeadEndAndCorridor) {
+          await harness.memory.ingestSnapshot(
+            snapshotOf(
+              [
+                blockObservation(point(90, 78, 59), "stone"),
+                blockObservation(point(90, 79, 59), "stone"),
+              ],
+              { dimension: NAVIGATION_DIM }
+            )
+          );
+        }
+
+        const plan = harness.memory.resolveCorridorRelays({
+          dim: NAVIGATION_DIM,
+          from: row.from,
+          to: row.to,
+          allowFluid: false,
+        });
+        if (!row.expectResolved) {
+          assert.equal(plan, null, `${row.name}: expected null plan across solid wall`);
+        } else {
+          assert.ok(plan !== null && plan.waypoints.length >= 2, `${row.name}: expected non-null corridor plan`);
+          const last = plan.waypoints[plan.waypoints.length - 1]!;
+          assert.deepEqual(last, row.expectEnd, `${row.name}: unexpected corridor destination`);
+        }
+      });
+    }
+  });
+
+  await t.test("reactive corridor fallback bridges to a nearby measured corridor within 8m after direct search_budget", async (t) => {
+    // Start 5m south of the measured shaft entry so initial ±1 bucket snap from feet misses.
+    const start = point(0, 72, 5);
+    const entry = point(0, 72, 0);
+    const target = point(0, 48, -24);
+    const shaft: MinecraftNavigationVec3[] = [];
+    for (let step = 0; step <= 24; step += 1) {
+      shaft.push(point(0, 72 - step, -step));
+    }
+    const body = createFakeBody({ position: start, solid: (_x, y) => y <= 71 });
+    let sawBridgeRelay = false;
+    const { harness, navigation } = await createCorridorNavigation(t, {
+      body,
+      search(request) {
+        if (
+          Math.abs(request.target.x - target.x) < 1 &&
+          Math.abs(request.target.y - target.y) < 1 &&
+          Math.abs(request.target.z - target.z) < 1 &&
+          !sawBridgeRelay
+        ) {
+          return resultFor(request, {
+            status: "BUDGET_EXHAUSTED",
+            budget: "time",
+            transitions: [],
+            points: [request.body.feet],
+            reason: "direct search timed out off-corridor",
+          });
+        }
+        if (request.target.y >= 60) sawBridgeRelay = true;
+        return resultFor(request, {
+          status: "FOUND",
+          transitions: stepRoute(request.body.feet, request.target),
+          points: [request.body.feet, request.target],
+        });
+      },
+    });
+    seedCorridor(harness.memory, shaft, "nearby-shaft");
+    assert.equal(
+      harness.memory.resolveCorridorRelays({ dim: NAVIGATION_DIM, from: start, to: target, allowFluid: false }),
+      null,
+      "precondition: direct start snap from 5m off-corridor must return null"
+    );
+    assert.notEqual(
+      harness.memory.resolveCorridorRelays({ dim: NAVIGATION_DIM, from: entry, to: target, allowFluid: false }),
+      null,
+      "precondition: corridor from entry must exist"
+    );
+
+    const result = await navigation.travelTo({
+      delegationId: "reactive-nearby-corridor-bridge",
+      target: { kind: "feet", position: target },
+      arrival: { kind: "near", radius: 2 },
+      allowedModes: ["walk", "step", "drop"],
+      budget: { maxSearchRuns: 12, maxSegments: 6 },
+    });
+
+    assert.equal(sawBridgeRelay, true, `expected reactive fallback to bridge onto nearby corridor; diag=${JSON.stringify(result.diagnostics)}`);
+    assert.match(
+      result.diagnostics.join("\n"),
+      /corridor relay fallback after BUDGET_EXHAUSTED/,
+      `expected reactive corridor fallback diagnostic; diag=${JSON.stringify(result.diagnostics)}`
+    );
+  });
 });
