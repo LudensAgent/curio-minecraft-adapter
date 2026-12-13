@@ -1918,3 +1918,34 @@ test("nether portal geometry and unplaceable fire blocks are validated accuratel
     );
   }
 });
+
+test("farm validation messages identify fluid below crops and concrete conflicting phase IDs", () => {
+  const waterCropIssues = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!({
+    title: "9x9 farm with wheat over center water",
+    cells: [
+      { x: 0, y: 80, z: 0, expect: "water" },
+      { x: 0, y: 81, z: 0, expect: "wheat" },
+      { x: 1, y: 80, z: 0, expect: "farmland" },
+      { x: 1, y: 81, z: 0, expect: "wheat" },
+    ],
+    phases: [
+      {
+        phaseId: "p_farm",
+        title: "Combined water and farmland",
+        cells: [
+          { x: 0, y: 80, z: 0 },
+          { x: 1, y: 80, z: 0 },
+          { x: 0, y: 81, z: 0 },
+          { x: 1, y: 81, z: 0 },
+        ],
+      },
+    ],
+  });
+  const cropErr = waterCropIssues.find((i) => i.code === "crop_missing_farmland");
+  assert.ok(cropErr, "expected crop_missing_farmland");
+  assert.match(cropErr.message, /planned as "water"; override \(0,81,0\) to "empty" in cells\[\] after the crop region/);
+
+  const phaseErrs = waterCropIssues.filter((i) => i.code === "farm_phase_order");
+  assert.ok(phaseErrs.some((i) => i.message.includes('share phase "p_farm"') && i.message.includes("irrigation water")));
+  assert.ok(phaseErrs.some((i) => i.message.includes('share phase "p_farm"') && i.message.includes('"wheat"')));
+});

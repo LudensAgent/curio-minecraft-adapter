@@ -1101,10 +1101,19 @@ function validateMinecraftBlueprintDesign(input: {
         ? belowPlanned.expect === "farmland"
         : belowObserved?.status === "observed" && belowObserved.actual === "farmland";
     if (!hasFarmland) {
+      const belowDetail =
+        belowPlanned !== undefined
+          ? `, but (${cell.x},${cell.y - 1},${cell.z}) is planned as "${belowPlanned.expect}"` +
+            (FLUID_BLOCKS.has(belowPlanned.expect)
+              ? `; override (${cell.x},${cell.y},${cell.z}) to "empty" in cells[] after the crop region`
+              : "")
+          : belowObserved?.status === "observed" && belowObserved.actual !== null
+            ? `, but (${cell.x},${cell.y - 1},${cell.z}) is observed as "${belowObserved.actual}"`
+            : "";
       issues.push({
         code: "crop_missing_farmland",
         severity: "error",
-        message: `crop "${cell.expect}" at (${cell.x},${cell.y},${cell.z}) requires farmland directly below at (${cell.x},${cell.y - 1},${cell.z}).`,
+        message: `crop "${cell.expect}" at (${cell.x},${cell.y},${cell.z}) requires farmland directly below at (${cell.x},${cell.y - 1},${cell.z})${belowDetail}.`,
         cell: { x: cell.x, y: cell.y, z: cell.z },
       });
     }
@@ -1264,11 +1273,20 @@ function validateMinecraftBlueprintDesign(input: {
     });
     if (prematureFarmland) {
       const { x, y, z } = prematureFarmland;
+      const fPhase = phaseByKey.get(keyOf(x, y, z));
+      const hydratingWater = plannedWater.find((water) => hydrates(water, prematureFarmland));
+      const wPhase = hydratingWater ? phaseByKey.get(keyOf(hydratingWater.x, hydratingWater.y, hydratingWater.z)) : undefined;
+      const phaseHint =
+        fPhase !== undefined && wPhase !== undefined
+          ? fPhase === wPhase
+            ? ` Currently both farmland and irrigation water share phase "${fPhase}"; split them into separate phases and list the water phase in the tilling phase's dependsOn.`
+            : ` Irrigation water is in phase "${wPhase}" and farmland is in phase "${fPhase}"; list "${wPhase}" in "${fPhase}" dependsOn (with "${wPhase}" ordered earlier).`
+          : "";
       issues.push({
         code: "farm_phase_order",
         severity: "error",
         cell: { x, y, z },
-        message: `Farmland at (${x},${y},${z}) needs water when tilling starts. Place its irrigation water in an earlier phase and list that water phase in the tilling phase's dependsOn.`,
+        message: `Farmland at (${x},${y},${z}) needs water when tilling starts. Place its irrigation water in an earlier phase and list that water phase in the tilling phase's dependsOn.${phaseHint}`,
       });
     }
     const prematureCrop = cropCells.find(({ x, y, z }) => {
@@ -1280,11 +1298,19 @@ function validateMinecraftBlueprintDesign(input: {
     });
     if (prematureCrop !== undefined) {
       const { x, y, z, expect } = prematureCrop;
+      const fPhase = phaseByKey.get(keyOf(x, y - 1, z));
+      const cPhase = phaseByKey.get(keyOf(x, y, z));
+      const phaseHint =
+        fPhase !== undefined && cPhase !== undefined
+          ? fPhase === cPhase
+            ? ` Currently both farmland and "${expect}" share phase "${fPhase}"; split planting into a separate later phase depending on "${fPhase}".`
+            : ` Farmland is in phase "${fPhase}" and "${expect}" is in phase "${cPhase}"; list "${fPhase}" in "${cPhase}" dependsOn (with "${fPhase}" ordered earlier).`
+          : "";
       issues.push({
         code: "farm_phase_order",
         severity: "error",
         cell: { x, y, z },
-        message: `Plant "${expect}" at (${x},${y},${z}) in a later phase and use dependsOn to require the farmland tilling phase below it.`,
+        message: `Plant "${expect}" at (${x},${y},${z}) in a later phase and use dependsOn to require the farmland tilling phase below it.${phaseHint}`,
       });
     }
   }

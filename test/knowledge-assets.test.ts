@@ -254,6 +254,23 @@ test("Java 1.20.1 knowledge documents wool/bed re-dyeing and white_dye crafting 
       ] as const,
     },
     {
+      assetId: "crop-farming",
+      sectionId: "planting",
+      aliases: ["耕地", "灌溉", "农田"],
+      facts: [
+        ["single water source hydrates up to 80 farmland cells in 9x9 area", /`9×9`[\s\S]*`80` 格/],
+      ] as const,
+    },
+    {
+      assetId: "crop-farming",
+      sectionId: "harvest",
+      aliases: ["收获", "小麦", "成熟"],
+      facts: [
+        ["immature wheat/beetroots drop only 1 seed and 0 crop", /未成熟小麦与甜菜只掉落 `1` 颗对应种子且 `0` 成品/],
+        ["mature wheat drops 1 wheat and 0-3 seeds with 80-cell vs 14-cell bread math", /成熟小麦（`age=7`）掉落 `1` 个小麦[\s\S]*`80` 格整轮约产 `26` 个面包/],
+      ] as const,
+    },
+    {
       assetId: "beds-and-sleep",
       sectionId: "sleep-conditions",
       aliases: ["染料", "染色", "白色染料", "white_dye", "dye", "bone_meal"],
