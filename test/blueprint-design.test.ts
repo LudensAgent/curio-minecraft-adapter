@@ -1948,4 +1948,178 @@ test("farm validation messages identify fluid below crops and concrete conflicti
   const phaseErrs = waterCropIssues.filter((i) => i.code === "farm_phase_order");
   assert.ok(phaseErrs.some((i) => i.message.includes('share phase "p_farm"') && i.message.includes("irrigation water")));
   assert.ok(phaseErrs.some((i) => i.message.includes('share phase "p_farm"') && i.message.includes('"wheat"')));
+
+  const { designPrompt } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
+  assert.match(designPrompt, /Preserve observed natural solid soil.*subgrade.*rather than excavating intact natural ground.*cobblestone.*sub-floor/i);
+  assert.match(designPrompt, /Separate ground-level clearing, pit backfill, and foundation phases from raised perimeter edging, walls, or upper layers via `dependsOn`/i);
+});
+
+test("reportFootingPits lists all missing in-bounds pit coordinates up to cap with overflow count", () => {
+  const cells = Array.from({ length: 26 }, (_, i) => ({ x: i, y: 70, z: 0, expect: "farmland" }));
+  const observedCells = [
+    ...Array.from({ length: 26 }, (_, i) => survey({ x: i, y: 69, z: 0 }, "air")),
+    { x: 0, y: 70, z: 1, status: "observed", actual: "water", empty: false },
+  ];
+  const issues = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!({
+    title: "Wide farm over pits",
+    cells,
+    observedCells,
+    siteBounds: { min: { x: 0, y: 68, z: 0 }, max: { x: 25, y: 72, z: 2 } },
+  });
+  const pitIssue = issues.find((issue) => issue.code === "unfilled_terrain_pit");
+  assert.ok(pitIssue, "expected unfilled_terrain_pit");
+  assert.deepEqual(pitIssue.cell, { x: 0, y: 69, z: 0 });
+  assert.match(pitIssue.message, /^26 farm or door sill cell\(s\) need solid footing/);
+  for (let i = 0; i < 24; i += 1) {
+    assert.ok(pitIssue.message.includes(`(${i},69,0)`), `expected (${i},69,0) listed`);
+  }
+  assert.ok(!pitIssue.message.includes("(24,69,0)"), "25th coord is capped");
+  assert.match(pitIssue.message, /\(\+2 more\)/);
+});
+
+test("normalizeDesign deterministically backfills unplanned in-bounds terrain pits without violating boundaries", () => {
+  const normalize = MINECRAFT_BLUEPRINT_DESIGN_SPEC.normalizeDesign!;
+  const validate = MINECRAFT_BLUEPRINT_DESIGN_SPEC.validateDesign!;
+
+  const cases = [
+    {
+      label: "multi-depth farm, foundation, interior walking, and vantage pits backfill into p1_clear_level",
+      siteBounds: { min: { x: 0, y: 66, z: 0 }, max: { x: 3, y: 72, z: 2 } },
+      cells: [
+        { x: 0, y: 70, z: 0, expect: "cobblestone" },
+        { x: 1, y: 70, z: 0, expect: "cobblestone" },
+        { x: 2, y: 70, z: 0, expect: "empty" },
+        { x: 3, y: 70, z: 0, expect: "farmland" },
+        { x: 3, y: 70, z: 1, expect: "water" },
+      ],
+      route: {
+        phases: [
+          { phaseId: "p1_clear_level", title: "Clear", cells: [{ x: 2, y: 70, z: 0 }], suggestedVantage: { x: 0, y: 71, z: 1 } },
+          { phaseId: "p2_build", title: "Build", dependsOn: ["p1_clear_level"], cells: [{ x: 0, y: 70, z: 0 }, { x: 1, y: 70, z: 0 }, { x: 3, y: 70, z: 1 }] },
+          { phaseId: "p3_till", title: "Till", dependsOn: ["p2_build"], cells: [{ x: 3, y: 70, z: 0 }] },
+        ],
+      },
+      observedCells: [
+        survey({ x: 0, y: 69, z: 0 }, "stone"),
+        // 2-deep pit under foundation (1,70,0)
+        survey({ x: 1, y: 69, z: 0 }, "air"),
+        survey({ x: 1, y: 68, z: 0 }, "air"),
+        survey({ x: 1, y: 67, z: 0 }, "stone"),
+        // 1-deep water pit under ground-floor walking (2,70,0)
+        survey({ x: 2, y: 69, z: 0 }, "water"),
+        survey({ x: 2, y: 68, z: 0 }, "stone"),
+        // 1-deep pit under farmland (3,70,0) and water (3,70,1)
+        survey({ x: 3, y: 69, z: 0 }, "air"),
+        survey({ x: 3, y: 68, z: 0 }, "dirt"),
+        survey({ x: 3, y: 69, z: 1 }, "air"),
+        survey({ x: 3, y: 68, z: 1 }, "dirt"),
+        // 1-deep pit under suggestedVantage (0,71,1) -> footing (0,70,1)
+        survey({ x: 0, y: 70, z: 1 }, "air"),
+        survey({ x: 0, y: 69, z: 1 }, "dirt"),
+      ],
+      expectedAddedCoords: [
+        [1, 68, 0],
+        [1, 69, 0],
+        [2, 69, 0],
+        [3, 69, 0],
+        [3, 69, 1],
+        [0, 70, 1],
+      ],
+      expectedPitCodesAfterValidate: [] as string[],
+    },
+    {
+      label: "explicitly planned empty under farmland is never overwritten",
+      siteBounds: { min: { x: 0, y: 68, z: 0 }, max: { x: 2, y: 72, z: 0 } },
+      cells: [
+        { x: 0, y: 69, z: 0, expect: "empty" },
+        { x: 0, y: 70, z: 0, expect: "farmland" },
+        { x: 1, y: 70, z: 0, expect: "water" },
+      ],
+      route: {
+        phases: [
+          { phaseId: "p1_water", title: "Water", cells: [{ x: 0, y: 69, z: 0 }, { x: 1, y: 70, z: 0 }] },
+          { phaseId: "p2_till", title: "Till", dependsOn: ["p1_water"], cells: [{ x: 0, y: 70, z: 0 }] },
+        ],
+      },
+      observedCells: [
+        survey({ x: 0, y: 69, z: 0 }, "air"),
+        survey({ x: 0, y: 68, z: 0 }, "stone"),
+        survey({ x: 1, y: 69, z: 0 }, "stone"),
+      ],
+      expectedAddedCoords: [],
+      expectedPitCodesAfterValidate: ["unfilled_terrain_pit"],
+    },
+    {
+      label: "cavity extending below siteBounds.min.y preserves sub_bounds_cavity warning without floating fill",
+      siteBounds: { min: { x: 0, y: 69, z: 0 }, max: { x: 1, y: 72, z: 0 } },
+      cells: [
+        { x: 0, y: 70, z: 0, expect: "cobblestone" },
+        { x: 1, y: 70, z: 0, expect: "cobblestone" },
+      ],
+      route: {
+        phases: [{ phaseId: "p1", title: "Walls", cells: [{ x: 0, y: 70, z: 0 }, { x: 1, y: 70, z: 0 }] }],
+      },
+      observedCells: [
+        survey({ x: 0, y: 69, z: 0 }, "stone"),
+        survey({ x: 1, y: 69, z: 0 }, "air"),
+        survey({ x: 1, y: 68, z: 0 }, "air"),
+      ],
+      expectedAddedCoords: [],
+      expectedPitCodesAfterValidate: ["sub_bounds_cavity"],
+    },
+    {
+      label: "unbounded pit deeper than 16 blocks with no solid bottom is not fabricated",
+      siteBounds: undefined,
+      cells: [
+        { x: 0, y: 70, z: 0, expect: "cobblestone" },
+        { x: 1, y: 70, z: 0, expect: "cobblestone" },
+      ],
+      route: {
+        phases: [{ phaseId: "p1", title: "Walls", cells: [{ x: 0, y: 70, z: 0 }, { x: 1, y: 70, z: 0 }] }],
+      },
+      observedCells: [
+        survey({ x: 0, y: 69, z: 0 }, "stone"),
+        ...Array.from({ length: 18 }, (_, depth) => survey({ x: 1, y: 69 - depth, z: 0 }, "air")),
+      ],
+      expectedAddedCoords: [],
+      expectedPitCodesAfterValidate: ["unfilled_terrain_pit"],
+    },
+  ];
+
+  for (const row of cases) {
+    const normalized = normalize({
+      title: row.label,
+      cells: row.cells,
+      route: row.route,
+      observedCells: row.observedCells,
+      ...(row.siteBounds === undefined ? {} : { siteBounds: row.siteBounds }),
+    });
+    const added = normalized.cells.filter((cell) => cell.role === "subgrade");
+    assert.deepEqual(
+      added.map(({ x, y, z }) => [x, y, z]),
+      row.expectedAddedCoords,
+      row.label,
+    );
+    assert.ok(added.every((cell) => cell.expect === "dirt"), row.label);
+    if (row.expectedAddedCoords.length > 0) {
+      const targetPhase = normalized.route.phases[0]!;
+      for (const [x, y, z] of row.expectedAddedCoords) {
+        assert.ok(
+          targetPhase.cells.some((c) => c.x === x && c.y === y && c.z === z),
+          `${row.label}: expected (${x},${y},${z}) in ${targetPhase.phaseId}`,
+        );
+      }
+    }
+    const issues = validate({
+      title: row.label,
+      cells: normalized.cells,
+      phases: normalized.route.phases,
+      observedCells: row.observedCells,
+      ...(row.siteBounds === undefined ? {} : { siteBounds: row.siteBounds }),
+    });
+    const pitCodes = issues
+      .filter((issue) => issue.code === "unfilled_terrain_pit" || issue.code === "sub_bounds_cavity")
+      .map((issue) => issue.code);
+    assert.deepEqual(pitCodes, row.expectedPitCodesAfterValidate, row.label);
+  }
 });

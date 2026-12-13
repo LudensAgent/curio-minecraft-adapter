@@ -28,6 +28,15 @@ interface SpatialConstructionPhase {
   readonly cells: readonly SpatialCellCoord[];
   readonly suggestedVantage?: SpatialCellCoord;
   readonly dependsOn?: readonly string[];
+  readonly goal?: string;
+  readonly note?: string;
+}
+
+export interface SpatialConstructionRoute {
+  readonly phases: readonly SpatialConstructionPhase[];
+  readonly prerequisites?: readonly string[];
+  readonly warnings?: readonly string[];
+  readonly designedBy?: string;
 }
 
 export interface BlueprintDesignValidationIssue {
@@ -72,6 +81,16 @@ export interface BlueprintDesignDomainSpec {
   readonly equivalentMaterialGroups?: readonly BlueprintEquivalentMaterialGroup[];
   readonly subgradeMaterialGroup?: BlueprintEquivalentMaterialGroup;
   readonly cultivationRules?: BlueprintCultivationRules;
+  readonly normalizeDesign?: (input: {
+    readonly title: string;
+    readonly cells: readonly SpatialBlueprintCell[];
+    readonly route: SpatialConstructionRoute;
+    readonly observedCells?: readonly SpatialBlueprintObservedCell[];
+    readonly siteBounds?: SpatialBlueprintBounds;
+  }) => {
+    readonly cells: readonly SpatialBlueprintCell[];
+    readonly route: SpatialConstructionRoute;
+  };
   readonly validateDesign?: (input: {
     readonly title: string;
     readonly cells: readonly SpatialBlueprintCell[];
@@ -948,6 +967,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - A single central `water` source cell at (cx, y, cz) irrigates up to a 9x9 farmland area around it; larger farms or buildings (up to 16x16x16 / 16,384 cells) are fully supported via compact box `regions[]` + point `cells[]` overrides and optional block `properties` (e.g. `facing`, `half`, `axis`, `waterlogged`).",
   "   - Include solid containment around any placed `water` (and a solid block below `water` and `farmland` so water never spills out or floats over a pit).",
   "   - On flat ground, excavate recessed `water` basin cells at ground y. Preserve or build a solid floor at y-1 and solid containment on all four horizontal sides before pouring. Existing solid `dirt` and `grass_block` can contain the water.",
+  "   - Preserve observed natural solid soil (`dirt`, `grass_block`, `stone`, etc.) beneath open farms and level plots: align `farmland`/`water` with the dominant observed surface layer and use `\"role\": \"subgrade\"` only to backfill observed pits/cavities, rather than excavating intact natural ground just to replace it with a full-footprint `cobblestone` sub-floor beneath `farmland`.",
   "   - An actor at `feet.y` of 65.0 on full-block ground stands on the surface block at `y = Math.floor(feet.y) - 1` (64). When a request gives a standing y, use the observed solid surface layer for recessed `water` and tilled `farmland` (y = 64, below the air layer at y = 65).",
   "   - Use a hoe to convert `dirt` or `grass_block` to `farmland` in place. For these conversions, never clear farmland targets to \"empty\" first.",
   "   - Every `farmland` cell MUST have \"empty\" or a crop (`wheat`, `carrots`, `potatoes`, `beetroots`, `melon_stem`, `pumpkin_stem`) directly above it at y+1; a solid block directly above farmland turns it back to dirt.",
@@ -971,6 +991,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - Above each planned stair or ramp tread at block y, reserve `expect: \"empty\"` at y+1 and y+2, plus y+3 above the lower full block on a Δy=+1 step-up. `blueprint__plan` flags pillar and rubble obstructions in these cells as `misplaced` for clearing.",
   "4. Resumable construction and placement access (`route.phases`)",
   "   - Assign every cell in `cells[]` to a phase. Order the chosen building components bottom-up from clearing, leveling and foundation through lower walls, upper walls, roof and interior fixtures. Each solid needs a face-connected path to existing terrain or earlier construction.",
+  "   - Separate ground-level clearing, pit backfill, and foundation phases from raised perimeter edging, walls, or upper layers via `dependsOn` (do not bundle multi-layer site clearing, subgrade backfill, foundation, and raised perimeter edging/walls into one phase, or early upper perimeter blocks can occlude unfinished lower ground).",
   "   - For planned farm irrigation, excavate and contain the basin before pouring `water` in the water phase. Set `dependsOn` for the later tilling phase to include the water phase, and set `dependsOn` for the later planting phase to include the tilling phase. Never combine planned `water` with the `farmland` it irrigates, or planned `farmland` with its crops, in the same phase.",
   "   - Roof overhangs and lintels placed early can hide lower wall supports (`support_face_not_visible`). From a fixed vantage, near floor cells can hide far supports. Place the far floor cells first when they share a sightline.",
   "   - Set `suggestedVantage` to a reachable adjacent standing position outside the phase cells. On a surface with its top at feet.y, `eye.y = feet.y + 1.62`. Allow ~3.5-4.2 blocks of working placement reach from the eye to a visible face (survival limit ~4.5 blocks).",
@@ -985,6 +1006,250 @@ export const MINECRAFT_BLUEPRINT_DESIGN_PROMPT = [
   "   - Entries, zones & variants: install `*_door` when wood is available (1-block-per-step entry stairs if raised, 1x2 clear thresholds), group interiors into functional zones matching `intent` with warm lighting (`lantern`/`wall_torch`), and add light exterior grounding in spare margin. You may use low-cost craftable architectural variants from available wood/stone/sand families (`*_stairs`, `*_slab`, `*_fence`, `*_trapdoor`, `*_door`, `*_wall`, `stone_bricks`, `cut_sandstone`, `glass_pane`, `barrel`, `chest`, `lantern`) and list uncrafted items in `route.prerequisites`. Dyed textiles (`*_bed`, `*_carpet`, `*_wool`, `*_banner`, `*_shulker_box`) ALWAYS use a dye color prefix (`white_carpet`, `red_bed`—NEVER a wood species), only when wool or textiles fit `intent`. Keep masses in `regions[]` and focal accents in ~15-45 `cells[]`.",
   "   - Material budget fit: for compact functional shelters, portal huts, and utility enclosures, prioritize the abundant bulk materials reported in `availableMaterials` (e.g. `cobblestone` / `cobbled_deepslate` when wood is scarce) and keep wall/roof bulk within or close to `availableMaterials` rather than specifying large uncarried wood shells.",
 ].join("\n");
+
+const SUBGRADE_PLACE_WITH = "dirt";
+const MAX_AUTO_BACKFILL_DEPTH = 16;
+const MAX_REPORTED_PIT_COORDS = 24;
+
+function computeFootprintAndGroundCourse(
+  plannedByKey: ReadonlyMap<string, SpatialBlueprintCell>,
+  observedByKey: ReadonlyMap<string, SpatialBlueprintObservedCell>,
+) {
+  // Use the most common natural footing height, favoring the higher course in a tie.
+  const footingCounts = new Map<number, number>();
+  let groundCourseY = -Infinity;
+  let bestCount = 0;
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (const cell of plannedByKey.values()) {
+    const { x, y, z } = cell;
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+    if (NON_SUPPORTING_BLOCKS.has(cell.expect)) continue;
+    const belowKey = keyOf(x, y - 1, z);
+    if (!plannedByKey.has(belowKey) && observedSolid(observedByKey.get(belowKey))) {
+      const count = (footingCounts.get(y) ?? 0) + 1;
+      footingCounts.set(y, count);
+      if (count > bestCount || (count === bestCount && y > groundCourseY)) {
+        groundCourseY = y;
+        bestCount = count;
+      }
+    }
+  }
+  const distanceFromFootprint = (x: number, z: number) =>
+    Math.max(0, minX - x, x - maxX, minZ - z, z - maxZ);
+  return { groundCourseY, bestCount, distanceFromFootprint };
+}
+
+function findSubBoundsCavity(
+  x: number,
+  startY: number,
+  z: number,
+  siteMinY: number,
+  plannedByKey: ReadonlyMap<string, SpatialBlueprintCell>,
+  observedByKey: ReadonlyMap<string, SpatialBlueprintObservedCell>,
+  nonSupporting: ReadonlySet<string> = NON_SUPPORTING_BLOCKS,
+): SpatialCellCoord | undefined {
+  if (!Number.isFinite(siteMinY) || startY < siteMinY) return undefined;
+  for (let y = startY; y >= siteMinY; y -= 1) {
+    const key = keyOf(x, y, z);
+    if (plannedByKey.has(key) || !observedGap(observedByKey.get(key), nonSupporting)) return undefined;
+  }
+  const belowSiteKey = keyOf(x, siteMinY - 1, z);
+  return !plannedByKey.has(belowSiteKey) && observedGap(observedByKey.get(belowSiteKey), nonSupporting)
+    ? { x, y: siteMinY - 1, z }
+    : undefined;
+}
+
+/**
+ * Deterministically backfills unplanned observed terrain pits beneath planned
+ * footings, thresholds, farm/water cells, ground-floor walking surfaces, and
+ * phase `suggestedVantage` stances within `siteBounds`, inserting them as
+ * `role: "subgrade"` cells into the earliest clearing/root phase before
+ * static validation runs. Never overwrites explicit planned cells, never writes
+ * outside `siteBounds`, and never fabricates floating fill over cavities that
+ * extend below `siteBounds.min.y`.
+ */
+export function normalizeMinecraftBlueprintDesign(input: {
+  readonly title: string;
+  readonly cells: readonly SpatialBlueprintCell[];
+  readonly route: SpatialConstructionRoute;
+  readonly observedCells?: readonly SpatialBlueprintObservedCell[];
+  readonly siteBounds?: SpatialBlueprintBounds;
+}): {
+  readonly cells: readonly SpatialBlueprintCell[];
+  readonly route: SpatialConstructionRoute;
+} {
+  if (!input.observedCells?.length || input.cells.length === 0) {
+    return { cells: input.cells, route: input.route };
+  }
+  const plannedByKey = new Map<string, SpatialBlueprintCell>();
+  for (const cell of input.cells) {
+    plannedByKey.set(keyOf(cell.x, cell.y, cell.z), cell);
+  }
+  const plannedSolidAt = (key: string) => {
+    const cell = plannedByKey.get(key);
+    return cell !== undefined && !NON_SUPPORTING_BLOCKS.has(cell.expect);
+  };
+  const observedByKey = new Map<string, SpatialBlueprintObservedCell>();
+  for (const obs of input.observedCells) {
+    observedByKey.set(keyOf(obs.x, obs.y, obs.z), obs);
+  }
+  const siteBounds = input.siteBounds;
+  const siteMinY = siteBounds?.min.y ?? -Infinity;
+  const inSiteBounds = ({ x, y, z }: SpatialCellCoord): boolean => {
+    if (siteBounds === undefined) return true;
+    const { min, max } = siteBounds;
+    return x >= min.x && x <= max.x && y >= min.y && y <= max.y && z >= min.z && z <= max.z;
+  };
+
+  const backfillByKey = new Map<string, SpatialBlueprintCell>();
+  const backfillColumn = (
+    x: number,
+    startY: number,
+    z: number,
+    gapSet: ReadonlySet<string> = NON_SUPPORTING_BLOCKS,
+  ) => {
+    if (!inSiteBounds({ x, y: startY, z })) return;
+    if (findSubBoundsCavity(x, startY, z, siteMinY, plannedByKey, observedByKey, gapSet) !== undefined) {
+      return;
+    }
+    const pending: SpatialCellCoord[] = [];
+    let y = startY;
+    for (; inSiteBounds({ x, y, z }) && startY - y < MAX_AUTO_BACKFILL_DEPTH; y -= 1) {
+      const key = keyOf(x, y, z);
+      const planned = plannedByKey.get(key);
+      if (planned !== undefined) {
+        if (NON_SUPPORTING_BLOCKS.has(planned.expect)) return;
+        break;
+      }
+      if (backfillByKey.has(key)) break;
+      if (!observedGap(observedByKey.get(key), gapSet)) break;
+      pending.push({ x, y, z });
+    }
+    if (pending.length === 0) return;
+    // Refuse unbounded backfill if no non-gap support was reached within MAX_AUTO_BACKFILL_DEPTH.
+    if (
+      startY - y >= MAX_AUTO_BACKFILL_DEPTH &&
+      inSiteBounds({ x, y, z }) &&
+      !plannedSolidAt(keyOf(x, y, z)) &&
+      observedGap(observedByKey.get(keyOf(x, y, z)), gapSet)
+    ) {
+      return;
+    }
+    for (const coord of pending) {
+      const key = keyOf(coord.x, coord.y, coord.z);
+      backfillByKey.set(key, { ...coord, expect: SUBGRADE_PLACE_WITH, role: "subgrade" });
+    }
+  };
+
+  // 1. Farmland, water, and lower-door sill pits.
+  const lowerDoors: SpatialBlueprintCell[] = [];
+  for (const cell of plannedByKey.values()) {
+    const { x, y, z, expect } = cell;
+    const door = isLowerDoor(cell);
+    if (door) lowerDoors.push(cell);
+    if (expect !== "farmland" && expect !== "water" && !door) continue;
+    const belowKey = keyOf(x, y - 1, z);
+    if (!plannedByKey.has(belowKey) && observedGap(observedByKey.get(belowKey))) {
+      backfillColumn(x, y - 1, z, NON_SUPPORTING_BLOCKS);
+    }
+  }
+
+  // 2. Doorway thresholds inside footprint.
+  const { groundCourseY, bestCount, distanceFromFootprint } = computeFootprintAndGroundCourse(
+    plannedByKey,
+    observedByKey,
+  );
+  for (const { x, y, z, properties } of lowerDoors) {
+    const facing = properties?.facing;
+    const alongX = facing === "east" || facing === "west";
+    if (!alongX && facing !== "north" && facing !== "south") continue;
+    for (const delta of [-1, 1]) {
+      const tx = alongX ? x + delta : x;
+      const tz = alongX ? z : z + delta;
+      if (distanceFromFootprint(tx, tz) !== 0) continue;
+      const belowKey = keyOf(tx, y - 1, tz);
+      if (plannedSolidAt(keyOf(tx, y, tz)) || plannedByKey.has(belowKey)) continue;
+      if (observedGap(observedByKey.get(belowKey), FLUID_BLOCKS)) {
+        backfillColumn(tx, y - 1, tz, FLUID_BLOCKS);
+      }
+    }
+  }
+
+  // 3. Foundation column pits and ground-floor interior walking pits.
+  if (bestCount > 0) {
+    const foundationColumns = new Map<string, { x: number; z: number; minY: number; maxY: number }>();
+    for (const { x, y, z, expect } of plannedByKey.values()) {
+      if (y > groundCourseY || NON_SUPPORTING_BLOCKS.has(expect)) continue;
+      const key = `${x},${z}`;
+      const column = foundationColumns.get(key);
+      if (column) {
+        column.minY = Math.min(column.minY, y);
+        column.maxY = Math.max(column.maxY, y);
+      } else {
+        foundationColumns.set(key, { x, z, minY: y, maxY: y });
+      }
+    }
+    for (const { x, z, minY, maxY } of foundationColumns.values()) {
+      const belowKey = keyOf(x, minY - 1, z);
+      if (!plannedByKey.has(belowKey) && observedGap(observedByKey.get(belowKey))) {
+        backfillColumn(x, minY - 1, z, NON_SUPPORTING_BLOCKS);
+      }
+      for (let y = minY + 1; y < maxY; y += 1) {
+        const key = keyOf(x, y, z);
+        if (!plannedByKey.has(key) && observedGap(observedByKey.get(key))) {
+          backfillColumn(x, y, z, NON_SUPPORTING_BLOCKS);
+        }
+      }
+    }
+    for (const { x, y, z, expect } of plannedByKey.values()) {
+      if (expect !== "empty" || y !== groundCourseY) continue;
+      const belowKey = keyOf(x, y - 1, z);
+      if (!plannedByKey.has(belowKey) && observedGap(observedByKey.get(belowKey), FLUID_BLOCKS)) {
+        backfillColumn(x, y - 1, z, FLUID_BLOCKS);
+      }
+    }
+  }
+
+  // 4. Phase suggestedVantage footing pits inside siteBounds.
+  for (const phase of input.route.phases) {
+    const vantage = phase.suggestedVantage;
+    if (vantage === undefined) continue;
+    const footY = vantage.y - 1;
+    const belowKey = keyOf(vantage.x, footY, vantage.z);
+    if (!plannedByKey.has(belowKey) && observedGap(observedByKey.get(belowKey))) {
+      backfillColumn(vantage.x, footY, vantage.z, NON_SUPPORTING_BLOCKS);
+    }
+  }
+
+  if (backfillByKey.size === 0) {
+    return { cells: input.cells, route: input.route };
+  }
+  const addedCells = [...backfillByKey.values()].sort(
+    (a, b) => a.y - b.y || a.x - b.x || a.z - b.z,
+  );
+  const addedCoords: SpatialCellCoord[] = addedCells.map(({ x, y, z }) => ({ x, y, z }));
+  const cells = [...addedCells, ...input.cells];
+  const phases = input.route.phases;
+  if (phases.length === 0) {
+    return { cells, route: input.route };
+  }
+  const clearPhaseIdx = phases.findIndex((phase) => phase.phaseId === "p1_clear_level");
+  const rootPhaseIdx = clearPhaseIdx >= 0
+    ? clearPhaseIdx
+    : Math.max(0, phases.findIndex((phase) => !(phase.dependsOn?.length)));
+  const updatedPhases = phases.map((phase, index) =>
+    index === rootPhaseIdx
+      ? { ...phase, cells: [...addedCoords, ...phase.cells] }
+      : phase,
+  );
+  return {
+    cells,
+    route: { ...input.route, phases: updatedPhases },
+  };
+}
 
 function validateMinecraftBlueprintDesign(input: {
   readonly title: string;
@@ -1360,14 +1625,23 @@ function validateMinecraftBlueprintDesign(input: {
       reportedPitKeys.add(key);
       return true;
     });
-    const inBounds = unreported.filter(({ y }) => y >= siteMinY);
+    const inBounds = unreported
+      .filter(({ y }) => y >= siteMinY)
+      .sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z);
     const [first] = inBounds;
     if (first) {
+      const listed = inBounds
+        .slice(0, MAX_REPORTED_PIT_COORDS)
+        .map(({ x, y, z }) => `(${x},${y},${z})`)
+        .join(", ");
+      const overflow = inBounds.length > MAX_REPORTED_PIT_COORDS
+        ? ` (+${inBounds.length - MAX_REPORTED_PIT_COORDS} more)`
+        : "";
       issues.push({
         code: "unfilled_terrain_pit",
         severity: "error",
         cell: first,
-        message: `${inBounds.length} ${use} cell(s) need solid footing. Backfill each gap, including (${first.x},${first.y},${first.z}), down to observed solid ground in p1_clear_level.`,
+        message: `${inBounds.length} ${use} cell(s) need solid footing. Backfill each gap (${listed}${overflow}) down to observed solid ground in p1_clear_level.`,
       });
     }
     const firstSubBounds = unreported.find(({ y }) => y < siteMinY);
@@ -1386,29 +1660,10 @@ function validateMinecraftBlueprintDesign(input: {
   }
   reportFootingPits("farm or door sill", sillAndFarmPits);
 
-  // Use the most common natural footing height, favoring the higher course in a tie.
-  const footingCounts = new Map<number, number>();
-  let groundCourseY = -Infinity;
-  let bestCount = 0;
-  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (const cell of plannedByKey.values()) {
-    const { x, y, z } = cell;
-    minX = Math.min(minX, x);
-    maxX = Math.max(maxX, x);
-    minZ = Math.min(minZ, z);
-    maxZ = Math.max(maxZ, z);
-    if (NON_SUPPORTING_BLOCKS.has(cell.expect)) continue;
-    const belowKey = keyOf(x, y - 1, z);
-    if (!plannedByKey.has(belowKey) && observedSolid(observedByKey.get(belowKey))) {
-      const count = (footingCounts.get(y) ?? 0) + 1;
-      footingCounts.set(y, count);
-      if (count > bestCount || (count === bestCount && y > groundCourseY)) {
-        groundCourseY = y;
-        bestCount = count;
-      }
-    }
-  }
-  const distanceFromFootprint = (x: number, z: number) => Math.max(0, minX - x, x - maxX, minZ - z, z - maxZ);
+  const { groundCourseY, bestCount, distanceFromFootprint } = computeFootprintAndGroundCourse(
+    plannedByKey,
+    observedByKey,
+  );
   const thresholdPits: SpatialCellCoord[] = [];
   for (const { x, y, z, properties } of lowerDoors) {
     const facing = properties?.facing;
@@ -1449,22 +1704,13 @@ function validateMinecraftBlueprintDesign(input: {
         foundationColumns.set(key, { x, z, minY: y, maxY: y });
       }
     }
-    const reachesSubBoundsCavity = (x: number, startY: number, z: number): SpatialCellCoord | undefined => {
-      if (!Number.isFinite(siteMinY) || startY < siteMinY) return undefined;
-      for (let y = startY; y >= siteMinY; y -= 1) {
-        const key = keyOf(x, y, z);
-        if (plannedByKey.has(key) || !observedGap(observedByKey.get(key))) return undefined;
-      }
-      const belowSiteKey = keyOf(x, siteMinY - 1, z);
-      return !plannedByKey.has(belowSiteKey) && observedGap(observedByKey.get(belowSiteKey))
-        ? { x, y: siteMinY - 1, z }
-        : undefined;
-    };
     const foundationPits: SpatialCellCoord[] = [];
     for (const { x, z, minY, maxY } of foundationColumns.values()) {
       const belowKey = keyOf(x, minY - 1, z);
       if (!plannedByKey.has(belowKey) && observedGap(observedByKey.get(belowKey))) {
-        foundationPits.push(reachesSubBoundsCavity(x, minY - 1, z) ?? { x, y: minY - 1, z });
+        foundationPits.push(
+          findSubBoundsCavity(x, minY - 1, z, siteMinY, plannedByKey, observedByKey) ?? { x, y: minY - 1, z },
+        );
       }
       for (let y = minY + 1; y < maxY; y += 1) {
         const key = keyOf(x, y, z);
@@ -1680,6 +1926,7 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
       Object.freeze({ crop: "attached_pumpkin_stem" }),
     ]),
   }),
+  normalizeDesign: normalizeMinecraftBlueprintDesign,
   validateDesign: validateMinecraftBlueprintDesign,
   codec: MINECRAFT_BLUEPRINT_CODEC,
 });
