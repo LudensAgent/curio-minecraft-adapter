@@ -633,9 +633,18 @@ test("block.gather can target only mature crops", async (t) => {
         assert.equal(result.stopReason, "no_observed_target");
         assert.equal(
           result.summary,
-          "no mature wheat within 3 blocks (2 immature wheat block(s) observed within radius, max age 3/7, skipped by matureOnly=true)"
+          "no mature wheat within 3 blocks (2 immature wheat block(s) observed within radius, max age 3/7, skipped by matureOnly=true; immature wheat (age < 7) drops only wheat_seeds and 0 wheat when broken)"
         );
         assert.doesNotMatch(result.summary, /direct line of sight|clear occlusion/);
+      }
+      if (scenario.name === "wheat" && scenario.matureOnly === false) {
+        assert.match(
+          result.summary,
+          /1 of 1 mined wheat was immature \(age < 7\); immature wheat \(age < 7\) drops only wheat_seeds and 0 wheat when broken/
+        );
+        assert.ok(result.diagnostics.some((d) => /1 of 1 mined wheat was immature/.test(d)));
+      } else if (scenario.name === "wheat" && scenario.mined.length > 0) {
+        assert.doesNotMatch(result.summary, /was immature|were immature/);
       }
     });
   }

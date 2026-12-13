@@ -4142,6 +4142,18 @@ const MATURE_CROP_AGE = new Map([
   ["pitcher_crop", 4],
 ]);
 
+/** Objective MC Java 1.20.1 drop facts when breaking an age-staged crop before maturity. */
+const IMMATURE_CROP_DROP_FACT: ReadonlyMap<string, string> = new Map([
+  ["wheat", "immature wheat (age < 7) drops only wheat_seeds and 0 wheat when broken"],
+  ["beetroots", "immature beetroots (age < 3) drop only beetroot_seeds and 0 beetroot when broken"],
+  ["carrots", "immature carrots (age < 7) drop only 1 carrot (no harvest yield gain) when broken"],
+  ["potatoes", "immature potatoes (age < 7) drop only 1 potato (no harvest yield gain) when broken"],
+  ["nether_wart", "immature nether_wart (age < 3) drops only 1 nether_wart (no harvest yield gain) when broken"],
+  ["cocoa", "immature cocoa (age < 2) drops only 1 cocoa_beans (no harvest yield gain) when broken"],
+  ["pitcher_crop", "immature pitcher_crop (age < 4) drops only pitcher_pod and 0 pitcher_plant when broken"],
+  ["sweet_berry_bush", "immature sweet_berry_bush (age < 3) drops 0 sweet_berries at age 0-1 and 1-2 at age 2 when broken"],
+]);
+
 function cropAge(fact: MinecraftBlockReadFact): number {
   const age = fact.properties?.age;
   return typeof age === "number" || (typeof age === "string" && age.trim() !== "")
@@ -4160,6 +4172,9 @@ export async function gather(
   const actions: ReturnType<typeof actionRef>[] = [];
   const diagnostics: string[] = [];
   const minedCells: MinecraftBlockPosition[] = [];
+  let minedImmatureCount = 0;
+  let gatherCropMaxAge: number | undefined;
+  let gatherBareBlock = "";
   const vacatedSupportCells: MinecraftBlockPosition[] = [];
   const vacatedSupportKeys = new Set<string>();
   const heldItemsUsed = new Set<string>();
@@ -4195,6 +4210,14 @@ export async function gather(
       if (shearsNote !== null) {
         diagnostics.push(shearsNote);
         summary += `; ${shearsNote}`;
+      }
+      if (minedImmatureCount > 0 && gatherCropMaxAge !== undefined) {
+        const dropFact = IMMATURE_CROP_DROP_FACT.get(gatherBareBlock);
+        const immatureMinedNote =
+          `${minedImmatureCount} of ${minedCells.length} mined ${fields.block} ${minedImmatureCount === 1 ? "was" : "were"} immature (age < ${gatherCropMaxAge})` +
+          (dropFact === undefined ? "" : `; ${dropFact}`);
+        diagnostics.push(immatureMinedNote);
+        summary += `; ${immatureMinedNote}`;
       }
       if (unmatchedCount > 0 && stopReason !== "tool_requirement_unmet") {
         const candidates = after === null || required === null ? [] : Array.from({ length: 36 }, (_, index) => 9 + index)
@@ -4320,7 +4343,9 @@ export async function gather(
     const toolClass = required?.toolClass;
     const reportClassMismatch = toolClass === "axe" || toolClass === "shovel" || toolClass === "hoe";
     const maxRadius = boundedInteger(request.maxRadius, "maxRadius", 1, 16, 10);
-    const maxAge = request.matureOnly === true ? MATURE_CROP_AGE.get(bareBlock) : undefined;
+    gatherBareBlock = bareBlock;
+    gatherCropMaxAge = MATURE_CROP_AGE.get(bareBlock);
+    const maxAge = request.matureOnly === true ? gatherCropMaxAge : undefined;
     const requireBerries = request.matureOnly === true && isCaveVineBlock(bareBlock);
     // A fully grown torchflower is a different block without an age property.
     const skipTorchflowerCrop = request.matureOnly === true && bareBlock === "torchflower_crop";
@@ -4600,10 +4625,12 @@ export async function gather(
         }
         const immatureAgeNote =
           maxAge !== undefined && maxImmatureAge >= 0 ? `, max age ${maxImmatureAge}/${maxAge}` : "";
+        const immatureDropFact = IMMATURE_CROP_DROP_FACT.get(bareBlock);
+        const immatureDropSuffix = immatureDropFact === undefined ? "" : `; ${immatureDropFact}`;
         if (minedCells.length === 0 && lastBlockerMessage === null && immatureCount > 0) {
           const immatureOnlySummary = requireBerries
             ? `no ${block} with berries within ${maxRadius} blocks (${immatureCount} ${block} block(s) without berries observed within radius were skipped by matureOnly=true)`
-            : `no mature ${block} within ${maxRadius} blocks (${immatureCount} immature ${block} block(s) observed within radius${immatureAgeNote}, skipped by matureOnly=true)`;
+            : `no mature ${block} within ${maxRadius} blocks (${immatureCount} immature ${block} block(s) observed within radius${immatureAgeNote}, skipped by matureOnly=true${immatureDropSuffix})`;
           return finish(status, "no_observed_target", immatureOnlySummary, { block, requestedCount: count }, lastSnap);
         }
         const versionNameHint =
@@ -4619,7 +4646,7 @@ export async function gather(
         const maturityHint = immatureCount > 0
           ? requireBerries
             ? `; ${immatureCount} ${block} block(s) without berries observed within radius were skipped by matureOnly=true`
-            : `; ${immatureCount} immature ${block} block(s) observed within radius${immatureAgeNote} were skipped by matureOnly=true`
+            : `; ${immatureCount} immature ${block} block(s) observed within radius${immatureAgeNote} were skipped by matureOnly=true${immatureDropSuffix}`
           : skipTorchflowerCrop ? "; matureOnly=true skips torchflower_crop, which matures into torchflower" : "";
         return finish(status, lastBlockerReason ?? "no_observed_target",
           blocker + maturityHint, { block, requestedCount: count }, lastSnap);
@@ -4719,6 +4746,11 @@ export async function gather(
           gatherDigTool = { item: unpinnedGatherToolItem, inventorySlot: picked.slot };
         }
       }
+      let preMineCropAge = NaN;
+      if (gatherCropMaxAge !== undefined && request.matureOnly !== true) {
+        const [preMineFact] = deps.body.readBlocks([target]).facts;
+        if (preMineFact?.status === "observed") preMineCropAge = cropAge(preMineFact);
+      }
       const mineReceipt = await deps.body.actions.mineCell({
         position: target,
         expectedBlock: block,
@@ -4772,6 +4804,9 @@ export async function gather(
       }
 
       minedCells.push(target);
+      if (gatherCropMaxAge !== undefined && preMineCropAge < gatherCropMaxAge) {
+        minedImmatureCount += 1;
+      }
       skipped.add(cellKeyOf(target));
       if (capabilityScopeCurrent(context)) {
         const support = { x: target.x, y: target.y - 1, z: target.z };

@@ -3134,7 +3134,7 @@ export function createCapabilityTemplates(
         block: "exact Minecraft block name (e.g. oak_log, birch_log, stone, iron_ore)",
         count: "1–16 blocks (default 1)",
         maxRadius: "1–16 blocks (default 10)",
-        matureOnly: "optional boolean to skip immature age-staged crops",
+        matureOnly: "optional boolean to skip immature age-staged crops (breaking immature wheat/beetroots/pitcher_crop yields only seeds/pods and 0 crop; immature carrots/potatoes/nether_wart/cocoa yield only 1x with no multiplication)",
         tool: 'optional { item, inventorySlot? } for an exact inventory item (slot 0–45), or { item: "empty", inventorySlot? } to dig bare-handed (empty hotbar slot 36–44 if supplied for the first dig); omission keeps self.held_item',
         collectDrops: "boolean (default true)",
         stopOnHostileDistance: "optional distance [2, 16] blocks; stops cleanly with observed_hostile when an unobstructed hostile approaches",
