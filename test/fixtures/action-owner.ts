@@ -29,7 +29,7 @@ export interface FakeItem {
   durabilityUsed?: number;
   maxDurability?: number;
   customName?: string;
-  enchants?: string[];
+  enchants?: readonly (string | { readonly name: string; readonly lvl: number })[];
 }
 
 export interface FakeWindow {
@@ -529,14 +529,19 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
       const input = target.slots[0];
       if (input !== null && input !== undefined) {
         target.slots[2] = { ...input, customName: nameValue ?? undefined };
-        target.slots[0] = null;
-        target.slots[1] = null;
       }
     } else if (name === "enchant_item") {
-      const option = isRecordLike(params) && typeof params.enchant === "number" ? params.enchant : 0;
+      // Java 1.20.1 packet_enchant_item uses field `enchantment` (missing serializes as 0).
+      const option =
+        isRecordLike(params) && typeof params.enchantment === "number" ? params.enchantment : 0;
       const item = target.slots[0];
       if (item !== null && item !== undefined) {
-        target.slots[0] = { ...item, enchants: ["sharpness"], nbt: { enchanted: true } };
+        target.slots[0] = {
+          ...item,
+          name: item.name === "book" ? "enchanted_book" : item.name,
+          enchants: [{ name: "sharpness", lvl: option + 1 }],
+          nbt: { enchanted: true, option },
+        };
       }
       const lapis = target.slots[1];
       if (lapis !== null && lapis !== undefined) {
@@ -634,6 +639,23 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
       const width = table ? 3 : 2;
       for (let index = 0; index < width * width; index += 1) target.slots[1 + index] = null;
       this.recomputeCrafting(target);
+      this._client.write("window_click", { slot, button, mode });
+      return;
+    }
+    if (
+      /^minecraft:(?:chipped_|damaged_)?anvil$/.test(target.type) &&
+      slot === 2 &&
+      mode === 0 &&
+      (target.slots[2] ?? null) !== null
+    ) {
+      const result = target.slots[2] as FakeItem;
+      target.selectedItem = { ...result };
+      target.slots[2] = null;
+      target.slots[0] = null;
+      if (target.slots[1] !== null && target.slots[1] !== undefined) {
+        target.slots[1].count -= 1;
+        if (target.slots[1].count <= 0) target.slots[1] = null;
+      }
       this._client.write("window_click", { slot, button, mode });
       return;
     }

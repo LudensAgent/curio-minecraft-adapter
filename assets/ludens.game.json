@@ -695,7 +695,7 @@
     "contracts": [
       {
         "id": "ludens.minecraft.java.contract.anvil.operate.input",
-        "version": "1",
+        "version": "2",
         "path": "contracts/minecraft-java-1.20.1/anvil.input.contract.json"
       },
       {
@@ -805,7 +805,7 @@
       },
       {
         "id": "ludens.minecraft.java.contract.enchant.operate.input",
-        "version": "1",
+        "version": "2",
         "path": "contracts/minecraft-java-1.20.1/enchant.input.contract.json"
       },
       {
@@ -1249,7 +1249,7 @@
         {
           "path": "skills/base/anvil.skill.json",
           "skillId": "anvil.operate",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/anvil",
           "implementationId": "minecraft.base.anvil",
           "implementationVersion": "1.0.0"
@@ -1337,7 +1337,7 @@
         {
           "path": "skills/base/enchant.skill.json",
           "skillId": "enchant.operate",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/enchant",
           "implementationId": "minecraft.base.enchant",
           "implementationVersion": "1.0.0"
@@ -1713,8 +1713,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/anvil.input.contract.json",
-        "sha256": "sha256:574e0ce2023abb83d1058a22e37f82fe480dd4e1064d174aad7f38a09a48c35d",
-        "bytes": 3658
+        "sha256": "sha256:bb7648274dc7031a362c72f50b88623f15bd0d5c9a16ded57fc3b354143832bb",
+        "bytes": 3847
       },
       {
         "path": "contracts/minecraft-java-1.20.1/anvil.output.contract.json",
@@ -1823,8 +1823,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/enchant.input.contract.json",
-        "sha256": "sha256:1b02f730fd8c88013cddaad3b6ed87595ad3f3e3c9cc6b8df5d93bb8e2e1f594",
-        "bytes": 2549
+        "sha256": "sha256:a22e1700fc9f2176b6e114b2f89439e312824a5b52aca800355ca3e423c5e593",
+        "bytes": 2794
       },
       {
         "path": "contracts/minecraft-java-1.20.1/enchant.output.contract.json",
@@ -2483,8 +2483,8 @@
       },
       {
         "path": "skills/base/anvil.skill.json",
-        "sha256": "sha256:0be261a36f754e2d3065119e0e30e0216a19737378bb8b23de6c76830b2fbf1f",
-        "bytes": 990
+        "sha256": "sha256:eda1fd28ee2e31ec9764a5a2a6856fb7031c72fd04906e52e6434f1bf488a850",
+        "bytes": 1007
       },
       {
         "path": "skills/base/approach.skill.json",
@@ -2538,8 +2538,8 @@
       },
       {
         "path": "skills/base/enchant.skill.json",
-        "sha256": "sha256:50c99be38707a9f6ef20ef86c340cac2108a013fbaaca2fcec901da6f1697ec3",
-        "bytes": 1008
+        "sha256": "sha256:edfccfd9b9bd6b1b808152759dfd9ca88f43c6860b9c0eb791f9600df722e0a6",
+        "bytes": 1018
       },
       {
         "path": "skills/base/engage-entity.skill.json",

@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import { potionEffectOf, type MinecraftBlockPosition } from "../perception/snapshot.ts";
+import { enchantmentLabelsOf } from "./workstation-protocol.ts";
 import type { MinecraftActionBotView } from "../actions/bot.ts";
 import type { MinecraftBlockFace } from "../actions/types.ts";
 import {
@@ -382,9 +383,10 @@ function windowSlots(window: unknown): readonly unknown[] | null {
 
 export function enchantmentNamesOf(enchants: unknown): readonly string[] | null {
   if (!Array.isArray(enchants)) return null;
-  const names = enchants.map((entry: unknown) =>
-    typeof entry === "string" ? entry : isRecord(entry) ? entry.name : null
-  );
+  const names = enchants.map((entry: unknown) => {
+    const raw = typeof entry === "string" ? entry : isRecord(entry) ? entry.name : null;
+    return typeof raw === "string" ? raw.trim().replace(/^minecraft:/, "") : null;
+  });
   return Object.freeze(names.filter((name): name is string => typeof name === "string" && name.length > 0));
 }
 
@@ -399,6 +401,7 @@ export function observedItemOf(value: unknown): MinecraftObservedItem | null {
       ? value.customName
       : null;
   const potion = potionEffectOf(value);
+  const enchantLabels = enchantmentLabelsOf(value.enchants);
   return Object.freeze({
     name: value.name,
     count,
@@ -410,6 +413,7 @@ export function observedItemOf(value: unknown): MinecraftObservedItem | null {
     customName,
     ...(potion === null ? {} : { potion }),
     enchants: enchantmentNamesOf(value.enchants),
+    ...(enchantLabels !== null && enchantLabels.length > 0 ? { enchantLabels } : {}),
     slot: finite(value.slot),
   });
 }

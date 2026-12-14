@@ -3,16 +3,16 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "enchant.operate",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Apply the caller-selected enchanting option at the exact enchanting table, bounded by the authorized XP levels.",
+    "description": "Preview the 3 table options (previewOnly=true) or apply option 0-2 at the exact enchanting table, bounded by maxXpLevels.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.enchant.operate.input",
-      "version": "1"
+      "version": "2"
     },
     "outputContract": {
       "id": "ludens.minecraft.java.contract.enchant.operate.output",

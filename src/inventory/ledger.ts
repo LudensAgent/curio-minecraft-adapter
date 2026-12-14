@@ -172,6 +172,9 @@ function parseObservedItem(raw: unknown): MinecraftObservedItem | null {
   const enchants = Array.isArray(raw.enchants)
     ? Object.freeze(raw.enchants.filter((e): e is string => typeof e === "string"))
     : null;
+  const enchantLabels = Array.isArray(raw.enchantLabels)
+    ? Object.freeze(raw.enchantLabels.filter((e): e is string => typeof e === "string" && e.length > 0))
+    : null;
   return Object.freeze({
     name: raw.name,
     count: raw.count,
@@ -194,6 +197,7 @@ function parseObservedItem(raw: unknown): MinecraftObservedItem | null {
       ? { potion: raw.potion }
       : {}),
     enchants,
+    ...(enchantLabels !== null && enchantLabels.length > 0 ? { enchantLabels } : {}),
     slot: typeof raw.slot === "number" && Number.isInteger(raw.slot) ? raw.slot : null,
   });
 }

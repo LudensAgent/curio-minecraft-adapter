@@ -444,6 +444,16 @@ test("action Base readers accept every optional field", async () => {
       },
     ],
     [
+      "minecraft-mineflayer/base/anvil",
+      {
+        position,
+        expectedBlock: "anvil",
+        input: slot,
+        second: slot,
+        previewOnly: true,
+      },
+    ],
+    [
       "minecraft-mineflayer/base/enchant",
       {
         position,
@@ -455,6 +465,15 @@ test("action Base readers accept every optional field", async () => {
         expectedEnchantment: "sharpness",
         maxXpLevels: 5,
         timeoutMs: 1_000,
+      },
+    ],
+    [
+      "minecraft-mineflayer/base/enchant",
+      {
+        position,
+        expectedBlock: "enchanting_table",
+        item: slot,
+        previewOnly: true,
       },
     ],
     [
@@ -497,6 +516,8 @@ test("action Base readers reject malformed values with a field label", () => {
     ["minecraft-mineflayer/base/transfer", { source: { namespace: "player", slot: 1 }, destination: { namespace: "player", slot: 2 }, count: 0 }, "inputs.count"],
     ["minecraft-mineflayer/base/furnace", { position: { x: 0, y: 0, z: 0 }, expectedBlock: "furnace", steps: [{ kind: "other" }] }, "inputs.steps[0].kind"],
     ["minecraft-mineflayer/base/trade", { entityId: 1, offerIndex: 0, times: 1, expectedOffer: {} }, "inputs.expectedOffer.input"],
+    ["minecraft-mineflayer/base/enchant", { position: { x: 0, y: 0, z: 0 }, expectedBlock: "enchanting_table", item: { namespace: "player", slot: 36 } }, "inputs.lapis"],
+    ["minecraft-mineflayer/base/anvil", { position: { x: 0, y: 0, z: 0 }, expectedBlock: "anvil", input: { namespace: "player", slot: 36 }, rename: "Blade" }, "inputs.destination"],
     ["minecraft-mineflayer/base/excavate", { direction: "E", mode: "tunnel", length: 0, authorization: { edit: true } }, "inputs.length"],
   ];
   for (const [binding, inputs, field] of cases) {

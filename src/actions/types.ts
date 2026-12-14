@@ -474,22 +474,30 @@ export interface MinecraftAnvilActionRequest extends MinecraftActionRequestBase 
   /** Second input for a repair/combine; omitted for a pure rename. */
   readonly second?: MinecraftWindowSlotRef;
   readonly rename?: string;
-  readonly destination: MinecraftWindowSlotRef;
+  /** Target slot for the resulting item; required unless `previewOnly` is true. */
+  readonly destination?: MinecraftWindowSlotRef;
   readonly expectedResult?: MinecraftItemConstraint;
   /** Declared maximum XP levels the caller authorizes to spend. */
   readonly maxXpLevels?: number;
+  /** When true, inspect the preview output and XP cost without spending XP, then return items and close. */
+  readonly previewOnly?: boolean;
 }
 
 export interface MinecraftEnchantActionRequest extends MinecraftActionRequestBase {
   readonly position: MinecraftBlockPosition;
   readonly expectedBlock: "enchanting_table";
   readonly item: MinecraftWindowSlotRef;
-  readonly lapis: MinecraftWindowSlotRef;
-  readonly option: 0 | 1 | 2;
-  readonly destination: MinecraftWindowSlotRef;
+  /** Lapis slot; required unless `previewOnly` is true. */
+  readonly lapis?: MinecraftWindowSlotRef;
+  /** Selected table option (0, 1, or 2); required unless `previewOnly` is true. */
+  readonly option?: 0 | 1 | 2;
+  /** Target slot for the enchanted item; required unless `previewOnly` is true. */
+  readonly destination?: MinecraftWindowSlotRef;
   readonly expectedEnchantment?: string;
   /** Declared maximum XP levels the caller authorizes to spend. */
   readonly maxXpLevels?: number;
+  /** When true, inspect the 3 table options (required levels and clue enchantments) without spending XP or lapis. */
+  readonly previewOnly?: boolean;
 }
 
 export interface MinecraftCraftActionRequest extends MinecraftActionRequestBase {

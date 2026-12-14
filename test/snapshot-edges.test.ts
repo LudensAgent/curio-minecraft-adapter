@@ -336,6 +336,7 @@ test("inventory samples keep empty, malformed, and item metadata bounded", () =>
       durabilityUsed: 5,
       maxDurability: 1561,
       enchanted: 1,
+      enchants: ["efficiency"],
       customName: "Digger",
     },
   });

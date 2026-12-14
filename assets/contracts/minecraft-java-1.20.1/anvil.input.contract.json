@@ -1,7 +1,7 @@
 {
   "ref": {
     "id": "ludens.minecraft.java.contract.anvil.operate.input",
-    "version": "1"
+    "version": "2"
   },
   "input": {
     "type": "object",
@@ -147,6 +147,10 @@
         "minimum": 0,
         "maximum": 100
       },
+      "previewOnly": {
+        "type": "boolean",
+        "description": "inspect the anvil output and XP level cost without spending XP"
+      },
       "timeoutMs": {
         "type": "number",
         "integer": true,
@@ -158,8 +162,10 @@
     "optional": [
       "second",
       "rename",
+      "destination",
       "expectedResult",
       "maxXpLevels",
+      "previewOnly",
       "timeoutMs"
     ]
   },

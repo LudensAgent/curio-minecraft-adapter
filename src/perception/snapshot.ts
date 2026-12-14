@@ -36,6 +36,10 @@ import {
   type MinecraftCarriedEdibleItem,
 } from "./food.ts";
 import { isContainerAnchorBlock, STATION_BLOCKS } from "../spatial/semantics.ts";
+import {
+  enchantmentLabelsOf,
+  formatEnchantmentBracket,
+} from "../inventory/workstation-protocol.ts";
 
 export interface MinecraftVec3 {
   readonly x: number;
@@ -220,6 +224,7 @@ export interface MinecraftSnapshotBotView {
   readonly food?: unknown;
   readonly foodSaturation?: unknown;
   readonly oxygenLevel?: unknown;
+  readonly experience?: unknown;
   readonly isAlive?: unknown;
   readonly inventory?: unknown;
   readonly entities?: unknown;
@@ -713,6 +718,7 @@ function heldItemObservation(
   const maxDurability = finiteNumberOrNull(record?.maxDurability);
   const slotIndex = inventorySlotIndex(record?.slot);
   const enchanted = record?.enchants;
+  const enchantLabels = enchantmentLabelsOf(enchanted);
   const customName = nonEmptyStringOrNull(record?.customName);
   const potion = potionEffectOf(held);
   return observation(
@@ -729,6 +735,9 @@ function heldItemObservation(
           ...(maxDurability === null ? {} : { maxDurability }),
           ...(Array.isArray(enchanted) && enchanted.length > 0
             ? { enchanted: enchanted.length }
+            : {}),
+          ...(enchantLabels !== null && enchantLabels.length > 0
+            ? { enchants: enchantLabels }
             : {}),
           ...(customName === null ? {} : { customName }),
           ...(potion === null ? {} : { potion }),
@@ -1059,6 +1068,13 @@ function normalizeOxygenLevel(raw: unknown): number | null {
  * (real Mineflayer entity), read the player's own metadata slot 1
  * (`air_supply`, 0..300 ticks, defaulting to 300 when omitted by the server).
  */
+export function readOwnXpLevel(bot: unknown): number | null {
+  const experience = recordOf(recordOf(bot)?.experience);
+  const level = finiteNumberOrNull(experience?.level);
+  if (level === null || level < 0) return null;
+  return Math.trunc(level);
+}
+
 export function readOwnOxygenLevel(bot: unknown): number | null {
   const botRecord = recordOf(bot);
   if (botRecord === null) return null;
@@ -2067,6 +2083,8 @@ function selfStatusSummaryObservation(
         : "";
     parts.push(`food=${foodVal}/20${satPart}${regenCapNote}`);
   }
+  const xpLevel = readOwnXpLevel(bot);
+  if (xpLevel !== null) parts.push(`xp_lvl=${xpLevel}`);
   const slots = recordOf(bot.inventory)?.slots;
   const foodsByName = recordOf(recordOf(bot.registry)?.foodsByName);
   if (Array.isArray(slots) && foodsByName !== null) {
@@ -3798,12 +3816,14 @@ function inventoryObservations(
         : "";
     const potion = potionEffectOf(slot);
     const potionNote = potion === null ? "" : ` (${potion})`;
+    const enchanted = slot.enchants;
+    const enchantLabels = enchantmentLabelsOf(enchanted);
+    const enchantNote = formatEnchantmentBracket(enchantLabels);
     if (index >= 9 && status?.foods && Object.hasOwn(status.foods, name)) {
       edibleItems.push(buildCarriedEdibleEntry(index, name, count, status.foods));
     }
     const slotLabel = index === 45 ? `s${index} off-hand` : `s${index}`;
-    summaryParts.push(`${name} x${count}${potionNote}${durabilityNote} [${slotLabel}]`);
-    const enchanted = slot.enchants;
+    summaryParts.push(`${name} x${count}${potionNote}${enchantNote}${durabilityNote} [${slotLabel}]`);
     const customName = nonEmptyStringOrNull(slot.customName);
     observations.push(
       observation(
@@ -3823,6 +3843,9 @@ function inventoryObservations(
               ...(maxDurability === null ? {} : { maxDurability }),
               ...(Array.isArray(enchanted) && enchanted.length > 0
                 ? { enchanted: enchanted.length }
+                : {}),
+              ...(enchantLabels !== null && enchantLabels.length > 0
+                ? { enchants: enchantLabels }
                 : {}),
               ...(customName === null ? {} : { customName }),
               ...(potion === null ? {} : { potion }),
@@ -4424,6 +4447,11 @@ export function captureMinecraftSnapshot(
   observations.push(
     numberObservation("self.oxygen", { kind: "self" }, "self.oxygen", "reported", "bot.oxygenLevel", readOwnOxygenLevel(bot), undefined, observedAt)
   );
+  if (bot.experience !== undefined) {
+    observations.push(
+      numberObservation("self.xp_level", { kind: "self" }, "self.xp_level", "reported", "bot.experience.level", readOwnXpLevel(bot), undefined, observedAt)
+    );
+  }
   observations.push(
     booleanObservation("self.alive", { kind: "self" }, "self.alive", "reported", "bot.isAlive", bot.isAlive, observedAt)
   );

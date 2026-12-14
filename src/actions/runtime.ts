@@ -1301,6 +1301,7 @@ export function createMinecraftActionRuntime(
             second: request.second,
             rename: request.rename,
             destination: request.destination,
+            previewOnly: request.previewOnly,
           },
           request
         ),
@@ -1318,6 +1319,7 @@ export function createMinecraftActionRuntime(
             lapis: request.lapis,
             option: request.option,
             destination: request.destination,
+            previewOnly: request.previewOnly,
           },
           request
         ),

@@ -28,6 +28,8 @@ export interface MinecraftObservedItem {
   readonly potion?: string | null;
   /** Normalized enchantment ids, when the SDK exposes them. */
   readonly enchants: readonly string[] | null;
+  /** Formatted `"<name> <lvl>"` enchantment labels when non-empty. */
+  readonly enchantLabels?: readonly string[] | null;
   /** Adapter slot index the item was observed in, when it has one. */
   readonly slot: number | null;
 }

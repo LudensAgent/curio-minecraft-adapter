@@ -1,7 +1,7 @@
 {
   "ref": {
     "id": "ludens.minecraft.java.contract.enchant.operate.input",
-    "version": "1"
+    "version": "2"
   },
   "input": {
     "type": "object",
@@ -102,6 +102,10 @@
         "minimum": 0,
         "maximum": 100
       },
+      "previewOnly": {
+        "type": "boolean",
+        "description": "inspect the 3 table options (levels and clue enchantments) without spending XP or lapis"
+      },
       "timeoutMs": {
         "type": "number",
         "integer": true,
@@ -111,8 +115,12 @@
       }
     },
     "optional": [
+      "lapis",
+      "option",
+      "destination",
       "expectedEnchantment",
       "maxXpLevels",
+      "previewOnly",
       "timeoutMs"
     ]
   },

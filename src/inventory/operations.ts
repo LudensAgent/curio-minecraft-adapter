@@ -59,6 +59,15 @@ import type {
 } from "./types.ts";
 import { openMerchantWindow, readMerchantOffers, summarizeMerchantOffers } from "./merchant.ts";
 import {
+  ANVIL_SURVIVAL_EXPENSIVE_LEVELS,
+  attachAnvilCostTracker,
+  attachEnchantingTableTracker,
+  buildAnvilNameItemPacket,
+  buildEnchantItemPacket,
+  formatEnchantingOptionsSummary,
+  formatEnchantmentBracket,
+} from "./workstation-protocol.ts";
+import {
   CRAFTING_WINDOW_TYPES,
   closeIfActive,
   emitWindowClose,
@@ -3684,6 +3693,89 @@ export async function executeTrade(
   });
 }
 
+// ---------------------------------------------------- transient workstations
+
+async function closeOpenedZeroClickFailure(
+  execution: MinecraftActionExecution,
+  window: unknown,
+  stopReason: string,
+  message: string
+): Promise<MinecraftActionOutcome> {
+  const bot = execution.bot;
+  const cursorEmpty = !isRecord(window) || window.selectedItem == null;
+  const closed = cursorEmpty ? await closeIfActive(execution, window) : false;
+  if (cursorEmpty && (closed || bot.currentWindow !== window)) {
+    return postOpenZeroClickFailure(stopReason, message);
+  }
+  return outcome({
+    status: "unknown",
+    sdkOutcome: "returned",
+    observedOutcome: "unknown",
+    stopReason,
+    expectedEffects: Object.freeze([]),
+    observedEffects: Object.freeze([]),
+    effectsKnown: false,
+    attribution: "unknown",
+    evidenceRefs: Object.freeze([]),
+    diagnostics: Object.freeze([message, "the workstation window could not be closed cleanly"]),
+    summary: message,
+  });
+}
+
+async function returnStagedSlots(
+  transaction: WindowTransaction,
+  execution: MinecraftActionExecution,
+  entries: readonly { readonly stationSlot: number; readonly returnIndex: number | null }[],
+  diagnostics: string[]
+): Promise<boolean> {
+  let interrupted = false;
+  for (const { stationSlot, returnIndex } of entries) {
+    if (returnIndex === null) continue;
+    if (transaction.cursor() !== null) break;
+    const staged = transaction.itemAt(stationSlot);
+    if (staged === null || staged === undefined) continue;
+    const existing = transaction.itemAt(returnIndex);
+    if (existing === undefined) continue;
+    const canPlace =
+      existing === null ||
+      (sameItemState(existing, staged) && existing.count + staged.count <= 64);
+    if (!canPlace) {
+      diagnostics.push(`staged workstation slot ${stationSlot} could not return to slot ${returnIndex}`);
+      continue;
+    }
+    try {
+      await transaction.click(stationSlot, 0, 0);
+      await transaction.click(returnIndex, 0, 0);
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) {
+        interrupted = true;
+        await returnCursor(transaction, execution, returnIndex);
+        break;
+      }
+      throw error;
+    }
+  }
+  return interrupted;
+}
+
+function readPlayerSlotFallback(
+  bot: MinecraftActionBotView,
+  ref: MinecraftWindowSlotRef
+): MinecraftObservedItem | null | undefined {
+  if (ref.namespace !== "player") return undefined;
+  const inv = isRecord(bot.inventory) ? bot.inventory : null;
+  const slots = inv !== null && Array.isArray(inv.slots) ? inv.slots : null;
+  if (slots === null || ref.slot < 0 || ref.slot >= slots.length) return undefined;
+  const raw = slots[ref.slot];
+  return raw === null || raw === undefined ? null : observedItemOf(raw);
+}
+
+function formatObservedItemLabel(item: MinecraftObservedItem): string {
+  const enchants = formatEnchantmentBracket(item.enchantLabels ?? item.enchants);
+  const nameTag = item.customName ? ` "${item.customName}"` : "";
+  return `${item.name}${enchants}${nameTag}`;
+}
+
 // ------------------------------------------------------------------ anvil
 
 function anvilAccepts(type: string): boolean {
@@ -3696,8 +3788,18 @@ export async function executeAnvil(
   context: MinecraftWindowContext
 ): Promise<MinecraftActionOutcome> {
   const bot = execution.bot;
+  const previewOnly = request.previewOnly === true;
   if (request.rename !== undefined && request.rename.length > 35) {
     reject("invalid_input", "the anvil name must not exceed 35 characters");
+  }
+  if (request.second === undefined && request.rename === undefined) {
+    reject("invalid_input", "anvil.operate requires at least one of second or rename");
+  }
+  if (!previewOnly && request.destination === undefined) {
+    reject("invalid_input", "destination slot is required unless previewOnly is true");
+  }
+  if (request.rename !== undefined && typeof bot.write !== "function") {
+    reject("unsupported", "the transport cannot send the anvil name");
   }
   const opened = await openContainer(
     execution,
@@ -3710,77 +3812,251 @@ export async function executeAnvil(
   );
   const transaction = opened.transaction;
   const initial = transaction.observe();
-  if (initial.inventoryStart < 3) reject("unexpected_window", "the opened window is not an anvil");
-  const inputIndex = transaction.resolve(request.input);
-  if (inputIndex === null) reject("input_slot_unavailable", "the anvil input slot is not addressable");
-  const input = transaction.itemAt(inputIndex);
-  if (input === undefined || input === null) reject("input_slot_empty", "the anvil input is empty");
-  const destinationIndex = transaction.resolve(request.destination);
-  if (destinationIndex === null) reject("destination_slot_unavailable", "the anvil destination is not addressable");
-  const destination = transaction.itemAt(destinationIndex);
-  if (destination !== undefined && destination !== null && !sameItemState(destination, input)) {
-    reject("destination_mismatch", "the anvil destination holds a different item");
+  if (initial.inventoryStart < 3) {
+    return closeOpenedZeroClickFailure(
+      execution,
+      transaction.window,
+      "unexpected_window",
+      "the opened window is not an anvil"
+    );
   }
-  if (destination !== undefined && destination !== null && destination.count + input.count > 64) {
-    reject("destination_capacity", "the anvil destination is full");
+  const inputIndex = transaction.resolve(request.input);
+  if (inputIndex === null) {
+    return closeOpenedZeroClickFailure(
+      execution,
+      transaction.window,
+      "input_slot_unavailable",
+      "the anvil input slot is not addressable"
+    );
+  }
+  const input = transaction.itemAt(inputIndex);
+  if (input === undefined || input === null) {
+    return closeOpenedZeroClickFailure(
+      execution,
+      transaction.window,
+      "input_slot_empty",
+      "the anvil input is empty"
+    );
+  }
+  let secondIndex: number | null = null;
+  let second: MinecraftObservedItem | null = null;
+  if (request.second !== undefined) {
+    secondIndex = transaction.resolve(request.second);
+    if (secondIndex === null) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "second_slot_unavailable",
+        "the second anvil input slot is not addressable"
+      );
+    }
+    if (secondIndex === inputIndex) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "invalid_input",
+        "the first and second anvil inputs cannot reference the same slot"
+      );
+    }
+    const secondObserved = transaction.itemAt(secondIndex);
+    if (secondObserved === undefined || secondObserved === null) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "second_slot_empty",
+        "the second anvil input is empty"
+      );
+    }
+    second = secondObserved;
+  }
+  let destinationIndex: number | null = null;
+  if (!previewOnly && request.destination !== undefined) {
+    destinationIndex = transaction.resolve(request.destination);
+    if (destinationIndex === null) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "destination_slot_unavailable",
+        "the anvil destination is not addressable"
+      );
+    }
+    const existingDest = transaction.itemAt(destinationIndex);
+    const destWillClear =
+      destinationIndex === inputIndex ||
+      (secondIndex !== null && destinationIndex === secondIndex && second !== null && second.count === 1);
+    if (existingDest !== undefined && existingDest !== null && !destWillClear) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "destination_mismatch",
+        `the anvil destination slot holds ${existingDest.name} x${existingDest.count}; choose an empty slot or the input slot`
+      );
+    }
   }
   const levelBefore = xpLevelOf(bot);
   execution.markStarted();
   const before = transaction.observe();
   const diagnostics: string[] = [];
   let interrupted = false;
+  let previewResult: MinecraftObservedItem | null = null;
+  let repairCost: number | null = null;
+  let preCommitStopReason: string | null = null;
+  let committed = false;
+  const costTracker = attachAnvilCostTracker(bot, transaction.window, initial.windowId, execution.now);
   try {
-    await moveExact(transaction, execution, inputIndex, 0, input.count, input, inputIndex);
-    if (request.second !== undefined) {
-      const secondIndex = transaction.resolve(request.second);
-      if (secondIndex === null) reject("second_slot_unavailable", "the second anvil input is not addressable");
-      const second = transaction.itemAt(secondIndex);
-      if (second === undefined || second === null) reject("second_slot_empty", "the second anvil input is empty");
-      await moveExact(transaction, execution, secondIndex, 1, second.count, second, secondIndex);
+    costTracker.resetForUpdate();
+    const moveFirst = await moveExact(transaction, execution, inputIndex, 0, input.count, input, inputIndex);
+    diagnostics.push(...moveFirst.diagnostics);
+    if (moveFirst.interrupted) {
+      interrupted = true;
+    } else if (!moveFirst.verified) {
+      preCommitStopReason = "staging_failed";
+      diagnostics.push("failed to move anvil input into slot 0");
     }
-    if (request.rename !== undefined) {
-      if (typeof bot.write !== "function") reject("unsupported", "the transport cannot send the anvil name");
-      execution.runSdk(() => bot.write?.("name_item", { name: request.rename }));
+    if (!interrupted && preCommitStopReason === null && secondIndex !== null && second !== null) {
+      const moveSecond = await moveExact(transaction, execution, secondIndex, 1, second.count, second, secondIndex);
+      diagnostics.push(...moveSecond.diagnostics);
+      if (moveSecond.interrupted) {
+        interrupted = true;
+      } else if (!moveSecond.verified) {
+        preCommitStopReason = "staging_failed";
+        diagnostics.push("failed to move second anvil input into slot 1");
+      }
     }
-    const ready = await waitForState(
-      execution,
-      () => {
-        const result = transaction.itemAt(2);
-        return result !== undefined && result !== null;
-      },
-      2000
-    );
-    if (!ready) {
-      diagnostics.push("the anvil result did not appear; the inputs are reported as residue in the anvil slots");
-    } else {
-      const result = transaction.itemAt(2);
-      if (result !== undefined && result !== null && request.expectedResult !== undefined) {
-        if (!itemMatchesConstraint(result, request.expectedResult)) {
-          diagnostics.push("the anvil result does not match the expected identity");
+    if (!interrupted && preCommitStopReason === null && request.rename !== undefined) {
+      execution.runSdk(() => bot.write?.("name_item", buildAnvilNameItemPacket(request.rename!)));
+    }
+    if (!interrupted && preCommitStopReason === null) {
+      let resultFirstSeenAt: number | null = null;
+      await waitForState(
+        execution,
+        () => {
+          const result = transaction.itemAt(2);
+          if (result === undefined || result === null) return false;
+          if (resultFirstSeenAt === null) resultFirstSeenAt = execution.now();
+          return costTracker.isSettledSince(resultFirstSeenAt);
+        },
+        2000
+      );
+      previewResult = transaction.itemAt(2) ?? null;
+      repairCost = costTracker.repairCost();
+      if (previewOnly) {
+        const previewSummary =
+          previewResult === null
+            ? "no valid anvil output (incompatible inputs or unchanged rename)"
+            : `${formatObservedItemLabel(previewResult)}; cost=${repairCost ?? "unknown"} lvl (xp_lvl=${levelBefore ?? "unknown"}${repairCost !== null && repairCost >= ANVIL_SURVIVAL_EXPENSIVE_LEVELS ? ", Too Expensive!" : ""})`;
+        diagnostics.push(`anvil preview: ${previewSummary}`);
+      } else if (previewResult === null) {
+        preCommitStopReason = "no_anvil_result";
+        diagnostics.push("the anvil produced no output for the given inputs");
+      } else if (repairCost !== null && repairCost >= ANVIL_SURVIVAL_EXPENSIVE_LEVELS) {
+        preCommitStopReason = "anvil_too_expensive";
+        diagnostics.push(
+          `anvil repair cost is ${repairCost} levels (>= ${ANVIL_SURVIVAL_EXPENSIVE_LEVELS}, Too Expensive in survival)`
+        );
+      } else if (
+        repairCost !== null &&
+        request.maxXpLevels !== undefined &&
+        repairCost > request.maxXpLevels
+      ) {
+        preCommitStopReason = "xp_cost_exceeds_authorization";
+        diagnostics.push(
+          `anvil requires ${repairCost} XP levels, exceeding authorized maxXpLevels=${request.maxXpLevels}`
+        );
+      } else if (repairCost !== null && levelBefore !== null && levelBefore < repairCost) {
+        preCommitStopReason = "insufficient_xp";
+        diagnostics.push(
+          `anvil requires ${repairCost} XP levels and the player has ${levelBefore}`
+        );
+      } else if (
+        request.expectedResult !== undefined &&
+        !itemMatchesConstraint(previewResult, request.expectedResult)
+      ) {
+        preCommitStopReason = "expected_result_mismatch";
+        diagnostics.push(
+          `anvil preview ${formatObservedItemLabel(previewResult)} does not match expectedResult`
+        );
+      } else if (destinationIndex !== null) {
+        committed = true;
+        await transaction.click(2, 0, 0);
+        if (bot.currentWindow === transaction.window) {
+          await transaction.click(destinationIndex, 0, 0);
+        }
+        if (transaction.cursor() !== null) {
+          await returnCursor(transaction, execution, destinationIndex);
         }
       }
-      await transaction.click(2, 0, 0);
-      await transaction.click(destinationIndex, 0, 0);
+    }
+    if (!interrupted && bot.currentWindow === transaction.window) {
+      if (previewOnly || preCommitStopReason !== null) {
+        interrupted = await returnStagedSlots(
+          transaction,
+          execution,
+          [
+            { stationSlot: 0, returnIndex: inputIndex },
+            { stationSlot: 1, returnIndex: secondIndex },
+          ],
+          diagnostics
+        );
+      } else if (committed && secondIndex !== null) {
+        // Return unconsumed repair material left in anvil slot 1 before closing.
+        interrupted = await returnStagedSlots(
+          transaction,
+          execution,
+          [{ stationSlot: 1, returnIndex: secondIndex }],
+          diagnostics
+        );
+      }
     }
   } catch (error) {
     if (error instanceof MinecraftActionInterruption) {
       interrupted = true;
-      await returnCursor(transaction, execution, destinationIndex);
+      await returnCursor(transaction, execution, destinationIndex ?? inputIndex);
     } else {
       throw error;
     }
+  } finally {
+    costTracker.dispose();
   }
-  const synced = interrupted ? false : await transaction.sync().catch(() => false);
+  const windowStillOpen = bot.currentWindow === transaction.window;
+  const synced =
+    interrupted || !windowStillOpen ? false : await transaction.sync().catch(() => false);
   const after = transaction.observe();
   const levelAfter = xpLevelOf(bot);
   const deltas = totalDeltas(before, after);
-  const resultItem = transaction.itemAt(destinationIndex);
-  const inputAfter = transaction.itemAt(inputIndex);
-  const completed =
-    !interrupted &&
+  const destinationRef = request.destination;
+  const resultItem =
+    destinationIndex === null
+      ? null
+      : (windowStillOpen ? transaction.itemAt(destinationIndex) : undefined) ??
+        (destinationRef !== undefined ? readPlayerSlotFallback(bot, destinationRef) : undefined);
+  const inputAfter = windowStillOpen ? transaction.itemAt(inputIndex) : undefined;
+  const slot0After = windowStillOpen ? transaction.itemAt(0) : null;
+  const slot2After = windowStillOpen ? transaction.itemAt(2) : null;
+  const cursorAfter = windowStillOpen ? transaction.cursor() : null;
+  const sameSlotMutated =
     resultItem !== undefined &&
     resultItem !== null &&
-    (inputAfter === null || inputAfter === undefined);
+    ((previewResult !== null && sameItemState(resultItem, previewResult)) ||
+      !sameItemState(resultItem, input) ||
+      (levelBefore !== null && levelAfter !== null && levelAfter < levelBefore));
+  const stagedRestored =
+    slot0After === null &&
+    (secondIndex === null || !windowStillOpen || transaction.itemAt(1) === null) &&
+    cursorAfter === null;
+  const completed = previewOnly
+    ? !interrupted && preCommitStopReason === null && stagedRestored
+    : !interrupted &&
+      committed &&
+      preCommitStopReason === null &&
+      cursorAfter === null &&
+      slot0After === null &&
+      slot2After === null &&
+      resultItem !== undefined &&
+      resultItem !== null &&
+      (destinationIndex === inputIndex
+        ? sameSlotMutated
+        : inputAfter === null || inputAfter === undefined);
   if (levelBefore !== null && levelAfter !== null && levelAfter !== levelBefore) {
     const spent = levelBefore - levelAfter;
     diagnostics.push(`anvil XP cost: ${spent} levels (${levelBefore} -> ${levelAfter})`);
@@ -3789,25 +4065,45 @@ export async function executeAnvil(
     }
   }
   const windowEvidenceAnvil = transaction.evidence(synced);
-  if (completed && transaction.cursor() === null) {
+  if (cursorAfter === null) {
     await closeIfActive(execution, transaction.window);
-  } else if (transaction.cursor() !== null) {
+  } else {
     diagnostics.push("the anvil window was left open because the cursor holds items");
   }
+  const cleanPreCommitRefusal = !interrupted && !committed && preCommitStopReason !== null && stagedRestored;
+  const summary = previewOnly
+    ? preCommitStopReason !== null
+      ? `anvil preview failed (${preCommitStopReason}) for ${input.name}`
+      : previewResult === null
+        ? `anvil preview: no valid result for ${input.name}`
+        : `anvil preview: ${formatObservedItemLabel(previewResult)} (cost=${repairCost ?? "unknown"} lvl, xp_lvl=${levelBefore ?? "unknown"})`
+    : completed && resultItem !== undefined && resultItem !== null
+      ? `anvil ${request.expectedBlock}: ${input.name} -> ${formatObservedItemLabel(resultItem)}${repairCost !== null ? ` (${repairCost} lvl)` : ""}`
+      : `anvil ${request.expectedBlock}: ${input.name}${request.rename === undefined ? "" : ` -> ${request.rename}`}${preCommitStopReason !== null ? ` (${preCommitStopReason})` : ""}`;
   return outcome({
     status: interrupted ? "unknown" : completed ? "completed" : "failed",
     sdkOutcome: interrupted ? "unknown" : "returned",
-    observedOutcome: completed ? "confirmed" : "unknown",
-    stopReason: completed ? null : interrupted ? execution.abortCause() ?? "aborted" : "anvil_unconfirmed",
-    expectedEffects: Object.freeze([
-      expectedSlotEffect(request.destination, {
-        rename: request.rename ?? null,
-        input: input.name,
-        expected: request.expectedResult ?? null,
-      }),
-    ]),
+    observedOutcome: completed ? "confirmed" : cleanPreCommitRefusal ? "not_observed" : "unknown",
+    stopReason: completed
+      ? null
+      : interrupted
+        ? execution.abortCause() ?? "aborted"
+        : preCommitStopReason ?? "anvil_unconfirmed",
+    expectedEffects: Object.freeze(
+      destinationRef === undefined
+        ? []
+        : [
+            expectedSlotEffect(destinationRef, {
+              rename: request.rename ?? null,
+              input: input.name,
+              expected: request.expectedResult ?? null,
+            }),
+          ]
+    ),
     observedEffects: Object.freeze([
-      observedSlotEffect(request.destination, resultItem, execution.now()),
+      ...(destinationRef === undefined
+        ? []
+        : [observedSlotEffect(destinationRef, resultItem, execution.now())]),
       ...(levelBefore !== null && levelAfter !== null
         ? [
             Object.freeze({
@@ -3820,15 +4116,13 @@ export async function executeAnvil(
           ]
         : []),
     ]),
-    effectsKnown: completed,
-    attribution: completed ? "exact_target_effect" : "unknown",
+    effectsKnown: completed || cleanPreCommitRefusal,
+    attribution: completed ? "exact_target_effect" : cleanPreCommitRefusal ? "not_observed" : "unknown",
     evidenceRefs: Object.freeze([`window:${before.sessionId}:anvil`]),
     window: windowEvidenceAnvil,
     effectAccounting: Object.freeze({
-      // A rename transforms the input; a second repair material is consumed.
-      // Nothing is charged when the operation did not complete.
       consumed: Object.freeze(
-        completed
+        !previewOnly && completed
           ? deltas
               .filter(
                 (entry) =>
@@ -3842,9 +4136,7 @@ export async function executeAnvil(
       produced: Object.freeze([]),
       moved: Object.freeze([]),
       transformed: Object.freeze(
-        completed
-          ? [change(input.name, input.count, input.count)]
-          : []
+        !previewOnly && completed ? [change(input.name, input.count, input.count)] : []
       ),
       residual: Object.freeze(
         after.slots
@@ -3855,7 +4147,7 @@ export async function executeAnvil(
       ),
     }),
     diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
-    summary: `anvil ${request.expectedBlock}: ${input.name}${request.rename === undefined ? "" : ` -> ${request.rename}`}`,
+    summary,
   });
 }
 
@@ -3865,14 +4157,37 @@ function enchantmentAccepts(type: string): boolean {
   return type.startsWith("minecraft:enchant");
 }
 
+function didEnchantmentMutateItem(
+  beforeItem: MinecraftObservedItem,
+  current: MinecraftObservedItem | null | undefined
+): boolean {
+  if (current === undefined || current === null) return false;
+  if ((current.enchants?.length ?? 0) > (beforeItem.enchants?.length ?? 0)) return true;
+  if (current.name !== beforeItem.name) return true;
+  if (current.nbtHash !== null && current.nbtHash !== beforeItem.nbtHash) return true;
+  return false;
+}
+
 export async function executeEnchant(
   execution: MinecraftActionExecution,
   request: MinecraftEnchantActionRequest,
   context: MinecraftWindowContext
 ): Promise<MinecraftActionOutcome> {
   const bot = execution.bot;
-  if (request.option !== 0 && request.option !== 1 && request.option !== 2) {
-    reject("invalid_input", "option must be 0, 1 or 2");
+  const previewOnly = request.previewOnly === true;
+  if (!previewOnly) {
+    if (request.option !== 0 && request.option !== 1 && request.option !== 2) {
+      reject("invalid_input", "option must be 0, 1 or 2");
+    }
+    if (request.lapis === undefined) {
+      reject("invalid_input", "lapis slot is required unless previewOnly is true");
+    }
+    if (request.destination === undefined) {
+      reject("invalid_input", "destination slot is required unless previewOnly is true");
+    }
+    if (typeof bot.write !== "function") {
+      reject("unsupported", "the transport cannot send the enchant packet");
+    }
   }
   if (typeof bot.openEnchantmentTable !== "function") {
     reject("unsupported", "the transport cannot open an enchanting table");
@@ -3888,159 +4203,386 @@ export async function executeEnchant(
   );
   const transaction = opened.transaction;
   const initial = transaction.observe();
-  if (initial.inventoryStart < 2) reject("unexpected_window", "the opened window is not an enchanting table");
+  if (initial.inventoryStart < 2) {
+    return closeOpenedZeroClickFailure(
+      execution,
+      transaction.window,
+      "unexpected_window",
+      "the opened window is not an enchanting table"
+    );
+  }
   const itemIndex = transaction.resolve(request.item);
-  const lapisIndex = transaction.resolve(request.lapis);
-  if (itemIndex === null || lapisIndex === null) reject("slot_unavailable", "the enchanting slots are not addressable");
+  if (itemIndex === null) {
+    return closeOpenedZeroClickFailure(
+      execution,
+      transaction.window,
+      "slot_unavailable",
+      "the enchanting item slot is not addressable"
+    );
+  }
   const item = transaction.itemAt(itemIndex);
-  const lapis = transaction.itemAt(lapisIndex);
-  if (item === undefined || item === null) reject("item_slot_empty", "the enchanting target is empty");
-  if (lapis === undefined || lapis === null) reject("lapis_slot_empty", "the lapis slot is empty");
-  if (lapis.name !== "lapis_lazuli") reject("invalid_lapis", `expected lapis_lazuli, got ${lapis.name}`);
-  const lapisNeeded = request.option + 1;
-  if (lapis.count < lapisNeeded) reject("insufficient_lapis", `need ${lapisNeeded} lapis`);
-  const destinationIndex = transaction.resolve(request.destination);
-  if (destinationIndex === null) reject("destination_slot_unavailable", "the enchant destination is not addressable");
+  if (item === undefined || item === null) {
+    return closeOpenedZeroClickFailure(
+      execution,
+      transaction.window,
+      "item_slot_empty",
+      "the enchanting target is empty"
+    );
+  }
+  if ((item.enchants !== null && item.enchants.length > 0) || item.name === "enchanted_book") {
+    return closeOpenedZeroClickFailure(
+      execution,
+      transaction.window,
+      "item_already_enchanted",
+      `${item.name} already has enchantments; an enchanting table only enchants unenchanted items (use anvil.operate to combine)`
+    );
+  }
+  const selectedOption = (request.option ?? 0) as 0 | 1 | 2;
+  const lapisNeeded = (selectedOption + 1) as 1 | 2 | 3;
+  let lapisIndex: number | null = null;
+  let lapis: MinecraftObservedItem | null = null;
+  let destinationIndex: number | null = null;
+  if (!previewOnly) {
+    lapisIndex = transaction.resolve(request.lapis!);
+    destinationIndex = transaction.resolve(request.destination!);
+    if (lapisIndex === null) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "slot_unavailable",
+        "the lapis slot is not addressable"
+      );
+    }
+    if (lapisIndex === itemIndex) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "invalid_input",
+        "item and lapis cannot reference the same slot"
+      );
+    }
+    if (destinationIndex === null) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "destination_slot_unavailable",
+        "the enchant destination is not addressable"
+      );
+    }
+    const lapisObserved = transaction.itemAt(lapisIndex);
+    if (lapisObserved === undefined || lapisObserved === null) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "lapis_slot_empty",
+        "the lapis slot is empty"
+      );
+    }
+    if (lapisObserved.name !== "lapis_lazuli") {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "invalid_lapis",
+        `expected lapis_lazuli, got ${lapisObserved.name}`
+      );
+    }
+    if (lapisObserved.count < lapisNeeded) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "insufficient_lapis",
+        `option ${selectedOption} needs ${lapisNeeded} lapis_lazuli, slot holds ${lapisObserved.count}`
+      );
+    }
+    lapis = lapisObserved;
+    // Enchanted output is a unique non-stacking item; destination must be empty or freed by staging.
+    const existingDest = transaction.itemAt(destinationIndex);
+    const destWillClear =
+      (destinationIndex === itemIndex && item.count === 1) ||
+      (destinationIndex === lapisIndex && lapis.count === lapisNeeded);
+    if (existingDest !== undefined && existingDest !== null && !destWillClear) {
+      return closeOpenedZeroClickFailure(
+        execution,
+        transaction.window,
+        "destination_mismatch",
+        `the enchant destination slot holds ${existingDest.name} x${existingDest.count}; choose an empty slot or the item's own slot when count is 1`
+      );
+    }
+  }
+
   const levelBefore = xpLevelOf(bot);
   execution.markStarted();
   const before = transaction.observe();
   const diagnostics: string[] = [];
   let interrupted = false;
   let enchantObserved = false;
+  let committed = false;
+  let preCommitStopReason: string | null = null;
+  let optionsSummary = "";
   let expectedEnchantMatched = request.expectedEnchantment === undefined;
+  const tracker = attachEnchantingTableTracker(
+    bot,
+    transaction.window,
+    initial.windowId,
+    execution.now
+  );
   try {
-    await moveExact(transaction, execution, itemIndex, 0, item.count, item, itemIndex);
-    await moveExact(transaction, execution, lapisIndex, 1, lapisNeeded, lapis, lapisIndex);
-    const ready = await waitForState(
-      execution,
-      () => {
-        if (!isRecord(transaction.window)) return false;
-        const enchantments = (transaction.window as { enchantments?: unknown }).enchantments;
-        if (!Array.isArray(enchantments)) return true;
-        const option = enchantments[request.option];
-        return isRecord(option) && finiteNumber(option.level) !== null && (finiteNumber(option.level) ?? -1) >= 0;
-      },
-      2000
-    );
-    if (!ready) diagnostics.push("the enchanting options were not observed; the requested option is still sent");
-    if (isRecord(transaction.window)) {
-      const enchantments = (transaction.window as { enchantments?: unknown }).enchantments;
-      if (Array.isArray(enchantments)) {
-        const option = enchantments[request.option];
-        if (isRecord(option)) {
-          const cost = finiteNumber(option.level);
-          if (cost !== null && request.maxXpLevels !== undefined && cost > request.maxXpLevels) {
-            reject("xp_cost_exceeds_authorization", `the option requires ${cost} levels`);
+    tracker.resetForPlacement();
+    // Enchanting table slot 0 accepts at most 1 item (important for stacked books).
+    const moveTarget = await moveExact(transaction, execution, itemIndex, 0, 1, item, itemIndex);
+    diagnostics.push(...moveTarget.diagnostics);
+    if (moveTarget.interrupted) {
+      interrupted = true;
+    } else if (!moveTarget.verified) {
+      preCommitStopReason = "staging_failed";
+      diagnostics.push("failed to place 1 target item into enchanting slot 0");
+    }
+    if (!interrupted && preCommitStopReason === null && !previewOnly && lapisIndex !== null && lapis !== null) {
+      const moveLapis = await moveExact(
+        transaction,
+        execution,
+        lapisIndex,
+        1,
+        lapisNeeded,
+        lapis,
+        lapisIndex
+      );
+      diagnostics.push(...moveLapis.diagnostics);
+      if (moveLapis.interrupted) {
+        interrupted = true;
+      } else if (!moveLapis.verified) {
+        preCommitStopReason = "staging_failed";
+        diagnostics.push("failed to place lapis_lazuli into enchanting slot 1");
+      }
+    }
+    if (!interrupted && preCommitStopReason === null) {
+      const ready = await waitForState(execution, () => tracker.isSettled(), 2000);
+      const options = tracker.readOptions();
+      optionsSummary = formatEnchantingOptionsSummary(options);
+      if (tracker.hasOptionChannel()) {
+        diagnostics.push(`table options: ${optionsSummary}`);
+      } else if (!ready) {
+        diagnostics.push("the enchanting options were not observed; the requested option is still sent");
+      }
+
+      if (previewOnly) {
+        // Preview only: never send enchant_item; return slot 0 item cleanly below.
+      } else if (tracker.hasOptionChannel()) {
+        const allZero = options.every((opt) => opt.requiredLevel === 0);
+        const chosen = options[selectedOption]!;
+        if (allZero) {
+          preCommitStopReason = "item_not_enchantable";
+          diagnostics.push(
+            `${item.name} produced no enchantable options (all 3 slots at level 0)`
+          );
+        } else if (chosen.requiredLevel !== null && chosen.requiredLevel <= 0) {
+          preCommitStopReason = "option_unavailable";
+          diagnostics.push(`option ${selectedOption} is unavailable (required level 0)`);
+        } else if (
+          chosen.requiredLevel !== null &&
+          request.maxXpLevels !== undefined &&
+          chosen.requiredLevel > request.maxXpLevels
+        ) {
+          preCommitStopReason = "xp_cost_exceeds_authorization";
+          diagnostics.push(
+            `option ${selectedOption} requires level ${chosen.requiredLevel} (spends ${lapisNeeded} levels + ${lapisNeeded} lapis), exceeding maxXpLevels=${request.maxXpLevels}`
+          );
+        } else if (
+          chosen.requiredLevel !== null &&
+          levelBefore !== null &&
+          levelBefore < chosen.requiredLevel
+        ) {
+          preCommitStopReason = "insufficient_xp";
+          diagnostics.push(
+            `option ${selectedOption} requires level ${chosen.requiredLevel} and the player has ${levelBefore}`
+          );
+        }
+      }
+
+      if (!previewOnly && preCommitStopReason === null && destinationIndex !== null) {
+        committed = true;
+        const windowId = initial.windowId;
+        execution.runSdk(() =>
+          bot.write?.("enchant_item", buildEnchantItemPacket(windowId, selectedOption))
+        );
+        const changed = await waitForState(
+          execution,
+          () => didEnchantmentMutateItem(item, transaction.itemAt(0)),
+          3000
+        );
+        enchantObserved = changed;
+        if (!changed) {
+          diagnostics.push("the enchanted item did not expose a changed enchantment/NBT readback");
+        }
+        const enchanted = transaction.itemAt(0);
+        if (enchanted !== undefined && enchanted !== null) {
+          if (changed && request.expectedEnchantment !== undefined) {
+            const targetId = request.expectedEnchantment.trim().toLowerCase().replace(/^minecraft:/, "");
+            const enchants = enchanted.enchants ?? [];
+            expectedEnchantMatched = enchants.some((entry) =>
+              entry.toLowerCase().replace(/^minecraft:/, "").includes(targetId)
+            );
+            if (!expectedEnchantMatched) {
+              diagnostics.push(
+                `expected enchantment "${request.expectedEnchantment}" was not found in readback (${(enchanted.enchantLabels ?? enchants).join(", ") || "none"})`
+              );
+            }
           }
-          if (cost !== null && levelBefore !== null && levelBefore < cost) {
-            reject("insufficient_xp", `the option requires ${cost} levels and the player has ${levelBefore}`);
+          const targetSlot = changed ? destinationIndex : itemIndex;
+          const destNow = transaction.itemAt(targetSlot);
+          const canMoveOut =
+            destNow === null ||
+            (destNow !== undefined &&
+              sameItemState(destNow, enchanted) &&
+              destNow.count + enchanted.count <= 64);
+          if (canMoveOut) {
+            await transaction.click(0, 0, 0);
+            await transaction.click(targetSlot, 0, 0);
+          } else {
+            diagnostics.push(
+              `could not move slot 0 (${enchanted.name}) into slot ${targetSlot}; left in table for close return`
+            );
           }
         }
       }
     }
-    if (typeof bot.write !== "function") reject("unsupported", "the transport cannot send the enchant packet");
-    const windowId = initial.windowId;
-    execution.runSdk(() =>
-      bot.write?.("enchant_item", { windowId, enchant: request.option })
-    );
-    const changed = await waitForState(
-      execution,
-      () => {
-        const current = transaction.itemAt(0);
-        return (
-          current !== undefined &&
-          current !== null &&
-          (current.nbtHash !== null || (current.enchants?.length ?? 0) > 0)
+
+    if (!interrupted && bot.currentWindow === transaction.window) {
+      if (previewOnly || preCommitStopReason !== null || (committed && !enchantObserved)) {
+        interrupted = await returnStagedSlots(
+          transaction,
+          execution,
+          [
+            { stationSlot: 0, returnIndex: itemIndex },
+            { stationSlot: 1, returnIndex: lapisIndex },
+          ],
+          diagnostics
         );
-      },
-      3000
-    );
-    enchantObserved = changed;
-    if (!changed) diagnostics.push("the enchanted item did not expose a changed NBT/enchantment readback");
-    const enchanted = transaction.itemAt(0);
-    if (enchanted !== undefined && enchanted !== null) {
-      if (request.expectedEnchantment !== undefined) {
-        const enchants = enchanted.enchants ?? [];
-        expectedEnchantMatched = enchants.some((entry) => entry.includes(request.expectedEnchantment as string));
-        if (!expectedEnchantMatched) {
-          diagnostics.push("the expected enchantment id was not found in the item readback");
-        }
+      } else if (committed && lapisIndex !== null) {
+        interrupted = await returnStagedSlots(
+          transaction,
+          execution,
+          [{ stationSlot: 1, returnIndex: lapisIndex }],
+          diagnostics
+        );
       }
-      const destination = transaction.itemAt(destinationIndex);
-      if (destination !== undefined && destination !== null && !sameItemState(destination, enchanted)) {
-        reject("destination_mismatch", "the enchant destination holds a different item");
-      }
-      if (destination !== undefined && destination !== null && destination.count + enchanted.count > 64) {
-        reject("destination_capacity", "the enchant destination is full");
-      }
-      await transaction.click(0, 0, 0);
-      await transaction.click(destinationIndex, 0, 0);
     }
   } catch (error) {
     if (error instanceof MinecraftActionInterruption) {
       interrupted = true;
-      await returnCursor(transaction, execution, destinationIndex);
+      await returnCursor(transaction, execution, destinationIndex ?? itemIndex);
     } else {
       throw error;
     }
+  } finally {
+    tracker.dispose();
   }
   const synced = interrupted ? false : await transaction.sync().catch(() => false);
   const after = transaction.observe();
   const levelAfter = xpLevelOf(bot);
-  const deltas = totalDeltas(before, after);
-  const destination = transaction.itemAt(destinationIndex);
-  const completed =
-    !interrupted &&
-    destination !== undefined &&
-    destination !== null &&
-    transaction.cursor() === null &&
-    enchantObserved &&
-    expectedEnchantMatched;
+  const destinationRef = request.destination;
+  const destination = destinationIndex === null ? null : transaction.itemAt(destinationIndex);
+  const slot0After = transaction.itemAt(0);
+  const slot1After = transaction.itemAt(1);
+  const cursorAfter = transaction.cursor();
+  const stagedRestored = slot0After === null && slot1After === null && cursorAfter === null;
+  const completed = previewOnly
+    ? !interrupted && preCommitStopReason === null && stagedRestored
+    : !interrupted &&
+      committed &&
+      preCommitStopReason === null &&
+      destination !== undefined &&
+      destination !== null &&
+      cursorAfter === null &&
+      enchantObserved &&
+      expectedEnchantMatched;
   if (levelBefore !== null && levelAfter !== null && levelAfter !== levelBefore) {
-    diagnostics.push(`enchant XP cost: ${levelBefore - levelAfter} levels`);
+    diagnostics.push(`enchant XP cost: ${levelBefore - levelAfter} levels (${levelBefore} -> ${levelAfter})`);
   }
   const windowEvidenceEnchant = transaction.evidence(synced);
-  if (completed) await closeIfActive(execution, transaction.window);
-  else if (transaction.cursor() !== null) diagnostics.push("the enchanting window was left open because the cursor holds items");
+  if (cursorAfter === null) {
+    await closeIfActive(execution, transaction.window);
+  } else {
+    diagnostics.push("the enchanting window was left open because the cursor holds items");
+  }
+  const cleanPreCommitRefusal = !interrupted && !committed && preCommitStopReason !== null && stagedRestored;
+  const resultLabel =
+    destination !== undefined && destination !== null
+      ? formatObservedItemLabel(destination)
+      : item.name;
+  const summary = previewOnly
+    ? preCommitStopReason !== null
+      ? `enchant preview failed (${preCommitStopReason}) for ${item.name}`
+      : `enchant preview for ${item.name} (xp_lvl=${levelBefore ?? "unknown"}): ${optionsSummary || "options unavailable"}`
+    : completed
+      ? `enchant option ${selectedOption} -> ${resultLabel}`
+      : `enchant option ${selectedOption} on ${item.name}${preCommitStopReason !== null ? ` (${preCommitStopReason})` : ""}${optionsSummary ? `; ${optionsSummary}` : ""}`;
   return outcome({
     status: interrupted ? "unknown" : completed ? "completed" : "failed",
     sdkOutcome: interrupted ? "unknown" : "returned",
-    observedOutcome: completed ? "confirmed" : "unknown",
-    stopReason: completed ? null : interrupted ? execution.abortCause() ?? "aborted" : "enchant_unconfirmed",
-    expectedEffects: Object.freeze([
-      expectedSlotEffect(request.destination, {
-        option: request.option,
-        enchantment: request.expectedEnchantment ?? null,
-      }),
-    ]),
+    observedOutcome: completed ? "confirmed" : cleanPreCommitRefusal ? "not_observed" : "unknown",
+    stopReason: completed
+      ? null
+      : interrupted
+        ? execution.abortCause() ?? "aborted"
+        : preCommitStopReason ?? "enchant_unconfirmed",
+    expectedEffects: Object.freeze(
+      destinationRef === undefined
+        ? []
+        : [
+            expectedSlotEffect(destinationRef, {
+              option: selectedOption,
+              enchantment: request.expectedEnchantment ?? null,
+            }),
+          ]
+    ),
     observedEffects: Object.freeze([
-      observedSlotEffect(request.destination, destination, execution.now()),
+      ...(destinationRef === undefined
+        ? []
+        : [observedSlotEffect(destinationRef, destination, execution.now())]),
+      ...(levelBefore !== null && levelAfter !== null
+        ? [
+            Object.freeze({
+              kind: "self.experience",
+              target: "self",
+              observed: { before: levelBefore, after: levelAfter },
+              source: "readback" as const,
+              observedAt: execution.now(),
+            }),
+          ]
+        : []),
     ]),
-    effectsKnown: completed,
-    attribution: completed ? "exact_target_effect" : "unknown",
+    effectsKnown: completed || cleanPreCommitRefusal,
+    attribution: completed ? "exact_target_effect" : cleanPreCommitRefusal ? "not_observed" : "unknown",
     evidenceRefs: Object.freeze([`window:${before.sessionId}:enchant`]),
     window: windowEvidenceEnchant,
     effectAccounting: Object.freeze({
       consumed: Object.freeze(
-        completed ? [change("lapis_lazuli", lapisNeeded, 0)] : []
+        !previewOnly && completed ? [change("lapis_lazuli", lapisNeeded, 0)] : []
       ),
       produced: Object.freeze([]),
       moved: Object.freeze([]),
       transformed: Object.freeze(
-        destination === undefined || destination === null
-          ? []
-          : [
+        !previewOnly && completed && destination !== undefined && destination !== null
+          ? [
               Object.freeze({
                 item: destination.name,
-                before: item.count,
-                after: destination.count,
+                before: 1,
+                after: 1,
                 delta: 0,
               }),
             ]
+          : []
       ),
-      residual: Object.freeze([]),
+      residual: Object.freeze(
+        after.slots
+          .filter((slot) => slot.slot < after.inventoryStart && slot.item !== null)
+          .map((slot) =>
+            change(slot.item?.name ?? "unknown", null, slot.item?.count ?? null)
+          )
+      ),
     }),
     diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
-    summary: `enchant option ${request.option} on ${item.name}`,
+    summary,
   });
 }

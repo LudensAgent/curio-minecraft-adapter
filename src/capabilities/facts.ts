@@ -303,13 +303,25 @@ function backpackMatchesOf(
     readonly potion: string;
     readonly count: number;
   }[];
+  readonly enchantItems: readonly {
+    readonly name: string;
+    readonly slot: number;
+    readonly enchants: readonly string[];
+  }[];
 } {
   const readableObs = observationOf(snapshot, "inventory.empty_slots");
   if (readableObs === null || readableObs.status !== "observed") {
-    return { readable: false, total: 0, matches: Object.freeze([]), potionCounts: Object.freeze([]) };
+    return {
+      readable: false,
+      total: 0,
+      matches: Object.freeze([]),
+      potionCounts: Object.freeze([]),
+      enchantItems: Object.freeze([]),
+    };
   }
   const byItem = new Map<string, { count: number; slots: number[] }>();
   const potionTotals = new Map<string, { name: string; potion: string; count: number }>();
+  const enchantItems: { readonly name: string; readonly slot: number; readonly enchants: readonly string[] }[] = [];
   let total = 0;
   for (const observation of snapshot.observations) {
     const match = /^inventory\.slot\.(\d+)$/.exec(observation.key);
@@ -344,6 +356,12 @@ function backpackMatchesOf(
       potionEntry.count += record.count;
       potionTotals.set(key, potionEntry);
     }
+    if (Array.isArray(record.enchants)) {
+      const labels = record.enchants.filter((e): e is string => typeof e === "string" && e.length > 0);
+      if (labels.length > 0) {
+        enchantItems.push(Object.freeze({ name: record.name, slot, enchants: Object.freeze(labels) }));
+      }
+    }
   }
   const matches = [...byItem.entries()]
     .sort((left, right) => right[1].count - left[1].count || left[0].localeCompare(right[0]))
@@ -362,11 +380,13 @@ function backpackMatchesOf(
         left.potion.localeCompare(right.potion)
     )
     .map((entry) => Object.freeze({ ...entry }));
+  enchantItems.sort((left, right) => left.slot - right.slot || left.name.localeCompare(right.name));
   return {
     readable: true,
     total,
     matches: Object.freeze(matches),
     potionCounts: Object.freeze(potionCounts),
+    enchantItems: Object.freeze(enchantItems),
   };
 }
 
@@ -432,6 +452,10 @@ export async function findItem(
       string,
       readonly { readonly name: string; readonly potion: string; readonly count: number }[]
     >();
+    const containerEnchantItems = new Map<
+      string,
+      readonly { readonly name: string; readonly slot: number; readonly enchants: readonly string[] }[]
+    >();
     let verifiedContainerTotal = 0;
     let unverifiedContainerTotal = 0;
     let otherDimensionContainerTotal = 0;
@@ -445,6 +469,7 @@ export async function findItem(
 
       const itemTotals = new Map<string, { count: number; slots: number[] }>();
       const potionTotals = new Map<string, { name: string; potion: string; count: number }>();
+      const enchantList: { readonly name: string; readonly slot: number; readonly enchants: readonly string[] }[] = [];
       let containerCount = 0;
       let anyWindowItem = false;
       for (const slot of fact.slots) {
@@ -472,6 +497,16 @@ export async function findItem(
             potionTotals.get(potionKey) ?? { name: slot.item.name, potion: slot.item.potion, count: 0 };
           potionEntry.count += slot.item.count;
           potionTotals.set(potionKey, potionEntry);
+        }
+        const labels = slot.item.enchantLabels ?? slot.item.enchants;
+        if (labels !== null && labels !== undefined && labels.length > 0) {
+          enchantList.push(
+            Object.freeze({
+              name: slot.item.name,
+              slot: slot.slot,
+              enchants: Object.freeze([...labels]),
+            })
+          );
         }
       }
       if (!anyWindowItem && fact.dimension === currentDim) {
@@ -512,6 +547,10 @@ export async function findItem(
               .map((entry) => Object.freeze({ ...entry }))
           )
         );
+      }
+      if (enchantList.length > 0) {
+        enchantList.sort((left, right) => left.slot - right.slot || left.name.localeCompare(right.name));
+        containerEnchantItems.set(key, Object.freeze(enchantList));
       }
       matchedContainers.push(
         Object.freeze({
@@ -695,8 +734,15 @@ export async function findItem(
         .map(({ name, potion, count }) => `${name}(${potion}) x${count}`);
       const potionMore = backpack.potionCounts.length - potionItems.length;
       if (potionMore > 0) potionItems.push(`+${potionMore}`);
+      const enchantDetails = backpack.enchantItems
+        .slice(0, 6)
+        .map(({ name, slot, enchants }) => `${name}[${enchants.join(", ")}] s${slot}`);
+      const enchantMore = backpack.enchantItems.length - enchantDetails.length;
+      if (enchantMore > 0) enchantDetails.push(`+${enchantMore}`);
       if (potionItems.length > 0) {
         backpackText += ` [${potionItems.join(", ")}]`;
+      } else if (enchantDetails.length > 0) {
+        backpackText += ` [${enchantDetails.join(", ")}]`;
       } else if (backpack.matches.some((match) => match.item !== normalizedQuery)) {
         const items = backpack.matches.slice(0, 6).map(({ item, count }) => `${item} x${count}`);
         const more = backpack.matches.length - items.length;
@@ -746,7 +792,15 @@ export async function findItem(
                 .slice(0, 4)
                 .map(({ name, potion, count }) => `${name}(${potion}) x${count}`)
                 .join(", ")}${potionTotals.length > 4 ? `, +${potionTotals.length - 4}` : ""})`;
-        return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${potionDetail}${slotText}${freshnessTag}`;
+        const enchantList = containerEnchantItems.get(posKey(entry.dimension, entry.position)) ?? [];
+        const enchantDetail =
+          enchantList.length === 0
+            ? ""
+            : ` (${enchantList
+                .slice(0, 4)
+                .map(({ name, slot, enchants }) => `${name}[${enchants.join(", ")}] w${slot}`)
+                .join(", ")}${enchantList.length > 4 ? `, +${enchantList.length - 4}` : ""})`;
+        return `${entry.blockName}@(${entry.position.x},${entry.position.y},${entry.position.z})${distText} x${entry.count}${potionDetail}${enchantDetail}${slotText}${freshnessTag}`;
       })
       .join(", ");
     const checkedRememberedCount = observedContainerKeys.size;

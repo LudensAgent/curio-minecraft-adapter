@@ -1056,9 +1056,10 @@ interface AnvilInput {
   readonly input: MinecraftSlotRefInput;
   readonly second?: MinecraftSlotRefInput;
   readonly rename?: string;
-  readonly destination: MinecraftSlotRefInput;
+  readonly destination?: MinecraftSlotRefInput;
   readonly expectedResult?: MinecraftItemConstraintInput;
   readonly maxXpLevels?: number;
+  readonly previewOnly?: boolean;
   readonly timeoutMs?: number;
 }
 
@@ -1075,10 +1076,15 @@ function readAnvilInput(inputs: Readonly<Record<string, unknown>>): AnvilInput {
       "destination",
       "expectedResult",
       "maxXpLevels",
+      "previewOnly",
       "timeoutMs",
     ],
-    ["position", "expectedBlock", "input", "destination"]
+    ["position", "expectedBlock", "input"]
   );
+  const previewOnly = readOptionalBoolean(raw.previewOnly, "inputs.previewOnly");
+  if (previewOnly !== true && raw.destination === undefined) {
+    inputFail("inputs.destination", "must be supplied unless previewOnly is true");
+  }
   return {
     position: readPosition(raw.position, "inputs.position"),
     expectedBlock: readEnumString(raw.expectedBlock, "inputs.expectedBlock", [
@@ -1087,7 +1093,9 @@ function readAnvilInput(inputs: Readonly<Record<string, unknown>>): AnvilInput {
       "damaged_anvil",
     ]),
     input: readSlotRef(raw.input, "inputs.input"),
-    destination: readSlotRef(raw.destination, "inputs.destination"),
+    ...(raw.destination === undefined
+      ? {}
+      : { destination: readSlotRef(raw.destination, "inputs.destination") }),
     ...(raw.second === undefined
       ? {}
       : { second: readSlotRef(raw.second, "inputs.second") }),
@@ -1112,6 +1120,7 @@ function readAnvilInput(inputs: Readonly<Record<string, unknown>>): AnvilInput {
             100
           ),
         }),
+    ...(previewOnly === undefined ? {} : { previewOnly }),
     ...(raw.timeoutMs === undefined
       ? {}
       : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 30_000) }),
@@ -1124,11 +1133,12 @@ interface EnchantInput {
   readonly position: MinecraftBasePosition;
   readonly expectedBlock: string;
   readonly item: MinecraftSlotRefInput;
-  readonly lapis: MinecraftSlotRefInput;
-  readonly option: number;
-  readonly destination: MinecraftSlotRefInput;
+  readonly lapis?: MinecraftSlotRefInput;
+  readonly option?: number;
+  readonly destination?: MinecraftSlotRefInput;
   readonly expectedEnchantment?: string;
   readonly maxXpLevels?: number;
+  readonly previewOnly?: boolean;
   readonly timeoutMs?: number;
 }
 
@@ -1147,19 +1157,36 @@ function readEnchantInput(
       "destination",
       "expectedEnchantment",
       "maxXpLevels",
+      "previewOnly",
       "timeoutMs",
     ],
-    ["position", "expectedBlock", "item", "lapis", "option", "destination"]
+    ["position", "expectedBlock", "item"]
   );
+  const previewOnly = readOptionalBoolean(raw.previewOnly, "inputs.previewOnly");
+  if (previewOnly !== true) {
+    if (raw.lapis === undefined) {
+      inputFail("inputs.lapis", "must be supplied unless previewOnly is true");
+    }
+    if (raw.option === undefined) {
+      inputFail("inputs.option", "must be supplied unless previewOnly is true");
+    }
+    if (raw.destination === undefined) {
+      inputFail("inputs.destination", "must be supplied unless previewOnly is true");
+    }
+  }
   return {
     position: readPosition(raw.position, "inputs.position"),
     expectedBlock: readEnumString(raw.expectedBlock, "inputs.expectedBlock", [
       "enchanting_table",
     ]),
     item: readSlotRef(raw.item, "inputs.item"),
-    lapis: readSlotRef(raw.lapis, "inputs.lapis"),
-    option: readInteger(raw.option, "inputs.option", 0, 2),
-    destination: readSlotRef(raw.destination, "inputs.destination"),
+    ...(raw.lapis === undefined ? {} : { lapis: readSlotRef(raw.lapis, "inputs.lapis") }),
+    ...(raw.option === undefined
+      ? {}
+      : { option: readInteger(raw.option, "inputs.option", 0, 2) }),
+    ...(raw.destination === undefined
+      ? {}
+      : { destination: readSlotRef(raw.destination, "inputs.destination") }),
     ...(raw.expectedEnchantment === undefined
       ? {}
       : {
@@ -1178,6 +1205,7 @@ function readEnchantInput(
             100
           ),
         }),
+    ...(previewOnly === undefined ? {} : { previewOnly }),
     ...(raw.timeoutMs === undefined
       ? {}
       : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 30_000) }),
@@ -2230,9 +2258,10 @@ export function createActionTemplates(
         input: "{namespace, slot}",
         second: "{namespace, slot}",
         rename: "string",
-        destination: "{namespace, slot}",
+        destination: "{namespace, slot} (optional when previewOnly=true)",
         expectedResult: "observed item constraint",
         maxXpLevels: "0–100",
+        previewOnly: "optional boolean (inspect output and XP cost without spending)",
         timeoutMs: TIMEOUT(30_000),
       },
       evidence: [
@@ -2245,7 +2274,7 @@ export function createActionTemplates(
           position: input.position,
           expectedBlock: input.expectedBlock as never,
           input: input.input,
-          destination: input.destination,
+          ...(input.destination === undefined ? {} : { destination: input.destination }),
           ...(input.second === undefined ? {} : { second: input.second }),
           ...(input.rename === undefined ? {} : { rename: input.rename }),
           ...(input.expectedResult === undefined
@@ -2254,6 +2283,7 @@ export function createActionTemplates(
           ...(input.maxXpLevels === undefined
             ? {}
             : { maxXpLevels: input.maxXpLevels }),
+          ...(input.previewOnly === undefined ? {} : { previewOnly: input.previewOnly }),
           ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
           ...signalOf(request),
         }),
@@ -2266,17 +2296,18 @@ export function createActionTemplates(
       noun: "enchanting operation",
       preconditions: [
         "the exact enchanting table matches expectedBlock and is in reach",
-        "the chosen option is 0–2 and the authorized XP level bound is respected",
+        "either previewOnly=true or option (0–2), lapis, destination, and maxXpLevels are supplied",
       ],
       inputConstraints: {
         position: "integer x/y/z",
         expectedBlock: "enchanting_table",
         item: "{namespace, slot}",
-        lapis: "{namespace, slot}",
-        option: "0–2",
-        destination: "{namespace, slot}",
+        lapis: "{namespace, slot} (optional when previewOnly=true)",
+        option: "0–2 (optional when previewOnly=true)",
+        destination: "{namespace, slot} (optional when previewOnly=true)",
         expectedEnchantment: "enchantment id",
         maxXpLevels: "0–100",
+        previewOnly: "optional boolean (inspect 3 table options without spending)",
         timeoutMs: TIMEOUT(30_000),
       },
       evidence: [
@@ -2289,15 +2320,16 @@ export function createActionTemplates(
           position: input.position,
           expectedBlock: input.expectedBlock as never,
           item: input.item,
-          lapis: input.lapis,
-          option: input.option as 0 | 1 | 2,
-          destination: input.destination,
+          ...(input.lapis === undefined ? {} : { lapis: input.lapis }),
+          ...(input.option === undefined ? {} : { option: input.option as 0 | 1 | 2 }),
+          ...(input.destination === undefined ? {} : { destination: input.destination }),
           ...(input.expectedEnchantment === undefined
             ? {}
             : { expectedEnchantment: input.expectedEnchantment }),
           ...(input.maxXpLevels === undefined
             ? {}
             : { maxXpLevels: input.maxXpLevels }),
+          ...(input.previewOnly === undefined ? {} : { previewOnly: input.previewOnly }),
           ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
           ...signalOf(request),
         }),
