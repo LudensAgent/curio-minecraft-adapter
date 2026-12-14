@@ -23,6 +23,8 @@ export interface TrackedExplosionCrater {
   readonly floorY: number;
   readonly recordedAt: number;
   readonly affectedBlockCount: number;
+  /** Exact solid block coordinates destroyed by the blast when pre-explosion world state was observed. */
+  readonly destroyedCells?: readonly ExplosionCraterCoord[];
 }
 
 export interface RecordExplosionCraterInput {
@@ -31,6 +33,8 @@ export interface RecordExplosionCraterInput {
   readonly radius?: number;
   readonly affectedBlockCount: number;
   readonly affectedBlocks?: readonly ExplosionCraterCoord[];
+  /** Observed pre-explosion solid blocks cleared by the blast (excludes already-air offsets). */
+  readonly destroyedBlocks?: readonly ExplosionCraterCoord[];
   readonly recordedAt: number;
 }
 
@@ -45,6 +49,7 @@ const MERGE_HORIZONTAL_RADIUS = 5;
 const MERGE_VERTICAL_RADIUS = 5;
 const MIN_AFFECTED_BLOCK_COUNT = 8;
 const MIN_AFFECTED_BLOCKS_LIST = 4;
+const MAX_TRACKED_CRATER_CELLS = 256;
 const MAX_SCAN_CELLS_PER_CRATER = 512;
 const MIN_OBSERVED_CELLS_FOR_RESOLUTION = 6;
 const RESOLVED_OPEN_CELL_THRESHOLD = 2;
@@ -73,7 +78,7 @@ const NON_SOLID_CRATER_BLOCKS: ReadonlySet<string> = new Set([
   "snow",
 ]);
 
-function isOpenCraterBlock(block: string | null): boolean {
+export function isOpenCraterBlock(block: string | null): boolean {
   if (block === null) return true;
   const bare = block.startsWith("minecraft:") ? block.slice("minecraft:".length) : block;
   return NON_SOLID_CRATER_BLOCKS.has(bare);
@@ -92,61 +97,119 @@ function isIntCoord(value: unknown): value is ExplosionCraterCoord {
   );
 }
 
+function dedupeCraterCells(
+  cells: readonly ExplosionCraterCoord[],
+  cap: number
+): readonly ExplosionCraterCoord[] {
+  const unique: ExplosionCraterCoord[] = [];
+  const seen = new Set<string>();
+  for (const cell of cells) {
+    if (!isIntCoord(cell)) continue;
+    const key = `${cell.x},${cell.y},${cell.z}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(Object.freeze({ x: cell.x, y: cell.y, z: cell.z }));
+    if (unique.length >= cap) break;
+  }
+  return Object.freeze(unique);
+}
+
+function boundsOfCells(cells: readonly ExplosionCraterCoord[]): ExplosionCraterBounds {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  for (const block of cells) {
+    if (block.x < minX) minX = block.x;
+    if (block.x > maxX) maxX = block.x;
+    if (block.y < minY) minY = block.y;
+    if (block.y > maxY) maxY = block.y;
+    if (block.z < minZ) minZ = block.z;
+    if (block.z > maxZ) maxZ = block.z;
+  }
+  return {
+    min: { x: minX, y: minY, z: minZ },
+    max: { x: maxX, y: maxY, z: maxZ },
+  };
+}
+
 export function recordExplosionCrater(
   existing: readonly TrackedExplosionCrater[],
   input: RecordExplosionCraterInput
 ): readonly TrackedExplosionCrater[] {
-  const listedCount = input.affectedBlocks?.length ?? 0;
-  if (
-    input.dimension === "unknown" ||
-    (input.affectedBlockCount < MIN_AFFECTED_BLOCK_COUNT && listedCount < MIN_AFFECTED_BLOCKS_LIST)
-  ) {
-    return existing;
-  }
+  if (input.dimension === "unknown") return existing;
 
-  const center: ExplosionCraterCoord = {
-    x: Math.round(input.position.x),
-    y: Math.round(input.position.y),
-    z: Math.round(input.position.z),
-  };
+  const destroyedCells =
+    input.destroyedBlocks === undefined
+      ? undefined
+      : dedupeCraterCells(input.destroyedBlocks, MAX_TRACKED_CRATER_CELLS);
 
-  let minX: number;
-  let maxX: number;
-  let minY: number;
-  let maxY: number;
-  let minZ: number;
-  let maxZ: number;
-  if (input.affectedBlocks !== undefined && input.affectedBlocks.length > 0) {
-    minX = Infinity;
-    maxX = -Infinity;
-    minY = Infinity;
-    maxY = -Infinity;
-    minZ = Infinity;
-    maxZ = -Infinity;
-    for (const block of input.affectedBlocks) {
-      if (block.x < minX) minX = block.x;
-      if (block.x > maxX) maxX = block.x;
-      if (block.y < minY) minY = block.y;
-      if (block.y > maxY) maxY = block.y;
-      if (block.z < minZ) minZ = block.z;
-      if (block.z > maxZ) maxZ = block.z;
+  if (destroyedCells !== undefined) {
+    if (destroyedCells.length < MIN_REPORTED_OPEN_CELLS) {
+      return existing;
     }
   } else {
-    const r = Math.min(4, Math.max(2, Math.ceil(input.radius ?? 3)));
-    minX = center.x - r;
-    maxX = center.x + r;
-    minY = center.y - Math.min(3, r);
-    maxY = center.y;
-    minZ = center.z - r;
-    maxZ = center.z + r;
+    const listedCount = input.affectedBlocks?.length ?? 0;
+    if (input.affectedBlockCount < MIN_AFFECTED_BLOCK_COUNT && listedCount < MIN_AFFECTED_BLOCKS_LIST) {
+      return existing;
+    }
   }
 
-  const rimY = Math.max(center.y, maxY);
-  const floorY = Math.min(center.y - 1, minY);
-  const nextBounds: ExplosionCraterBounds = {
-    min: { x: minX, y: floorY, z: minZ },
-    max: { x: maxX, y: rimY, z: maxZ },
-  };
+  let center: ExplosionCraterCoord;
+  let nextBounds: ExplosionCraterBounds;
+  let rimY: number;
+  let floorY: number;
+  let recordedAffectedCount: number;
+
+  if (destroyedCells !== undefined) {
+    nextBounds = boundsOfCells(destroyedCells);
+    rimY = nextBounds.max.y;
+    floorY = nextBounds.min.y;
+    center = {
+      x: Math.round((nextBounds.min.x + nextBounds.max.x) / 2),
+      y: Math.round((floorY + rimY) / 2),
+      z: Math.round((nextBounds.min.z + nextBounds.max.z) / 2),
+    };
+    recordedAffectedCount = destroyedCells.length;
+  } else {
+    center = {
+      x: Math.round(input.position.x),
+      y: Math.round(input.position.y),
+      z: Math.round(input.position.z),
+    };
+    let minX: number;
+    let maxX: number;
+    let minY: number;
+    let maxY: number;
+    let minZ: number;
+    let maxZ: number;
+    if (input.affectedBlocks !== undefined && input.affectedBlocks.length > 0) {
+      const box = boundsOfCells(input.affectedBlocks);
+      minX = box.min.x;
+      maxX = box.max.x;
+      minY = box.min.y;
+      maxY = box.max.y;
+      minZ = box.min.z;
+      maxZ = box.max.z;
+    } else {
+      const r = Math.min(4, Math.max(2, Math.ceil(input.radius ?? 3)));
+      minX = center.x - r;
+      maxX = center.x + r;
+      minY = center.y - Math.min(3, r);
+      maxY = center.y;
+      minZ = center.z - r;
+      maxZ = center.z + r;
+    }
+    rimY = Math.max(center.y, maxY);
+    floorY = Math.min(center.y - 1, minY);
+    nextBounds = {
+      min: { x: minX, y: floorY, z: minZ },
+      max: { x: maxX, y: rimY, z: maxZ },
+    };
+    recordedAffectedCount = input.affectedBlockCount;
+  }
 
   const mergeIndex = existing.findIndex(
     (item) =>
@@ -158,34 +221,59 @@ export function recordExplosionCrater(
   const updated: TrackedExplosionCrater[] = [...existing];
   if (mergeIndex >= 0) {
     const prior = updated[mergeIndex]!;
-    const mergedRimY = Math.max(prior.rimY, rimY);
-    const mergedFloorY = Math.min(prior.floorY, floorY);
-    const mergedBounds: ExplosionCraterBounds = {
-      min: {
-        x: Math.min(prior.bounds.min.x, nextBounds.min.x),
-        y: mergedFloorY,
-        z: Math.min(prior.bounds.min.z, nextBounds.min.z),
-      },
-      max: {
-        x: Math.max(prior.bounds.max.x, nextBounds.max.x),
-        y: mergedRimY,
-        z: Math.max(prior.bounds.max.z, nextBounds.max.z),
-      },
-    };
-    updated[mergeIndex] = Object.freeze({
-      id: prior.id,
-      dimension: prior.dimension,
-      center: {
-        x: Math.round((mergedBounds.min.x + mergedBounds.max.x) / 2),
-        y: Math.round((mergedFloorY + mergedRimY) / 2),
-        z: Math.round((mergedBounds.min.z + mergedBounds.max.z) / 2),
-      },
-      bounds: mergedBounds,
-      rimY: mergedRimY,
-      floorY: mergedFloorY,
-      recordedAt: Math.max(prior.recordedAt, input.recordedAt),
-      affectedBlockCount: Math.max(prior.affectedBlockCount, input.affectedBlockCount),
-    });
+    const mergedCells =
+      prior.destroyedCells !== undefined && destroyedCells !== undefined
+        ? dedupeCraterCells([...prior.destroyedCells, ...destroyedCells], MAX_TRACKED_CRATER_CELLS)
+        : undefined;
+    if (mergedCells !== undefined) {
+      const mergedBounds = boundsOfCells(mergedCells);
+      const mergedRimY = mergedBounds.max.y;
+      const mergedFloorY = mergedBounds.min.y;
+      updated[mergeIndex] = Object.freeze({
+        id: prior.id,
+        dimension: prior.dimension,
+        center: {
+          x: Math.round((mergedBounds.min.x + mergedBounds.max.x) / 2),
+          y: Math.round((mergedFloorY + mergedRimY) / 2),
+          z: Math.round((mergedBounds.min.z + mergedBounds.max.z) / 2),
+        },
+        bounds: mergedBounds,
+        rimY: mergedRimY,
+        floorY: mergedFloorY,
+        recordedAt: Math.max(prior.recordedAt, input.recordedAt),
+        affectedBlockCount: mergedCells.length,
+        destroyedCells: mergedCells,
+      });
+    } else {
+      const mergedRimY = Math.max(prior.rimY, rimY);
+      const mergedFloorY = Math.min(prior.floorY, floorY);
+      const mergedBounds: ExplosionCraterBounds = {
+        min: {
+          x: Math.min(prior.bounds.min.x, nextBounds.min.x),
+          y: mergedFloorY,
+          z: Math.min(prior.bounds.min.z, nextBounds.min.z),
+        },
+        max: {
+          x: Math.max(prior.bounds.max.x, nextBounds.max.x),
+          y: mergedRimY,
+          z: Math.max(prior.bounds.max.z, nextBounds.max.z),
+        },
+      };
+      updated[mergeIndex] = Object.freeze({
+        id: prior.id,
+        dimension: prior.dimension,
+        center: {
+          x: Math.round((mergedBounds.min.x + mergedBounds.max.x) / 2),
+          y: Math.round((mergedFloorY + mergedRimY) / 2),
+          z: Math.round((mergedBounds.min.z + mergedBounds.max.z) / 2),
+        },
+        bounds: mergedBounds,
+        rimY: mergedRimY,
+        floorY: mergedFloorY,
+        recordedAt: Math.max(prior.recordedAt, input.recordedAt),
+        affectedBlockCount: Math.max(prior.affectedBlockCount, recordedAffectedCount),
+      });
+    }
   } else {
     updated.push(
       Object.freeze({
@@ -196,7 +284,8 @@ export function recordExplosionCrater(
         rimY,
         floorY,
         recordedAt: input.recordedAt,
-        affectedBlockCount: input.affectedBlockCount,
+        affectedBlockCount: recordedAffectedCount,
+        ...(destroyedCells === undefined ? {} : { destroyedCells }),
       })
     );
   }
@@ -229,12 +318,18 @@ export function reconcileExplosionCraters(
       continue;
     }
 
-    const scanMaxY = Math.max(crater.floorY, crater.rimY - 1);
     const positions: ExplosionCraterCoord[] = [];
-    for (let y = crater.floorY; y <= scanMaxY && positions.length < MAX_SCAN_CELLS_PER_CRATER; y += 1) {
-      for (let x = crater.bounds.min.x; x <= crater.bounds.max.x && positions.length < MAX_SCAN_CELLS_PER_CRATER; x += 1) {
-        for (let z = crater.bounds.min.z; z <= crater.bounds.max.z && positions.length < MAX_SCAN_CELLS_PER_CRATER; z += 1) {
-          positions.push({ x, y, z });
+    if (crater.destroyedCells !== undefined && crater.destroyedCells.length > 0) {
+      for (let i = 0; i < crater.destroyedCells.length && positions.length < MAX_SCAN_CELLS_PER_CRATER; i += 1) {
+        positions.push(crater.destroyedCells[i]!);
+      }
+    } else {
+      const scanMaxY = Math.max(crater.floorY, crater.rimY - 1);
+      for (let y = crater.floorY; y <= scanMaxY && positions.length < MAX_SCAN_CELLS_PER_CRATER; y += 1) {
+        for (let x = crater.bounds.min.x; x <= crater.bounds.max.x && positions.length < MAX_SCAN_CELLS_PER_CRATER; x += 1) {
+          for (let z = crater.bounds.min.z; z <= crater.bounds.max.z && positions.length < MAX_SCAN_CELLS_PER_CRATER; z += 1) {
+            positions.push({ x, y, z });
+          }
         }
       }
     }
@@ -254,7 +349,11 @@ export function reconcileExplosionCraters(
       }
     }
 
-    if (observedCount >= MIN_OBSERVED_CELLS_FOR_RESOLUTION && openCount <= RESOLVED_OPEN_CELL_THRESHOLD) {
+    const minObservedForResolution =
+      crater.destroyedCells !== undefined && crater.destroyedCells.length > 0
+        ? Math.min(MIN_OBSERVED_CELLS_FOR_RESOLUTION, positions.length)
+        : MIN_OBSERVED_CELLS_FOR_RESOLUTION;
+    if (observedCount >= minObservedForResolution && openCount <= RESOLVED_OPEN_CELL_THRESHOLD) {
       mutated = true;
       continue;
     }
@@ -313,6 +412,14 @@ export function loadExplosionCraters(filePath: string): readonly TrackedExplosio
       ) {
         continue;
       }
+      let destroyedCells: readonly ExplosionCraterCoord[] | undefined;
+      if (Array.isArray(r.destroyedCells)) {
+        const valid = dedupeCraterCells(
+          r.destroyedCells.filter(isIntCoord),
+          MAX_TRACKED_CRATER_CELLS
+        );
+        if (valid.length > 0) destroyedCells = valid;
+      }
       parsed.push(
         Object.freeze({
           id: r.id,
@@ -323,6 +430,7 @@ export function loadExplosionCraters(filePath: string): readonly TrackedExplosio
           floorY: r.floorY,
           recordedAt: r.recordedAt,
           affectedBlockCount: r.affectedBlockCount,
+          ...(destroyedCells === undefined ? {} : { destroyedCells }),
         })
       );
     }

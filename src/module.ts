@@ -2160,7 +2160,7 @@ class Host implements MinecraftAdapterHost {
         isMinecraftRawEvent(raw, owner.eventSource.id) &&
         raw.facts.type === "world.explosion"
       ) {
-        const { affectedBlocks, affectedBlockCount, position, radius } = raw.facts;
+        const { affectedBlocks, affectedBlockCount, destroyedBlocks, position, radius } = raw.facts;
         const craterDim = owner.readEnvironmentIdentity().dimension;
         this.ensureExplosionCratersLoaded();
         const nextCraters = recordExplosionCrater(this.trackedExplosionCraters, {
@@ -2169,6 +2169,7 @@ class Host implements MinecraftAdapterHost {
           ...(radius == null ? {} : { radius }),
           affectedBlockCount,
           ...(affectedBlocks === undefined ? {} : { affectedBlocks }),
+          ...(destroyedBlocks === undefined ? {} : { destroyedBlocks }),
           recordedAt: this.clock(),
         });
         if (nextCraters !== this.trackedExplosionCraters) {

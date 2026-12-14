@@ -267,3 +267,73 @@ test("the host refreshes visible blast damage and leaves occluded ore unknown", 
     });
   }
 });
+
+test("world.explosion separates pre-explosion solid blocks from sky air cleared synchronously by Mineflayer blocks.js", async (t) => {
+  const client = new EventEmitter();
+  const bot = Object.assign(new FakeBot({ version: "1.20.1", dimension: "overworld" }), {
+    _client: client,
+    entity: { position: { x: 100.5, y: 74, z: 30.5 } },
+  });
+  // Simulate Mineflayer blocks.js mutating world state and firing synchronous blockUpdate before adapter's explosion listener.
+  const preWorld = new Map<string, string>([
+    ["100,72,30", "dirt"],
+    ["101,72,30", "grass_block"],
+    ["100,71,30", "stone"],
+    ["100,75,30", "air"],
+    ["101,75,30", "air"],
+    ["100,76,30", "cave_air"],
+  ]);
+  client.on("explosion", (packet: { x: number; y: number; z: number; affectedBlockOffsets: Array<{ x: number; y: number; z: number }> }) => {
+    const bx = Math.floor(packet.x);
+    const by = Math.floor(packet.y);
+    const bz = Math.floor(packet.z);
+    for (const off of packet.affectedBlockOffsets) {
+      const pos = { x: bx + off.x, y: by + off.y, z: bz + off.z };
+      const oldName = preWorld.get(`${pos.x},${pos.y},${pos.z}`) ?? "air";
+      preWorld.set(`${pos.x},${pos.y},${pos.z}`, "air");
+      bot.emit("blockUpdate", { name: oldName, position: pos }, { name: "air", position: pos });
+    }
+  });
+
+  const adapter = createMinecraftAdapter(CONFIG, { createBot: () => bot });
+  t.after(async () => {
+    const closing = adapter.shutdown();
+    bot.emit("end");
+    await closing;
+  });
+  const normalizer = adapter.createEventNormalizer("session");
+  const signals: GameSignal[] = [];
+  await adapter.eventSource.subscribe((raw) => {
+    const signal = normalizer.normalize(raw);
+    if (!Array.isArray(signal) && signal?.type === "world.explosion") signals.push(signal);
+  });
+
+  const init = adapter.initialize();
+  bot.emit("spawn");
+  await init;
+  assert.equal(client.listenerCount("explosion"), 2);
+
+  client.emit("explosion", {
+    x: 100.2,
+    y: 74.1,
+    z: 30.4,
+    radius: 3,
+    affectedBlockOffsets: [
+      { x: 0, y: -2, z: 0 },
+      { x: 1, y: -2, z: 0 },
+      { x: 0, y: -3, z: 0 },
+      { x: 0, y: 1, z: 0 },
+      { x: 1, y: 1, z: 0 },
+      { x: 0, y: 2, z: 0 },
+    ],
+  });
+
+  assert.equal(signals.length, 1);
+  const payload = signals[0]!.payload as { affectedBlockCount: number; destroyedBlocks?: Array<{ x: number; y: number; z: number }> };
+  assert.equal(payload.affectedBlockCount, 6);
+  assert.deepEqual(payload.destroyedBlocks, [
+    { x: 100, y: 72, z: 30 },
+    { x: 101, y: 72, z: 30 },
+    { x: 100, y: 71, z: 30 },
+  ]);
+});

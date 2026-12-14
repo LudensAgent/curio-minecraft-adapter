@@ -80,10 +80,6 @@ const EXCLUSIONS: Readonly<Record<string, string>> = {
     "an entity target requires an entityId",
   "minecraft-mineflayer/base/build_apply_batch:steps.0.kind:enum-member":
     "each build batch step kind validates its own required fields",
-  "minecraft-mineflayer/base/engage_entity:maxSwings:maximum":
-    "single-target caps at 12 swings while multi-target caps at 32; mode-dependent bounds are reader-enforced",
-  "minecraft-mineflayer/base/engage_entity:maxDurationMs:maximum":
-    "single-target caps at 15000ms while multi-target caps at 30000ms; mode-dependent bounds are reader-enforced",
   "minecraft-mineflayer/base/explore_toward:distance:minimum":
     "distance must be greater than 0; the DSL has no exclusive bound",
   "minecraft-mineflayer/base/explore_toward:stop.maxDistance:minimum":

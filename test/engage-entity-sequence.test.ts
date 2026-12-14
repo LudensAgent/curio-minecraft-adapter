@@ -854,9 +854,9 @@ test("entity.engage base template rejects invalid multi-target inputs fail-close
       message: /inputs\.targets\[0\]\.maxSwings: must be an integer between 1 and 12/,
     },
     {
-      label: "single-target maxSwings above the single bound",
-      inputs: { entityId: 42, maxSwings: 13 },
-      message: /inputs\.maxSwings: must be an integer between 1 and 12/,
+      label: "single-target maxSwings above the unified bound",
+      inputs: { entityId: 42, maxSwings: 33 },
+      message: /inputs\.maxSwings: must be an integer between 1 and 32/,
     },
     {
       label: "multi-target total maxSwings above the multi bound",
@@ -864,9 +864,9 @@ test("entity.engage base template rejects invalid multi-target inputs fail-close
       message: /inputs\.maxSwings: must be an integer between 1 and 32/,
     },
     {
-      label: "single-target duration above the single bound",
-      inputs: { entityId: 42, maxDurationMs: 15_001 },
-      message: /inputs\.maxDurationMs: must be an integer between 1000 and 15000/,
+      label: "single-target duration above the unified bound",
+      inputs: { entityId: 42, maxDurationMs: 30_001 },
+      message: /inputs\.maxDurationMs: must be an integer between 1000 and 30000/,
     },
     {
       label: "multi-target duration above the multi bound",

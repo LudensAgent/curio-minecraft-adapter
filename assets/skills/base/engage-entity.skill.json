@@ -3,7 +3,7 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "entity.engage",
-    "version": "1.0.6",
+    "version": "1.0.7",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",

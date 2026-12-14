@@ -95,11 +95,13 @@ import {
   minecraftEntityFact,
   MAX_CHAT_CHARS,
   MAX_EXPLOSION_BLOCKS,
+  MAX_EXPLOSION_DESTROYED_BLOCKS,
   MINECRAFT_EVENT_TYPES,
   type MinecraftEntityFact,
   type MinecraftEquipmentSlot,
   type MinecraftEventSourceView,
 } from "./events/source.ts";
+import { isOpenCraterBlock } from "./spatial/explosion-craters.ts";
 import { cellKey, distance, readBlock } from "./actions/targets.ts";
 import {
   createMinecraftActionRuntime,
@@ -1312,6 +1314,11 @@ export function createMinecraftAdapter(
   const ignitedCreepers = new Map<string, number>();
   const lastCreeperSwellState = new Map<string, number>();
   const hazardExposedCooldowns = new Map<string, number>();
+  // Captures pre-explosion block solidity from synchronous Mineflayer `blockUpdate`
+  // events fired by `blocks.js` right before our `explosion` packet listener runs.
+  const recentExplosionBlockUpdates = new Map<string, { readonly wasSolid: boolean; readonly at: number }>();
+  const RECENT_EXPLOSION_BLOCK_TTL_MS = 250;
+  const MAX_RECENT_EXPLOSION_BLOCK_UPDATES = 1_024;
   let snapshotSeq = 0;
   const endWaiters = new Set<() => void>();
   // Package-internal wakeups for the Host visibility sampler. The callback
@@ -1375,6 +1382,7 @@ export function createMinecraftAdapter(
     ignitedCreepers.clear();
     lastCreeperSwellState.clear();
     hazardExposedCooldowns.clear();
+    recentExplosionBlockUpdates.clear();
     lastApproachMoveScanAt = 0;
   }
 
@@ -2278,6 +2286,31 @@ export function createMinecraftAdapter(
         blockUpdate: (oldBlock?: unknown, newBlock?: unknown) => {
           if (!isActive(connection) || state !== "ready" || eventsClosing) return;
           maybeRecordHazardExposed(bot, oldBlock, newBlock);
+          const newRec = recordOrNull(newBlock);
+          const newName = normalizeBlockName(newRec?.name);
+          if (newName !== null && isOpenCraterBlock(newName)) {
+            const oldRec = recordOrNull(oldBlock);
+            const pos = readBlockIntPosition(newRec) ?? readBlockIntPosition(oldRec);
+            if (pos !== null) {
+              const oldName = normalizeBlockName(oldRec?.name);
+              const ts = now();
+              if (recentExplosionBlockUpdates.size >= MAX_RECENT_EXPLOSION_BLOCK_UPDATES) {
+                for (const [k, entry] of recentExplosionBlockUpdates) {
+                  if (ts - entry.at > RECENT_EXPLOSION_BLOCK_TTL_MS) {
+                    recentExplosionBlockUpdates.delete(k);
+                  }
+                }
+                if (recentExplosionBlockUpdates.size >= MAX_RECENT_EXPLOSION_BLOCK_UPDATES) {
+                  const oldest = recentExplosionBlockUpdates.keys().next().value;
+                  if (oldest !== undefined) recentExplosionBlockUpdates.delete(oldest);
+                }
+              }
+              recentExplosionBlockUpdates.set(cellKey(pos), {
+                wasSolid: oldName !== null && !isOpenCraterBlock(oldName),
+                at: ts,
+              });
+            }
+          }
         },
         move: () => {
           if (!isActive(connection) || state !== "ready") return;
@@ -2352,7 +2385,11 @@ export function createMinecraftAdapter(
             ? record.affectedBlockOffsets
             : Array.isArray(record.records) ? record.records : [];
           const affectedBlocks: MinecraftBlockPosition[] = [];
+          const destroyedBlocks: MinecraftBlockPosition[] = [];
+          let preExplosionObserved = false;
           const seen = new Set<string>();
+          const ts = now();
+          const hasBlockAt = typeof bot.blockAt === "function";
           // Mineflayer adds signed offsets before the world store floors the coordinates.
           const baseX = Math.floor(x);
           const baseY = Math.floor(y);
@@ -2374,6 +2411,27 @@ export function createMinecraftAdapter(
             if (seen.has(key)) continue;
             seen.add(key);
             if (affectedBlocks.length < MAX_EXPLOSION_BLOCKS) affectedBlocks.push(cell);
+            const recentUpdate = recentExplosionBlockUpdates.get(key);
+            if (recentUpdate !== undefined && ts - recentUpdate.at <= RECENT_EXPLOSION_BLOCK_TTL_MS) {
+              recentExplosionBlockUpdates.delete(key);
+              preExplosionObserved = true;
+              if (recentUpdate.wasSolid && destroyedBlocks.length < MAX_EXPLOSION_DESTROYED_BLOCKS) {
+                destroyedBlocks.push(cell);
+              }
+            } else if (hasBlockAt) {
+              try {
+                const liveBlock = recordOrNull(bot.blockAt!(new Vec3(cell.x, cell.y, cell.z)));
+                const liveName = normalizeBlockName(liveBlock?.name);
+                if (liveName !== null) {
+                  preExplosionObserved = true;
+                  if (!isOpenCraterBlock(liveName) && destroyedBlocks.length < MAX_EXPLOSION_DESTROYED_BLOCKS) {
+                    destroyedBlocks.push(cell);
+                  }
+                }
+              } catch {
+                // Ignore transient unloaded chunk read errors; crater recording falls back safely.
+              }
+            }
           }
 
           ownerEventSource.record({
@@ -2383,6 +2441,7 @@ export function createMinecraftAdapter(
             radius: radius !== null && radius >= 0 ? radius : null,
             affectedBlockCount: seen.size,
             ...(affectedBlocks.length > 0 ? { affectedBlocks } : {}),
+            ...(preExplosionObserved ? { destroyedBlocks } : {}),
           });
         },
         soundEffect: (name, position, volume, pitch) => {

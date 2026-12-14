@@ -245,6 +245,108 @@ const MINE_REACH = 4.5;
 const INTERACT_REACH = 4.5;
 export const MELEE_REACH = 3.2;
 export const AABB_MELEE_REACH = 3.0;
+export const MELEE_PLAYER_EYE_HEIGHT = 1.62;
+
+/**
+ * Entities that cannot be melee-attacked in Minecraft Java 1.20.1.
+ *
+ * Vanilla `ServerGamePacketListenerImpl.handleInteract` immediately disconnects
+ * the client (`multiplayer.disconnect.invalid_entity_attacked`) when attacking
+ * `ItemEntity`, `ExperienceOrb`, `AbstractArrow` (`arrow`, `spectral_arrow`,
+ * `trident`), or self; the remaining entries are non-attackable server entities.
+ * Attackable non-mob entities (`boat`, `minecart`, `end_crystal`, `armor_stand`,
+ * `fireball`, `wither_skull`, `shulker_bullet`, `painting`, `item_frame`,
+ * `leash_knot`, etc.) are intentionally excluded.
+ */
+const NON_ATTACKABLE_ENTITY_NAMES: ReadonlySet<string> = new Set([
+  "item",
+  "item_stack",
+  "experience_orb",
+  "arrow",
+  "spectral_arrow",
+  "trident",
+  "fishing_bobber",
+  "area_effect_cloud",
+  "falling_block",
+  "marker",
+  "block_display",
+  "item_display",
+  "text_display",
+  "lightning_bolt",
+  "evoker_fangs",
+]);
+
+export function isNonAttackableEntity(entity: {
+  readonly name?: string | null;
+  readonly type?: string | null;
+}): boolean {
+  if (entity.type === "orb") return true;
+  if (typeof entity.name !== "string" || entity.name.length === 0) return false;
+  const bare = entity.name.startsWith("minecraft:")
+    ? entity.name.slice("minecraft:".length)
+    : entity.name;
+  return NON_ATTACKABLE_ENTITY_NAMES.has(bare);
+}
+
+export interface MeleeHitCandidate {
+  readonly aim: Point3D;
+  readonly reach: number;
+  readonly limit: number;
+}
+
+/**
+ * Single source of truth for eye-to-entity melee aim candidates shared between
+ * `executeHitEntity` and `entity.engage`'s `evaluateMeleeReach`.
+ *
+ * Includes the exact closest point on the horizontal square AABB first so
+ * diagonal approaches match Minecraft's `AABB.distanceToSqr(eye)` without a
+ * dead zone between `entity.engage` reach checks and `hitEntity` execution,
+ * followed by radial/side points that preserve LOS around pillar/fence corners.
+ */
+export function buildMeleeHitCandidates(
+  eye: Point3D,
+  position: Point3D,
+  height: number,
+  width: number | null
+): readonly MeleeHitCandidate[] {
+  const halfWidth = width !== null && width > 0.1 ? Math.min(width * 0.45, 1.5) : 0;
+  const primaryY = Math.min(position.y + height, Math.max(position.y, eye.y));
+  const sampleHeights = [primaryY, position.y + height * 0.85, position.y + height * 0.25]
+    .filter((y, i, heights) => !heights.slice(0, i).some((prior) => Math.abs(prior - y) <= 1e-3));
+  const candidates: MeleeHitCandidate[] = sampleHeights.map((y) => {
+    const aim = { x: position.x, y, z: position.z };
+    return { aim, reach: distance(eye, aim), limit: MELEE_REACH };
+  });
+  if (halfWidth > 0) {
+    const cx = Math.max(position.x - halfWidth, Math.min(eye.x, position.x + halfWidth));
+    const cz = Math.max(position.z - halfWidth, Math.min(eye.z, position.z + halfWidth));
+    const dx = position.x - eye.x;
+    const dz = position.z - eye.z;
+    const horiz = Math.hypot(dx, dz);
+    const alongX = horiz > 1e-4 ? (dx / horiz) * halfWidth : 0;
+    const alongZ = horiz > 1e-4 ? (dz / horiz) * halfWidth : 0;
+    const perpX = horiz > 1e-4 ? (-dz / horiz) * halfWidth : halfWidth;
+    const perpZ = horiz > 1e-4 ? (dx / horiz) * halfWidth : 0;
+    const radialOffsets: readonly (readonly [number, number])[] = horiz > 1e-4
+      ? [[-alongX, -alongZ], [alongX, alongZ], [perpX, perpZ], [-perpX, -perpZ]]
+      : [[perpX, perpZ], [-perpX, -perpZ]];
+    const edgePoints: Array<readonly [number, number]> = [[cx, cz]];
+    for (const [ox, oz] of radialOffsets) {
+      const px = position.x + ox;
+      const pz = position.z + oz;
+      if (!edgePoints.some(([ex, ez]) => Math.abs(ex - px) <= 1e-3 && Math.abs(ez - pz) <= 1e-3)) {
+        edgePoints.push([px, pz]);
+      }
+    }
+    for (const y of sampleHeights) {
+      for (const [px, pz] of edgePoints) {
+        const aim = { x: px, y, z: pz };
+        candidates.push({ aim, reach: distance(eye, aim), limit: AABB_MELEE_REACH });
+      }
+    }
+  }
+  return candidates;
+}
 
 const NON_COLLIDING_PLACE_ITEMS: ReadonlySet<string> = new Set([
   "torch",
@@ -10236,6 +10338,22 @@ export async function executeHitEntity(
       `entity ${request.entityId} is ${name ?? "unknown"}, expected ${request.expectedName}`
     );
   }
+  const selfEntityId =
+    isRecord(bot.entity) && typeof bot.entity.id === "number"
+      ? bot.entity.id
+      : null;
+  const targetRecord = isRecord(entity) ? entity : null;
+  const targetEntityId = typeof targetRecord?.id === "number" ? targetRecord.id : request.entityId;
+  if (selfEntityId !== null && targetEntityId === selfEntityId) {
+    reject("non_attackable_entity", `cannot attack self entity ${request.entityId}`);
+  }
+  const entityType = typeof targetRecord?.type === "string" ? targetRecord.type : null;
+  if (isNonAttackableEntity({ name, type: entityType })) {
+    reject(
+      "non_attackable_entity",
+      `entity ${request.entityId} (${name ?? entityType ?? "unknown"}) cannot be attacked in Minecraft 1.20.1`
+    );
+  }
   const eye = selfEyePosition(bot);
   const position = vec3Of(entity.position);
   if (eye === null || position === null) {
@@ -10243,34 +10361,7 @@ export async function executeHitEntity(
   }
   const height = finiteNumber(entity.height) ?? 1.6;
   const width = finiteNumber(entity.width);
-  const halfWidth = width !== null && width > 0.1 ? Math.min(width * 0.45, 1.5) : 0;
-  const primaryY = Math.min(position.y + height, Math.max(position.y, eye.y));
-  const sampleHeights = [primaryY, position.y + height * 0.85, position.y + height * 0.25]
-    .filter((y, i, heights) => !heights.slice(0, i).some((prior) => Math.abs(prior - y) <= 1e-3));
-  const centerlineCandidates = sampleHeights.map((y) => {
-    const aim = { ...position, y };
-    return { aim, reach: distance(eye, aim), limit: MELEE_REACH };
-  });
-  const edgeCandidates: Array<{ readonly aim: Point3D; readonly reach: number; readonly limit: number }> = [];
-  if (halfWidth > 0) {
-    const dx = position.x - eye.x;
-    const dz = position.z - eye.z;
-    const horiz = Math.hypot(dx, dz);
-    const alongX = horiz > 1e-4 ? (dx / horiz) * halfWidth : 0;
-    const alongZ = horiz > 1e-4 ? (dz / horiz) * halfWidth : 0;
-    const perpX = horiz > 1e-4 ? (-dz / horiz) * halfWidth : halfWidth;
-    const perpZ = horiz > 1e-4 ? (dx / horiz) * halfWidth : 0;
-    const offsets: readonly (readonly [number, number])[] = horiz > 1e-4
-      ? [[-alongX, -alongZ], [alongX, alongZ], [perpX, perpZ], [-perpX, -perpZ]]
-      : [[perpX, perpZ], [-perpX, -perpZ]];
-    for (const y of sampleHeights) {
-      for (const [ox, oz] of offsets) {
-        const aim = { x: position.x + ox, y, z: position.z + oz };
-        edgeCandidates.push({ aim, reach: distance(eye, aim), limit: AABB_MELEE_REACH });
-      }
-    }
-  }
-  const candidates = [...centerlineCandidates, ...edgeCandidates];
+  const candidates = buildMeleeHitCandidates(eye, position, height, width);
   const inRange = candidates.filter(({ reach, limit }) => reach <= limit);
   if (inRange.length === 0) {
     const nearest = Math.min(...candidates.map(({ reach }) => reach));
@@ -10324,10 +10415,6 @@ export async function executeHitEntity(
 
   execution.markStarted();
   execution.checkContext();
-  const selfEntityId =
-    isRecord(bot.entity) && typeof bot.entity.id === "number"
-      ? bot.entity.id
-      : null;
   let sdkError: unknown = null;
   let interrupted: string | null = null;
   let attackInvoked = false;

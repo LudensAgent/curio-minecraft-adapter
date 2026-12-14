@@ -922,3 +922,82 @@ test("hit_entity samples observed AABB edges for steep pillar/ledge strikes and 
     });
   }
 });
+
+test("hitEntity rejects non-attackable entities before bot.attack and permits attackable non-mob entities and diagonal AABB corners", async (t) => {
+  const cases = [
+    { label: "dropped item", entity: { id: 50, name: "item", type: "object" }, expectStatus: "rejected" as const, expectStopReason: "non_attackable_entity", expectAttacks: 0 },
+    { label: "item_stack alias", entity: { id: 51, name: "item_stack", type: "object" }, expectStatus: "rejected" as const, expectStopReason: "non_attackable_entity", expectAttacks: 0 },
+    { label: "experience_orb by name", entity: { id: 52, name: "experience_orb", type: "orb" }, expectStatus: "rejected" as const, expectStopReason: "non_attackable_entity", expectAttacks: 0 },
+    { label: "orb by type alone", entity: { id: 53, name: undefined, type: "orb" }, expectStatus: "rejected" as const, expectStopReason: "non_attackable_entity", expectAttacks: 0 },
+    { label: "arrow projectile", entity: { id: 54, name: "arrow", type: "projectile" }, expectStatus: "rejected" as const, expectStopReason: "non_attackable_entity", expectAttacks: 0 },
+    { label: "spectral_arrow projectile", entity: { id: 55, name: "spectral_arrow", type: "projectile" }, expectStatus: "rejected" as const, expectStopReason: "non_attackable_entity", expectAttacks: 0 },
+    { label: "trident projectile", entity: { id: 56, name: "trident", type: "projectile" }, expectStatus: "rejected" as const, expectStopReason: "non_attackable_entity", expectAttacks: 0 },
+    { label: "area_effect_cloud", entity: { id: 57, name: "area_effect_cloud", type: "other" }, expectStatus: "rejected" as const, expectStopReason: "non_attackable_entity", expectAttacks: 0 },
+    { label: "attackable boat", entity: { id: 60, name: "boat", type: "object" }, expectStatus: "completed" as const, expectStopReason: null, expectAttacks: 1 },
+    { label: "attackable minecart", entity: { id: 61, name: "minecart", type: "object" }, expectStatus: "completed" as const, expectStopReason: null, expectAttacks: 1 },
+    { label: "attackable end_crystal", entity: { id: 62, name: "end_crystal", type: "object" }, expectStatus: "completed" as const, expectStopReason: null, expectAttacks: 1 },
+    { label: "attackable ghast fireball", entity: { id: 63, name: "fireball", type: "projectile" }, expectStatus: "completed" as const, expectStopReason: null, expectAttacks: 1 },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = createActionTransport({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        entities: [{ ...row.entity, isValid: true, position: { x: 2.0, y: 64, z: 0.5 } }],
+        blocks: [0, 1, 2].flatMap((x) => [64, 65, 66].map((y) => block("air", { x, y, z: 0 }, { boundingBox: "empty" }))),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const attack = bot.attack.bind(bot);
+      bot.attack = (entity) => {
+        bot.emit("entityHurt", entity, bot.entity);
+        attack(entity);
+      };
+      const result = await adapter.actions.hitEntity({ entityId: row.entity.id });
+      assert.equal(result.status, row.expectStatus, result.summary);
+      assert.equal(result.stopReason, row.expectStopReason, result.summary);
+      assert.equal(methods(bot).filter((method) => method === "attack").length, row.expectAttacks);
+    });
+  }
+
+  await t.test("rejects attacking self entity before bot.attack", async (t) => {
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks: [block("air", { x: 0, y: 64, z: 0 }, { boundingBox: "empty" }), block("air", { x: 0, y: 65, z: 0 }, { boundingBox: "empty" })],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.entities[bot.entity.id] = bot.entity;
+    const result = await adapter.actions.hitEntity({ entityId: bot.entity.id });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "non_attackable_entity", result.summary);
+    assert.equal(methods(bot).filter((method) => method === "attack").length, 0);
+  });
+
+  await t.test("hits 45-degree diagonal blaze via closest square AABB corner (center 3.32m, radial 3.05m, corner 2.94m <= 3.00m)", async (t) => {
+    const blocks = [0, 1, 2, 3].flatMap((x) =>
+      [0, 1, 2, 3].flatMap((z) =>
+        [64, 65, 66, 67].map((y) => block("air", { x, y, z }, { boundingBox: "empty" }))
+      )
+    );
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      entities: [{ id: 77, name: "blaze", type: "hostile", isValid: true, position: { x: 2.85, y: 64, z: 2.85 }, height: 1.8, width: 0.6 }],
+      blocks,
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    const attack = bot.attack.bind(bot);
+    bot.attack = (entity) => {
+      bot.emit("entityHurt", entity, bot.entity);
+      attack(entity);
+    };
+    const result = await adapter.actions.hitEntity({ entityId: 77, expectedName: "blaze" });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.stopReason, null);
+    assert.equal(methods(bot).filter((method) => method === "attack").length, 1);
+  });
+});

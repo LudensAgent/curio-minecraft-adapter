@@ -222,3 +222,87 @@ test("saveExplosionCraters and loadExplosionCraters round-trip and tolerate miss
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("recordExplosionCrater and reconcileExplosionCraters track exact destroyed solid cells without counting hillside sky air", () => {
+  // 1. Mid-air or stone-impact blast with 0 destroyed solid blocks is ignored even when affectedBlockCount is huge.
+  let craters = recordExplosionCrater([], {
+    dimension: "overworld",
+    position: { x: 100, y: 74, z: 30 },
+    affectedBlockCount: 280,
+    destroyedBlocks: [],
+    recordedAt: 1000,
+  });
+  assert.equal(craters.length, 0);
+
+  // 2. Hillside Creeper blast: 312 packet offsets (mostly sky air), only 8 real solid blocks destroyed across y=71..74.
+  const destroyed = [
+    { x: 100, y: 71, z: 30 },
+    { x: 101, y: 71, z: 30 },
+    { x: 100, y: 72, z: 30 },
+    { x: 101, y: 72, z: 30 },
+    { x: 102, y: 72, z: 31 },
+    { x: 102, y: 73, z: 31 },
+    { x: 103, y: 73, z: 32 },
+    { x: 103, y: 74, z: 32 },
+  ];
+  craters = recordExplosionCrater([], {
+    dimension: "overworld",
+    position: { x: 101, y: 74, z: 31 },
+    affectedBlockCount: 312,
+    destroyedBlocks: [...destroyed, destroyed[0]!], // includes duplicate
+    recordedAt: 2000,
+  });
+  assert.equal(craters.length, 1);
+  assert.equal(craters[0]!.destroyedCells?.length, 8);
+  assert.equal(craters[0]!.affectedBlockCount, 8);
+  assert.equal(craters[0]!.floorY, 71);
+  assert.equal(craters[0]!.rimY, 74);
+
+  // Reconciling reads ONLY those 8 destroyed cells (never the surrounding hillside sky air!).
+  let queriedCount = 0;
+  const open = reconcileExplosionCraters(craters, "overworld", (positions) => {
+    queriedCount = positions.length;
+    return { facts: positions.map(() => ({ status: "observed" as const, block: "air" })) };
+  });
+  assert.equal(queriedCount, 8);
+  assert.equal(open.active.length, 1);
+  assert.equal(open.active[0]!.openCells, 8);
+
+  // Backfilling those 8 solid cells resolves the crater immediately even though hillside air above remains air.
+  const filledKeys = new Set(destroyed.map((c) => `${c.x},${c.y},${c.z}`));
+  const resolved = reconcileExplosionCraters(craters, "overworld", (positions) => ({
+    facts: positions.map((p) => ({
+      status: "observed" as const,
+      block: filledKeys.has(`${p.x},${p.y},${p.z}`) ? "dirt" : "air",
+    })),
+  }));
+  assert.equal(resolved.retained.length, 0);
+  assert.equal(resolved.active.length, 0);
+  assert.equal(resolved.mutated, true);
+
+  // Nearby second blast with destroyedBlocks merges and deduplicates destroyedCells cleanly.
+  const merged = recordExplosionCrater(craters, {
+    dimension: "overworld",
+    position: { x: 102, y: 73, z: 31 },
+    affectedBlockCount: 150,
+    destroyedBlocks: [
+      { x: 103, y: 74, z: 32 },
+      { x: 104, y: 74, z: 32 },
+      { x: 104, y: 75, z: 32 },
+    ],
+    recordedAt: 3000,
+  });
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0]!.destroyedCells?.length, 10);
+  assert.equal(merged[0]!.rimY, 75);
+
+  // Persistence round-trip preserves destroyedCells.
+  const dir = mkdtempSync(join(tmpdir(), "ludens-craters-cells-"));
+  try {
+    const filePath = join(dir, "explosion-craters.json");
+    saveExplosionCraters(filePath, merged);
+    assert.deepEqual(loadExplosionCraters(filePath), merged);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -50,6 +50,7 @@ export type MinecraftEquipmentSlot = (typeof EQUIPMENT_SLOTS)[number];
 export const MAX_CHAT_CHARS = 512;
 export const MAX_REASON_CHARS = 512;
 export const MAX_EXPLOSION_BLOCKS = 64;
+export const MAX_EXPLOSION_DESTROYED_BLOCKS = 128;
 
 export interface MinecraftEntityFact {
   readonly entityId: string;
@@ -145,6 +146,8 @@ export type MinecraftEventFacts =
       readonly affectedBlockCount: number;
       /** Up to 64 integer block coordinates reported by the packet. */
       readonly affectedBlocks?: readonly MinecraftBlockPosition[];
+      /** Pre-explosion solid block coordinates cleared by the blast when observed. */
+      readonly destroyedBlocks?: readonly MinecraftBlockPosition[];
     }
   | {
       readonly type: "world.hazard_exposed";
@@ -378,6 +381,16 @@ function isEventFacts(value: unknown): value is MinecraftEventFacts {
             value.affectedBlocks.length <= MAX_EXPLOSION_BLOCKS &&
             value.affectedBlocks.length <= value.affectedBlockCount &&
             value.affectedBlocks.every((block: unknown) =>
+              isFiniteVec3(block) &&
+              Number.isSafeInteger(block.x) &&
+              Number.isSafeInteger(block.y) &&
+              Number.isSafeInteger(block.z)
+            ))) &&
+        (value.destroyedBlocks === undefined ||
+          (Array.isArray(value.destroyedBlocks) &&
+            value.destroyedBlocks.length <= MAX_EXPLOSION_DESTROYED_BLOCKS &&
+            value.destroyedBlocks.length <= value.affectedBlockCount &&
+            value.destroyedBlocks.every((block: unknown) =>
               isFiniteVec3(block) &&
               Number.isSafeInteger(block.x) &&
               Number.isSafeInteger(block.y) &&

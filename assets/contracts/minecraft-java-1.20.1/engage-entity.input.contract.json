@@ -42,14 +42,14 @@
         "integer": true,
         "minimum": 1,
         "maximum": 32,
-        "description": "maximum total melee swings before returning control (default 4): 1-12 for entityId, 1-32 for targets"
+        "description": "maximum total melee swings before returning control (1-32; default 8 for entityId, min(32, targets.length * 8) for targets)"
       },
       "maxDurationMs": {
         "type": "number",
         "integer": true,
         "minimum": 1000,
         "maximum": 30000,
-        "description": "maximum total engagement duration in ms (default 8000): 1000-15000 for entityId, 1000-30000 for targets"
+        "description": "maximum total engagement duration in ms (1000-30000; default 10000 for entityId, min(30000, targets.length * 10000) for targets)"
       },
       "targets": {
         "type": "array",

@@ -895,3 +895,233 @@ test("entity.engage uses observed eye-to-AABB melee reach across vertical height
     });
   }
 });
+
+test("entity.engage aligns diagonal AABB reach, land out_of_reach close-in, shielded reposition, airborne projection, and non-attackable fast-fail", async (t) => {
+  await t.test("hits diagonal blaze at center 3.32m / square corner 2.94m on first swing with zero retries or nav calls", async (t) => {
+    const blocks = [0, 1, 2, 3].flatMap((x) =>
+      [0, 1, 2, 3].flatMap((z) =>
+        [64, 65, 66, 67].map((y) => block("air", { x, y, z }, { boundingBox: "empty" }))
+      )
+    );
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks,
+      entities: [{ id: 88, type: "hostile", name: "blaze", isValid: true, position: { x: 2.85, y: 64, z: 2.85 }, height: 1.8, width: 0.6 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.attack = (entity) => { bot.emit("entityHurt", entity, bot.entity); };
+    let navCalls = 0;
+    const result = await createMinecraftCapabilities({
+      body: adapter,
+      navigation: {
+        travelTo: async () => {
+          navCalls += 1;
+          throw new Error("unexpected nav call");
+        },
+      },
+    }).engageEntity({
+      delegationId: "diagonal-blaze",
+      entityId: 88,
+      expectedName: "blaze",
+      maxSwings: 16,
+      maxDurationMs: 20_000,
+    });
+    assert.equal(navCalls, 0);
+    assert.equal(result.hitsConfirmed, 16, result.summary);
+    assert.equal(result.diagnostics.some((d) => d.includes("out_of_reach")), false, result.diagnostics.join("; "));
+  });
+
+  await t.test("land strike out_of_reach actively repositions closer instead of re-swinging in place", async (t) => {
+    const blocks = [0, 1, 2, 3, 4].flatMap((x) => [64, 65, 66].map((y) => block("air", { x, y, z: 0 }, { boundingBox: "empty" })));
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blocks,
+      entities: [{ id: 89, type: "hostile", name: "blaze", isValid: true, position: { x: 3.1, y: 64, z: 0.5 }, height: 1.8, width: 0.6 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.attack = (entity) => { bot.emit("entityHurt", entity, bot.entity); };
+    let hitCalls = 0;
+    const nav = stubNavigation(createCapabilityBody(), {
+      status: "ARRIVED",
+      after: () => { bot.entity.position = { x: 1.8, y: 64, z: 0.5 }; },
+    });
+    const wrappedBody = {
+      ...adapter,
+      actions: {
+        ...adapter.actions,
+        async hitEntity(req: { entityId: number; expectedName?: string; signal?: AbortSignal }) {
+          hitCalls += 1;
+          if (hitCalls === 1) {
+            return Object.freeze({
+              actionId: "hit-darted-land",
+              actionType: "hit_entity" as const,
+              status: "rejected" as const,
+              stopReason: "out_of_reach",
+              summary: "entity 89 is 3.07 blocks away",
+              startedAt: 0,
+              returnedAt: 1,
+              sdkOutcome: "not_invoked" as const,
+              effectsKnown: true,
+              observedEffects: [],
+              expectedEffects: [],
+              diagnostics: [],
+            });
+          }
+          return adapter.actions.hitEntity(req);
+        },
+      },
+    };
+    const result = await createMinecraftCapabilities({ body: wrappedBody, navigation: nav }).engageEntity({
+      delegationId: "land-oor-close",
+      entityId: 89,
+      maxSwings: 1,
+    });
+    assert.equal(result.hitsConfirmed, 1, result.summary);
+    assert.equal(nav.requests.length, 1, "must invoke reposition/approach after land out_of_reach");
+    assert.equal(hitCalls, 2);
+  });
+
+  await t.test("shielded reposition receives 4.5s wall time, continues on progressing TIMEOUT, and strips budget.maxSearchEdges hint", async (t) => {
+    const blocks = [
+      ...[-1, 0, 1, 2, 3].flatMap((x) =>
+        [0, 1].flatMap((z) =>
+          [64, 65, 66].map((y) => block("air", { x, y, z }, { boundingBox: "empty" }))
+        )
+      ),
+      block("glass", { x: 1, y: 64, z: 0 }),
+      block("glass", { x: 1, y: 65, z: 0 }),
+      block("glass", { x: 1, y: 64, z: 1 }),
+      block("glass", { x: 1, y: 65, z: 1 }),
+    ];
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      items: [
+        { name: "iron_sword", slot: 36, count: 1 },
+        { name: "shield", slot: 45, count: 1 },
+      ],
+      blocks,
+      entities: [{ id: 90, type: "hostile", name: "blaze", isValid: true, position: { x: 2.4, y: 64, z: 0.5 }, height: 1.8, width: 0.6 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    bot.setQuickBarSlot(0);
+    bot.attack = (entity) => { bot.emit("entityHurt", entity, bot.entity); };
+
+    const seenRequests: MinecraftTravelRequest[] = [];
+    const nav = {
+      async travelTo(req: MinecraftTravelRequest): Promise<MinecraftTravelResult> {
+        seenRequests.push(req);
+        if (seenRequests.length === 1) {
+          bot.entity.position = { x: 0.5, y: 64, z: 1.3 };
+          return stubNavigation(createCapabilityBody(), { status: "TIMEOUT", stopReason: "action_timeout" }).travelTo(req);
+        }
+        return stubNavigation(createCapabilityBody(), {
+          status: "BUDGET_EXHAUSTED",
+          stopReason: "maxSearchEdges",
+          summary: "travel stopped: searchEdges=6400/6400 (custom cap below default 262144; omit budget.maxSearchEdges to use default); no route found",
+        }).travelTo(req);
+      },
+    };
+    const result = await createMinecraftCapabilities({ body: adapter, navigation: nav }).engageEntity({
+      delegationId: "shielded-reposition-timeout",
+      entityId: 90,
+      useOffHandShield: true,
+      maxSwings: 1,
+      maxDurationMs: 12_000,
+    });
+    assert.equal(seenRequests.length, 2, result.summary);
+    assert.equal(seenRequests[0]?.budget?.maxWallTimeMs, 4_500);
+    assert.equal(result.stopReason, "occluded");
+    assert.match(result.diagnostics.join("; "), /shielded reposition step 1 timed out after moving 0\.8m/);
+    assert.equal(result.summary.includes("omit budget.maxSearchEdges"), false, result.summary);
+  });
+
+  await t.test("reposition projects hovering airborne targets onto standable floor or horizontal arrival while preserving grounded ledges", async (t) => {
+    const cases = [
+      {
+        label: "hovering blaze 2 blocks above solid floor projects down to floor stance",
+        targetPos: { x: 2.5, y: 66.4, z: 0.5 },
+        extraBlocks: [
+          block("air", { x: 2, y: 65, z: 0 }, { boundingBox: "empty" }),
+          block("air", { x: 2, y: 64, z: 0 }, { boundingBox: "empty" }),
+          block("nether_bricks", { x: 2, y: 63, z: 0 }),
+        ],
+        expectTarget: { x: 2, y: 64, z: 0 },
+        expectMetric: "3d" as const,
+      },
+      {
+        label: "hovering blaze over open gap within 2.5m uses horizontal arrival at player floor",
+        targetPos: { x: 2.5, y: 66.2, z: 0.5 },
+        extraBlocks: [65, 64, 63, 62].map((y) => block("air", { x: 2, y, z: 0 }, { boundingBox: "empty" })),
+        expectTarget: { x: 2, y: 64, z: 0 },
+        expectMetric: "horizontal" as const,
+      },
+      {
+        label: "grounded mob on 2-block solid parapet keeps elevated 3d target cell",
+        targetPos: { x: 2.5, y: 66.0, z: 0.5 },
+        extraBlocks: [block("nether_bricks", { x: 2, y: 65, z: 0 })],
+        expectTarget: { x: 2, y: 66, z: 0 },
+        expectMetric: "3d" as const,
+      },
+    ];
+
+    for (const row of cases) {
+      await t.test(row.label, async (t) => {
+        const blocks = [
+          ...[0, 1, 2].flatMap((x) => [64, 65, 66, 67].map((y) => block("air", { x, y, z: 0 }, { boundingBox: "empty" }))),
+          block("glass", { x: 1, y: 65, z: 0 }),
+          block("glass", { x: 1, y: 66, z: 0 }),
+          block("glass", { x: 1, y: 67, z: 0 }),
+          ...row.extraBlocks,
+        ];
+        const transport = createActionTransport({
+          position: { x: 0.5, y: 64, z: 0.5 },
+          blocks,
+          entities: [{ id: 91, type: "hostile", name: "blaze", isValid: true, position: row.targetPos, height: 1.8, width: 0.6 }],
+        });
+        const adapter = createActionAdapter(transport);
+        await startActionAdapter(adapter, transport);
+        t.after(() => adapter.shutdown());
+        const nav = stubNavigation(createCapabilityBody(), { status: "NO_PATH", stopReason: "no_path" });
+        const result = await createMinecraftCapabilities({ body: adapter, navigation: nav }).engageEntity({
+          delegationId: `airborne-${row.expectMetric}`,
+          entityId: 91,
+          maxSwings: 1,
+        });
+        assert.equal(result.stopReason, "occluded", result.summary);
+        assert.equal(nav.requests.length, 1);
+        assert.deepEqual(nav.requests[0]?.target, { kind: "cell", position: row.expectTarget });
+        assert.deepEqual(nav.requests[0]?.arrival, { kind: "near", radius: 1.5, metric: row.expectMetric });
+      });
+    }
+  });
+
+  await t.test("negative safety: entity.engage rejects distant item/orb immediately without walking or swinging", async (t) => {
+    const transport = createActionTransport({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      entities: [{ id: 92, type: "object", name: "item", isValid: true, position: { x: 8.5, y: 64, z: 0.5 } }],
+    });
+    const adapter = createActionAdapter(transport);
+    await startActionAdapter(adapter, transport);
+    t.after(() => adapter.shutdown());
+    let navCalls = 0;
+    const result = await createMinecraftCapabilities({
+      body: adapter,
+      navigation: {
+        travelTo: async () => {
+          navCalls += 1;
+          throw new Error("must not walk toward non-attackable entity");
+        },
+      },
+    }).engageEntity({ delegationId: "reject-item", entityId: 92, maxSwings: 1 });
+    assert.equal(result.status, "rejected", result.summary);
+    assert.equal(result.stopReason, "non_attackable_entity");
+    assert.equal(navCalls, 0);
+    assert.equal(result.swings, 0);
+  });
+});

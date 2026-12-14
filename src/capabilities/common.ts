@@ -113,20 +113,28 @@ export function actionIsUnknown(receipt: MinecraftActionResult): boolean {
 }
 
 /**
- * Rewrites the B09 travel_to missing-editAuthorization hint for capabilities
- * whose input contract does not accept `editAuthorization`.
+ * Rewrites B09 travel_to hints that reference input fields (`editAuthorization`
+ * and optionally `budget.*`) not accepted by the wrapping capability.
  */
 export function rewriteNavEditAuthorizationHint(
   detail: string,
-  capabilityName: string
+  capabilityName: string,
+  options?: { readonly stripBudgetCapHint?: boolean }
 ): string {
-  return detail.replaceAll(
+  let rewritten = detail.replaceAll(
     /editAuthorization not supplied \(pass editAuthorization: (\{[^()]*?\}) to authorize (bridging gaps|clearing blocking cells)\)/g,
     (_hint, authorization: string, purpose: string) => {
       const alternative = purpose === "bridging gaps" ? "place floor support with block.place" : "clear blocking cells with block.mine";
       return `${capabilityName} does not accept editAuthorization (use move.travel_to with editAuthorization: ${authorization} or ${alternative})`;
     }
   );
+  if (options?.stripBudgetCapHint === true) {
+    rewritten = rewritten.replaceAll(
+      / \(custom cap below default \d+; omit budget\.[A-Za-z0-9_]+ to use default\)/g,
+      ""
+    );
+  }
+  return rewritten;
 }
 
 /**

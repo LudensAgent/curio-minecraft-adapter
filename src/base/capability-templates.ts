@@ -2096,13 +2096,13 @@ function readEngageEntityInput(
     raw.maxSwings,
     "inputs.maxSwings",
     1,
-    hasTargets ? 32 : 12
+    32
   );
   const maxDurationMs = readOptionalInteger(
     raw.maxDurationMs,
     "inputs.maxDurationMs",
     1_000,
-    hasTargets ? 30_000 : 15_000
+    30_000
   );
   const minHealth =
     raw.minHealth === undefined
@@ -4006,8 +4006,8 @@ export function createCapabilityTemplates(
         onTargetUnavailable: 'optional "stop" | "skip" for a temporarily unavailable target (default "skip")',
         expectedName: "optional non-empty entity name guard (single-target only)",
         tool: "optional { item, inventorySlot? }; omitted keeps the current main-hand item (or empty hand)",
-        maxSwings: "optional integer 1–12 for entityId or 1–32 total for targets (default 4)",
-        maxDurationMs: "optional integer 1000–15000 for entityId or 1000–30000 for targets (default 8000)",
+        maxSwings: "optional integer 1–32 total swings (default 8 for entityId, up to 32 across targets)",
+        maxDurationMs: "optional integer 1000–30000 ms (default 10000 for entityId, up to 30000 across targets)",
         minHealth: "optional number 0–19 early-stop safety floor",
         useOffHandShield: "optional boolean (default false), requires a shield already equipped in off-hand (slot 45)",
       },

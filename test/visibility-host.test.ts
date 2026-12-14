@@ -472,6 +472,16 @@ test("construction writes no host data, and visibility-off reconnect rotates its
     await reconnecting;
     assert.ok(host.spatialFacts);
     assert.notEqual(host.spatialFacts, spatial);
+    const reconnectedIdentity = host.readSpatialIdentity?.("overworld");
+    assert.ok(reconnectedIdentity);
+    const described = await host.spatialFacts.describe(
+      { scope: reconnectedIdentity.scope },
+      {
+        scope: { type: "world", worldId: reconnectedIdentity.binding.worldId },
+        spatialScope: reconnectedIdentity.scope,
+      }
+    );
+    assert.equal(described.spaces[0]?.spaceId, "overworld");
     await lease.gameAdapterPort.shutdown?.();
     assert.equal(host.readVisibilityDiagnostics().lastCheckpoint, null);
   } finally {

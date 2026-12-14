@@ -7,6 +7,12 @@
  * Seeing a drop is not a pickup, and an unreadable inventory is not zero.
  */
 
+import {
+  buildMeleeHitCandidates,
+  isNonAttackableEntity,
+  MELEE_PLAYER_EYE_HEIGHT,
+  MELEE_REACH,
+} from "../actions/primitives.ts";
 import { finiteNumber, isRecord, normalizeYaw } from "../actions/targets.ts";
 import { matchesSpatialMobOverviewQuery } from "../spatial/semantics.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
@@ -923,18 +929,16 @@ export function playerStatus(deps: MinecraftCapabilityDependencies): MinecraftPl
   };
 }
 
-const MELEE_ENGAGE_REACH = 3.2;
-const AABB_MELEE_ENGAGE_REACH = 3.0;
-const MELEE_PLAYER_EYE_HEIGHT = 1.62;
+const MELEE_ENGAGE_REACH = MELEE_REACH;
 const ENGAGE_APPROACH_RADIUS = 2.2;
 
 function evaluateMeleeReach(
   feet: MinecraftCapabilityVec3,
-  target: Pick<MinecraftEntityView, "position" | "height" | "width">,
+  target: { readonly position: MinecraftCapabilityVec3; readonly height?: number; readonly width?: number },
   inWater: boolean,
   eyeSubmerged: boolean
 ): { readonly inRange: boolean; readonly reachDist: number } {
-  const targetPos = target.position!;
+  const targetPos = target.position;
   const feetDist = distance(feet, targetPos);
   if (target.height !== undefined && target.height > 0) {
     const eye = {
@@ -942,22 +946,10 @@ function evaluateMeleeReach(
       y: feet.y + (inWater && eyeSubmerged ? 0.4 : MELEE_PLAYER_EYE_HEIGHT),
       z: feet.z,
     };
-    const clampedY = Math.max(targetPos.y, Math.min(eye.y, targetPos.y + target.height));
-    const eyeCenterDist = distance(eye, { x: targetPos.x, y: clampedY, z: targetPos.z });
-    const halfWidth =
-      target.width !== undefined && target.width > 0.1
-        ? Math.min(target.width * 0.45, 1.5)
-        : 0;
-    if (halfWidth > 0) {
-      const cx = Math.max(targetPos.x - halfWidth, Math.min(eye.x, targetPos.x + halfWidth));
-      const cz = Math.max(targetPos.z - halfWidth, Math.min(eye.z, targetPos.z + halfWidth));
-      const eyeAabbDist = distance(eye, { x: cx, y: clampedY, z: cz });
-      return {
-        inRange: eyeCenterDist <= MELEE_ENGAGE_REACH || eyeAabbDist <= AABB_MELEE_ENGAGE_REACH,
-        reachDist: Math.min(eyeCenterDist, eyeAabbDist),
-      };
-    }
-    return { inRange: eyeCenterDist <= MELEE_ENGAGE_REACH, reachDist: eyeCenterDist };
+    const candidates = buildMeleeHitCandidates(eye, targetPos, target.height, target.width ?? null);
+    const inRange = candidates.some(({ reach, limit }) => reach <= limit);
+    const reachDist = Math.min(...candidates.map(({ reach }) => reach));
+    return { inRange, reachDist };
   }
   let reachDist = feetDist;
   if (inWater) {
@@ -1483,6 +1475,7 @@ async function runEngageTarget(
   let consecutiveAquaticChases = 0;
   let aquaticStalls = 0;
   let strikeOutOfReachRetries = 0;
+  let forceApproachAfterMiss = false;
   let lastPosition: MinecraftCapabilityVec3 | null = plan.initialPosition ?? null;
   let lastTargetUuid: string | null = null;
   let occlusionPolls = 0;
@@ -1792,30 +1785,72 @@ async function runEngageTarget(
 
   function nextTravelStep(
     kind: "approach" | "reposition",
-    position: MinecraftCapabilityVec3
+    position: MinecraftCapabilityVec3,
+    selfFeet?: MinecraftCapabilityVec3 | null
   ): MinecraftTravelRequest {
     approachAttempts += 1;
+    let targetPos: MinecraftBlockPosition = {
+      x: Math.floor(position.x),
+      y: Math.floor(position.y),
+      z: Math.floor(position.z),
+    };
+    let arrival: MinecraftTravelRequest["arrival"] =
+      kind === "reposition"
+        ? { kind: "near", radius: 1.5, metric: "3d" }
+        : { kind: "near", radius: ENGAGE_APPROACH_RADIUS, metric: "horizontal" };
+    if (kind === "reposition") {
+      const column = [1, 2, 3, 4].map((drop) => ({
+        x: targetPos.x,
+        y: targetPos.y - drop,
+        z: targetPos.z,
+      }));
+      const facts = deps.body.readBlocks(column).facts;
+      const directBelow = facts[0];
+      if (directBelow !== undefined && directBelow.status === "observed" && isPassableBlock(directBelow)) {
+        // Airborne target: project onto observed standable floor directly below,
+        // or fall back to horizontal arrival at player floor level when hovering
+        // over a gap within vertical melee reach.
+        let projectedY: number | null = null;
+        for (let idx = 1; idx < facts.length; idx += 1) {
+          const cell = facts[idx];
+          if (cell === undefined || cell.status !== "observed") break;
+          if (!isPassableBlock(cell) && !isLavaBlock(cell) && !isWaterBlock(cell)) {
+            projectedY = targetPos.y - idx;
+            break;
+          }
+          if (isLavaBlock(cell)) break;
+        }
+        if (projectedY !== null) {
+          targetPos = { x: targetPos.x, y: projectedY, z: targetPos.z };
+        } else if (
+          selfFeet != null &&
+          position.y > selfFeet.y &&
+          position.y - selfFeet.y <= 2.5
+        ) {
+          targetPos = { x: targetPos.x, y: Math.floor(selfFeet.y), z: targetPos.z };
+          arrival = { kind: "near", radius: 1.5, metric: "horizontal" };
+        }
+      }
+    }
+    const shielded = run.useOffHandShield || deps.body.actions.blocking === true;
     return {
       delegationId: `${delegationPrefix}:${kind}-${approachAttempts}`,
       target: {
         kind: "cell",
-        position: { x: Math.floor(position.x), y: Math.floor(position.y), z: Math.floor(position.z) },
+        position: targetPos,
       },
-      arrival: kind === "reposition"
-        ? { kind: "near", radius: 1.5, metric: "3d" }
-        : { kind: "near", radius: ENGAGE_APPROACH_RADIUS, metric: "horizontal" },
+      arrival,
       allowedModes: ["walk", "step", "drop", "jump"],
       targetSource: { kind: "agent", ref: delegationPrefix, revision: "1" },
       budget: {
-        // A raised off-hand shield slows travel; give that bounded step more
-        // wall time without changing the caller's overall engagement deadline.
-        // Unshielded approach slices stay shorter so moving targets are
-        // re-sampled instead of chasing a stale snapshot for several seconds.
+        // A raised off-hand shield slows travel (both approach and reposition);
+        // give that bounded step more wall time without changing the caller's
+        // overall engagement deadline.
         maxWallTimeMs: Math.min(
-          kind === "reposition"
-            ? ENGAGE_REPOSITION_MAX_WALL_TIME_MS
-            : run.useOffHandShield || deps.body.actions.blocking === true
-              ? SHIELDED_ENGAGE_APPROACH_MAX_WALL_TIME_MS
+          shielded
+            ? SHIELDED_ENGAGE_APPROACH_MAX_WALL_TIME_MS
+            : kind === "reposition"
+              ? ENGAGE_REPOSITION_MAX_WALL_TIME_MS
               : ENGAGE_APPROACH_MAX_WALL_TIME_MS,
           Math.max(500, deadline - clock())
         ),
@@ -1914,7 +1949,15 @@ async function runEngageTarget(
         );
       }
       lastPosition = occludedTarget.position;
-      const travel = await deps.navigation.travelTo(nextTravelStep("reposition", lastPosition));
+      const beforeFeet = feetOf(snapshot);
+      const beforeDist =
+        beforeFeet === null ? Number.POSITIVE_INFINITY : distance(beforeFeet, lastPosition);
+      if (run.useOffHandShield) {
+        await raiseOffHandGuard(snapshot, lastPosition);
+        const afterGuard = stopIfInterruptedOrRemoved();
+        if (afterGuard !== null) return afterGuard;
+      }
+      const travel = await deps.navigation.travelTo(nextTravelStep("reposition", lastPosition, beforeFeet));
       snapshot = capture();
       if (travel.status === "CANCELLED") {
         return done(
@@ -1929,17 +1972,38 @@ async function runEngageTarget(
       const afterTravel = stopIfInterruptedOrRemoved();
       if (afterTravel !== null) return afterTravel;
       const found = entityById(snapshot, entityId);
+      const afterFeet = feetOf(snapshot);
+      const afterDist =
+        afterFeet === null || found?.position == null
+          ? Number.POSITIVE_INFINITY
+          : distance(afterFeet, found.position);
+      const movedMeters =
+        beforeFeet !== null && afterFeet !== null ? distance(beforeFeet, afterFeet) : 0;
       const progressed = travel.status === "ARRIVED" || travel.status === "PARTIAL";
-      if (!progressed) run.diagnostics.push(`reposition failed: ${travel.stopReason ?? travel.status}`);
+      const timeoutProgressed =
+        travel.status === "TIMEOUT" &&
+        (afterDist < beforeDist - APPROACH_MIN_PROGRESS_METERS ||
+          movedMeters >= APPROACH_MIN_PROGRESS_METERS) &&
+        approachAttempts < MAX_ENGAGE_APPROACH_ATTEMPTS &&
+        clock() < deadline;
+      if (timeoutProgressed) {
+        const shieldedReposition = run.useOffHandShield || deps.body.actions.blocking === true;
+        run.diagnostics.push(
+          `${shieldedReposition ? "shielded reposition" : "reposition"} step ${approachAttempts} timed out after moving ` +
+          `${movedMeters.toFixed(1)}m (${beforeDist.toFixed(1)}m->${afterDist.toFixed(1)}m); continuing`
+        );
+      } else if (!progressed) {
+        run.diagnostics.push(`reposition failed: ${travel.stopReason ?? travel.status}`);
+      }
       if (found?.position != null) {
-        if (progressed) {
+        if (progressed || timeoutProgressed) {
           lastPosition = found.position;
           return null;
         }
         return done(
           unfinishedStatus(true),
           "occluded",
-          `could not reposition for a clear strike on entity ${entityId}: ${rewriteNavEditAuthorizationHint(travel.summary, "entity.engage")}`,
+          `could not reposition for a clear strike on entity ${entityId}: ${rewriteNavEditAuthorizationHint(travel.summary, "entity.engage", { stripBudgetCapHint: true })}`,
           false,
           snapshot
         );
@@ -2053,6 +2117,15 @@ async function runEngageTarget(
         current
       );
     }
+    if (isNonAttackableEntity(target)) {
+      return done(
+        "rejected",
+        "non_attackable_entity",
+        `entity ${entityId} (${target.name ?? target.type ?? "unknown"}) cannot be attacked in Minecraft 1.20.1`,
+        false,
+        current
+      );
+    }
 
     const feet = feetOf(current);
     if (feet === null) {
@@ -2080,13 +2153,15 @@ async function runEngageTarget(
           return eyeFact !== undefined && isWaterBlock(eyeFact);
         })()
       : false;
-    const reach = evaluateMeleeReach(feet, target, inWater, eyeSubmerged);
-    if (!reach.inRange) {
+    const reach = evaluateMeleeReach(feet, { position: target.position, height: target.height, width: target.width }, inWater, eyeSubmerged);
+    if (!reach.inRange || forceApproachAfterMiss) {
+      const forcedClose = forceApproachAfterMiss;
+      forceApproachAfterMiss = false;
       const dy = target.position.y - feet.y;
       const horizontal = Math.hypot(target.position.x - feet.x, target.position.z - feet.z);
       const canAquaticChase =
         inWater && !run.useOffHandShield && deps.body.actions.blocking !== true;
-      if (!canAquaticChase && horizontal <= ENGAGE_APPROACH_RADIUS && Math.abs(dy) > ENGAGE_APPROACH_RADIUS) {
+      if (!forcedClose && !canAquaticChase && horizontal <= ENGAGE_APPROACH_RADIUS && Math.abs(dy) > ENGAGE_APPROACH_RADIUS) {
         const eyeNote =
           target.height !== undefined && target.height > 0
             ? `, eye=${reach.reachDist.toFixed(1)}m`
@@ -2305,8 +2380,13 @@ async function runEngageTarget(
               : distance(postDirectFeet, postDirectTarget.position);
           const postDirectInRange =
             postDirectFeet !== null &&
-            evaluateMeleeReach(postDirectFeet, postDirectTarget, false, false).inRange;
-          if (postDirectInRange || postDirectDist < dist - 0.3) {
+            evaluateMeleeReach(
+              postDirectFeet,
+              { position: postDirectTarget.position, height: postDirectTarget.height, width: postDirectTarget.width },
+              false,
+              false
+            ).inRange;
+          if ((!forcedClose && postDirectInRange) || postDirectDist < dist - 0.3) {
             continue;
           }
         }
@@ -2333,7 +2413,8 @@ async function runEngageTarget(
         await raiseOffHandGuard(current, approachTargetPos);
         if (dispatchBlocker(context, signal, deadline, run.actions.length > 0) !== null) continue;
       }
-      const navResult = await deps.navigation.travelTo(nextTravelStep("approach", approachTargetPos));
+      const stepKind = forcedClose && reach.inRange ? "reposition" : "approach";
+      const navResult = await deps.navigation.travelTo(nextTravelStep(stepKind, approachTargetPos, feet));
       if (navResult.status === "CANCELLED") {
         const afterCancel = capture();
         return done(
@@ -2356,9 +2437,14 @@ async function runEngageTarget(
       const postDist = postFeet === null ? Number.POSITIVE_INFINITY : distance(postFeet, postTarget.position);
       const postInRange =
         postFeet !== null &&
-        evaluateMeleeReach(postFeet, postTarget, false, false).inRange;
+        evaluateMeleeReach(
+          postFeet,
+          { position: postTarget.position, height: postTarget.height, width: postTarget.width },
+          false,
+          false
+        ).inRange;
       if (
-        !postInRange &&
+        (!postInRange || forcedClose) &&
         navResult.status !== "ARRIVED" &&
         navResult.status !== "PARTIAL"
       ) {
@@ -2383,7 +2469,7 @@ async function runEngageTarget(
           return done(
             targetHits() > 0 ? "partial" : targetSwings() > 0 ? "unknown" : mappedNavStatus,
             navResult.stopReason ?? "navigation_blocked",
-            `could not close to melee range (${postDist.toFixed(1)}m away): ${rewriteNavEditAuthorizationHint(navResult.summary, "entity.engage")}`,
+            `could not close to melee range (${postDist.toFixed(1)}m away): ${rewriteNavEditAuthorizationHint(navResult.summary, "entity.engage", { stripBudgetCapHint: true })}`,
             false,
             postNav
           );
@@ -2518,10 +2604,13 @@ async function runEngageTarget(
       const afterMiss = captureAfterStrike();
       const missFeet = feetOf(afterMiss);
       const missTarget = entityById(afterMiss, entityId);
+      const missInWater =
+        missFeet !== null &&
+        isPlayerInWater((positions) => deps.body.readBlocks(positions), afterMiss, missFeet);
       if (
+        missInWater &&
         missFeet !== null &&
         missTarget?.position != null &&
-        isPlayerInWater((positions) => deps.body.readBlocks(positions), afterMiss, missFeet) &&
         !run.useOffHandShield &&
         deps.body.actions.blocking !== true &&
         distance(missFeet, missTarget.position) <= MELEE_ENGAGE_REACH
@@ -2545,6 +2634,9 @@ async function runEngageTarget(
             );
           }
         }
+      } else if (!missInWater && missTarget?.position != null) {
+        // Actively close distance on the next iteration instead of re-swinging in place.
+        forceApproachAfterMiss = true;
       }
       continue;
     } else if (
@@ -3053,12 +3145,12 @@ async function engageSingleTarget(
       request.expectedName === undefined
         ? undefined
         : nonEmptyString(request.expectedName, "expectedName");
-    const maxSwings = boundedInteger(request.maxSwings, "maxSwings", 1, 12, 8);
+    const maxSwings = boundedInteger(request.maxSwings, "maxSwings", 1, 32, 8);
     const maxDurationMs = boundedInteger(
       request.maxDurationMs,
       "maxDurationMs",
       1_000,
-      15_000,
+      30_000,
       10_000
     );
     const minHealth =
