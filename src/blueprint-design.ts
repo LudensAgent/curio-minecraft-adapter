@@ -1899,6 +1899,17 @@ export const MINECRAFT_BLUEPRINT_DESIGN_SPEC: BlueprintDesignDomainSpec = Object
     { members: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], placeWith: "dirt" },
     { members: ["cobblestone", "stone", "andesite", "diorite", "granite", "tuff"], placeWith: "cobblestone" },
     { members: ["cobbled_deepslate", "deepslate"], placeWith: "cobbled_deepslate" },
+    // Structural wood-family equivalence omits `placeWith` so blueprints retain
+    // their designed wood species during planning while accepting locally harvested
+    // substitute wood species during reconciliation and completion.
+    { members: WOOD_FAMILIES.map((wood) => `${wood}_planks`) },
+    {
+      members: [
+        "oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log",
+        "dark_oak_log", "mangrove_log", "cherry_log", "crimson_stem", "warped_stem",
+      ],
+    },
+    { members: WOOD_FAMILIES.map((wood) => `${wood}_door`) },
   ],
   subgradeMaterialGroup: Object.freeze({
     members: Object.freeze([

@@ -306,3 +306,71 @@ test("recordExplosionCrater and reconcileExplosionCraters track exact destroyed 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("reconcileExplosionCraters filters distant craters by actor proximity while retaining them and formats openY ranges", () => {
+  const crater: TrackedExplosionCrater = {
+    id: "overworld:94,79,45",
+    dimension: "overworld",
+    center: { x: 94, y: 79, z: 45 },
+    bounds: { min: { x: 93, y: 77, z: 44 }, max: { x: 95, y: 80, z: 46 } },
+    rimY: 80,
+    floorY: 77,
+    recordedAt: 1000,
+    affectedBlockCount: 6,
+    destroyedCells: [
+      { x: 93, y: 77, z: 45 },
+      { x: 94, y: 77, z: 45 },
+      { x: 95, y: 77, z: 45 },
+      { x: 94, y: 79, z: 45 },
+    ],
+  };
+
+  const cases = [
+    {
+      name: "nearby actor emits active crater with openY span when multiple heights are open",
+      actorPosition: { x: 100, y: 80, z: 50 },
+      blockFor: (_y: number) => ({ status: "observed" as const, block: "air" }),
+      expectActive: 1,
+      expectSummary: /floor y=77, siteBounds min=\(93,77,44\) max=\(95,81,46\), openY=77\.\.79/,
+    },
+    {
+      name: "single open height omits redundant openY span",
+      actorPosition: { x: 95, y: 79, z: 46 },
+      blockFor: (y: number) => ({ status: "observed" as const, block: y === 77 ? "air" : "dirt" }),
+      expectActive: 1,
+      expectSummary: /floor y=77, siteBounds min=\(93,77,44\) max=\(95,81,46\)\)$/,
+    },
+    {
+      name: "horizontally distant actor suppresses crater without discarding it",
+      actorPosition: { x: 140, y: 79, z: 45 },
+      blockFor: (_y: number) => ({ status: "observed" as const, block: "air" }),
+      expectActive: 0,
+      expectSummary: null,
+    },
+    {
+      name: "vertically distant underground actor suppresses surface crater while retaining it",
+      actorPosition: { x: 94, y: 40, z: 45 },
+      blockFor: (_y: number) => ({ status: "observed" as const, block: "air" }),
+      expectActive: 0,
+      expectSummary: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    const reconciled = reconcileExplosionCraters(
+      [crater],
+      "overworld",
+      (positions) => ({ facts: positions.map((p) => row.blockFor(p.y)) }),
+      { actorPosition: row.actorPosition }
+    );
+    assert.equal(reconciled.retained.length, 1, `${row.name}: crater must remain retained`);
+    assert.equal(reconciled.mutated, false, row.name);
+    assert.equal(reconciled.active.length, row.expectActive, row.name);
+    const summary = formatExplosionCratersObservation("overworld", reconciled.active);
+    if (row.expectSummary === null) {
+      assert.equal(summary, null, row.name);
+    } else {
+      assert.match(summary ?? "", row.expectSummary, row.name);
+    }
+  }
+});

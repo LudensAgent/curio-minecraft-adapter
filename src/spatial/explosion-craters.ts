@@ -42,7 +42,20 @@ export interface ObservedExplosionCrater {
   readonly crater: TrackedExplosionCrater;
   readonly openCells: number;
   readonly observedFloorY: number;
+  readonly observedTopOpenY?: number;
 }
+
+export interface ReconcileExplosionCratersOptions {
+  /** Optional live actor position for proximity filtering of emitted active craters. */
+  readonly actorPosition?: ExplosionCraterCoord;
+  /** Maximum horizontal distance from crater bounds when `actorPosition` is provided. Default 32. */
+  readonly maxHorizontalDistance?: number;
+  /** Maximum vertical distance from crater bounds when `actorPosition` is provided. Default 16. */
+  readonly maxVerticalDistance?: number;
+}
+
+const DEFAULT_CRATER_REPORT_HORIZONTAL_DISTANCE = 32;
+const DEFAULT_CRATER_REPORT_VERTICAL_DISTANCE = 16;
 
 const MAX_CRATERS_PER_DIMENSION = 8;
 const MERGE_HORIZONTAL_RADIUS = 5;
@@ -302,7 +315,8 @@ export function recordExplosionCrater(
 export function reconcileExplosionCraters(
   craters: readonly TrackedExplosionCrater[],
   dimension: string,
-  readBlocks: BlockReadSeam
+  readBlocks: BlockReadSeam,
+  options?: ReconcileExplosionCratersOptions
 ): {
   readonly retained: readonly TrackedExplosionCrater[];
   readonly active: readonly ObservedExplosionCrater[];
@@ -311,6 +325,11 @@ export function reconcileExplosionCraters(
   const retained: TrackedExplosionCrater[] = [];
   const active: ObservedExplosionCrater[] = [];
   let mutated = false;
+  const actorPosition = options?.actorPosition;
+  const maxHorizontalDistance =
+    options?.maxHorizontalDistance ?? DEFAULT_CRATER_REPORT_HORIZONTAL_DISTANCE;
+  const maxVerticalDistance =
+    options?.maxVerticalDistance ?? DEFAULT_CRATER_REPORT_VERTICAL_DISTANCE;
 
   for (const crater of craters) {
     if (crater.dimension !== dimension) {
@@ -338,6 +357,7 @@ export function reconcileExplosionCraters(
     let observedCount = 0;
     let openCount = 0;
     let lowestOpenY = Infinity;
+    let highestOpenY = -Infinity;
     for (let i = 0; i < result.facts.length; i += 1) {
       const fact = result.facts[i];
       if (fact === undefined || fact.status !== "observed") continue;
@@ -346,6 +366,7 @@ export function reconcileExplosionCraters(
         openCount += 1;
         const y = positions[i]!.y;
         if (y < lowestOpenY) lowestOpenY = y;
+        if (y > highestOpenY) highestOpenY = y;
       }
     }
 
@@ -360,10 +381,19 @@ export function reconcileExplosionCraters(
 
     retained.push(crater);
     if (openCount >= MIN_REPORTED_OPEN_CELLS) {
+      if (actorPosition !== undefined) {
+        const dx = Math.max(crater.bounds.min.x - actorPosition.x, 0, actorPosition.x - crater.bounds.max.x);
+        const dy = Math.max(crater.bounds.min.y - actorPosition.y, 0, actorPosition.y - crater.bounds.max.y);
+        const dz = Math.max(crater.bounds.min.z - actorPosition.z, 0, actorPosition.z - crater.bounds.max.z);
+        if (Math.hypot(dx, dz) > maxHorizontalDistance || dy > maxVerticalDistance) {
+          continue;
+        }
+      }
       active.push({
         crater,
         openCells: openCount,
         observedFloorY: Number.isFinite(lowestOpenY) ? lowestOpenY : crater.floorY,
+        ...(Number.isFinite(highestOpenY) ? { observedTopOpenY: highestOpenY } : {}),
       });
     }
   }
@@ -377,11 +407,15 @@ export function formatExplosionCratersObservation(
   active: readonly ObservedExplosionCrater[]
 ): string | null {
   if (active.length === 0) return null;
-  const shown = active.slice(0, MAX_REPORTED_CRATERS).map(({ crater, openCells, observedFloorY }) => {
+  const shown = active.slice(0, MAX_REPORTED_CRATERS).map(({ crater, openCells, observedFloorY, observedTopOpenY }) => {
     const { center, bounds, rimY } = crater;
     const minY = Math.min(bounds.min.y, observedFloorY);
     const maxY = rimY + 1;
-    return `@(${center.x},${center.y},${center.z}) (~${openCells} open cells below rim y=${rimY}, floor y=${observedFloorY}, siteBounds min=(${bounds.min.x},${minY},${bounds.min.z}) max=(${bounds.max.x},${maxY},${bounds.max.z}))`;
+    const topPart =
+      observedTopOpenY !== undefined && observedTopOpenY > observedFloorY
+        ? `, openY=${observedFloorY}..${observedTopOpenY}`
+        : "";
+    return `@(${center.x},${center.y},${center.z}) (~${openCells} open cells below rim y=${rimY}, floor y=${observedFloorY}, siteBounds min=(${bounds.min.x},${minY},${bounds.min.z}) max=(${bounds.max.x},${maxY},${bounds.max.z})${topPart})`;
   });
   const extra = active.length > MAX_REPORTED_CRATERS ? ` (+${active.length - MAX_REPORTED_CRATERS} more)` : "";
   return `Observed unrepaired explosion crater(s) (${dimension}): ${active.length} crater(s) — ${shown.join("; ")}${extra}`;

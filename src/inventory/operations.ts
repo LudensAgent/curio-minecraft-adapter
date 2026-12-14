@@ -108,6 +108,10 @@ function recordBoundContainerFact(
 const MAX_TRANSFER_COUNT = 64;
 const DEFAULT_FURNACE_WAIT_MS = 30_000;
 const MAX_FURNACE_WAIT_MS = 120_000;
+// Wait long enough for initial server craft_progress_bar packets (~50-200ms)
+// while failing fast when smelting is stalled (no input/fuel, blocked output,
+// or invalid recipe/station) instead of hanging up to MAX_FURNACE_WAIT_MS.
+const FURNACE_STALL_DETECT_MS = 2_500;
 const MINECRAFT_TICK_MS = 50;
 const MAX_TRADE_TIMES = 64;
 const MAX_CRAFT_EXECUTIONS = 16;
@@ -2726,6 +2730,49 @@ function furnaceWaitTiming(
   return { waitCount, smeltMs, defaultWaitTimeoutMs, waitTimeout: step.timeoutMs ?? defaultWaitTimeoutMs };
 }
 
+interface FurnaceTelemetry {
+  readonly hasTelemetry: boolean;
+  readonly fuel: number | null;
+  readonly progress: number | null;
+}
+
+function readFurnaceTelemetry(window: unknown): FurnaceTelemetry {
+  if (!isRecord(window)) return { hasTelemetry: false, fuel: null, progress: null };
+  // Real Mineflayer furnace windows expose both burn (`fuel`) and smelt (`progress`)
+  // telemetry; requiring both ensures we can distinguish an active burn from an unlit station.
+  const hasTelemetry = "fuel" in window && "progress" in window;
+  const fuel = typeof window.fuel === "number" && Number.isFinite(window.fuel) ? window.fuel : null;
+  const progress =
+    typeof window.progress === "number" && Number.isFinite(window.progress) ? window.progress : null;
+  return { hasTelemetry, fuel, progress };
+}
+
+function formatFurnaceState(
+  inputItem: MinecraftObservedItem | null | undefined,
+  fuelItem: MinecraftObservedItem | null | undefined,
+  outputItem: MinecraftObservedItem | null | undefined,
+  telemetry: FurnaceTelemetry
+): string {
+  const slots = (
+    [
+      ["input", inputItem],
+      ["fuel", fuelItem],
+      ["output", outputItem],
+    ] as const
+  ).map(([slot, item]) => {
+    const contents =
+      item === undefined ? "unreadable" : item === null ? "empty" : `${item.name} x${item.count}`;
+    return `${slot}: ${contents}`;
+  });
+  if (telemetry.fuel !== null || telemetry.progress !== null) {
+    const burn = telemetry.fuel === null ? "unknown" : `${Math.round(telemetry.fuel * 100)}%`;
+    const progress =
+      telemetry.progress === null ? "unknown" : `${Math.round(telemetry.progress * 100)}%`;
+    slots.push(`burn: ${burn}`, `progress: ${progress}`);
+  }
+  return slots.join(", ");
+}
+
 export function defaultFurnaceActionTimeoutMs(request: MinecraftFurnaceActionRequest): number {
   // Allow time to open the window, transfer items and confirm the final state.
   const budget = request.steps.reduce((sum, step, index) => {
@@ -2954,18 +3001,109 @@ export async function executeFurnace(
           }
         }
         const deadline = execution.now() + waitTimeout;
+        const waitStartedAt = execution.now();
+        let lastActiveAt = waitStartedAt;
+        const initialInput = transaction.itemAt(0);
+        let lastObservedInputCount = initialInput === undefined ? null : (initialInput?.count ?? 0);
+        let lastObservedOutput = transaction.itemAt(2);
         const ready = await waitForState(
           execution,
           () => {
-            const output = transaction.itemAt(2);
-            if (outputIsOccupied(output)) return true;
-            return (
-              output !== undefined &&
-              output !== null &&
-              !isPreexistingOutput(output) &&
-              (step.item === undefined || itemMatchesConstraint(output, step.item)) &&
-              output.count >= waitCount
-            );
+            const currentOutput = transaction.itemAt(2);
+            if (outputIsOccupied(currentOutput)) return true;
+            const satisfied =
+              currentOutput !== undefined &&
+              currentOutput !== null &&
+              !isPreexistingOutput(currentOutput) &&
+              (step.item === undefined || itemMatchesConstraint(currentOutput, step.item)) &&
+              currentOutput.count >= waitCount;
+            if (satisfied) return true;
+
+            const now = execution.now();
+            const currentInput = transaction.itemAt(0);
+            const currentFuel = transaction.itemAt(1);
+            const telemetry = readFurnaceTelemetry(transaction.window);
+            const inputCount = currentInput === undefined ? null : (currentInput?.count ?? 0);
+            const outputProgressed =
+              currentOutput !== undefined &&
+              currentOutput !== null &&
+              (lastObservedOutput == null ||
+                currentOutput.name !== lastObservedOutput.name ||
+                currentOutput.count > lastObservedOutput.count);
+            const inputConsumed =
+              lastObservedInputCount !== null &&
+              inputCount !== null &&
+              inputCount < lastObservedInputCount;
+            if (currentOutput !== undefined && (outputProgressed || currentOutput === null)) {
+              lastObservedOutput = currentOutput;
+            }
+            if (inputCount !== null) lastObservedInputCount = inputCount;
+
+            const activelySmelting =
+              telemetry.progress !== null &&
+              telemetry.progress > 0 &&
+              (telemetry.fuel === null || telemetry.fuel > 0);
+            if (outputProgressed || inputConsumed || activelySmelting) {
+              lastActiveAt = now;
+              return false;
+            }
+
+            if (
+              telemetry.hasTelemetry &&
+              transaction.isActive() &&
+              currentInput !== undefined &&
+              currentFuel !== undefined &&
+              currentOutput !== undefined &&
+              waitTimeout > FURNACE_STALL_DETECT_MS &&
+              now - lastActiveAt >= FURNACE_STALL_DETECT_MS
+            ) {
+              const stalledMs = now - lastActiveAt;
+              const summaryState = formatFurnaceState(
+                currentInput,
+                currentFuel,
+                currentOutput,
+                telemetry
+              );
+              if (currentInput === null) {
+                stopAtStep(
+                  "furnace_input_empty",
+                  `${expectedBlock} input slot (window:0) is empty — nothing left to smelt after ${stalledMs}ms (${summaryState}).`
+                );
+                return true;
+              }
+              if (currentFuel === null && (telemetry.fuel === null || telemetry.fuel <= 0)) {
+                stopAtStep(
+                  "furnace_no_fuel",
+                  `${expectedBlock} is not lit and fuel slot (window:1) is empty after ${stalledMs}ms (${summaryState}); add fuel with { kind: "put_fuel" }.`
+                );
+                return true;
+              }
+              if (currentOutput !== null && currentOutput.count >= 64) {
+                stopAtStep(
+                  "furnace_output_occupied",
+                  `${expectedBlock} output slot (window:2) is full (${currentOutput.name} x${currentOutput.count}) and blocks smelting after ${stalledMs}ms (${summaryState}); collect it first with { kind: "take_output" }.`
+                );
+                return true;
+              }
+              const compatibleOutput =
+                currentOutput !== null &&
+                outputIdentity !== undefined &&
+                itemMatchesConstraint(currentOutput, outputIdentity);
+              const outputNote =
+                currentOutput !== null && !compatibleOutput
+                  ? `; output slot window:2 holds ${currentOutput.name} x${currentOutput.count} (a different item in window:2 blocks smelting — collect it with { kind: "take_output" })`
+                  : "";
+              const fuelNote =
+                currentFuel !== null && (telemetry.fuel === null || telemetry.fuel <= 0)
+                  ? ` or ${currentFuel.name} is not valid fuel`
+                  : "";
+              stopAtStep(
+                "furnace_not_smelting",
+                `${expectedBlock} made no smelting progress for ${stalledMs}ms (${summaryState})${outputNote}; ${currentInput.name} may not be smeltable in ${expectedBlock}${fuelNote}.`
+              );
+              return true;
+            }
+            return false;
           },
           Math.min(waitTimeout, Math.max(1, deadline - execution.now()))
         );
@@ -2974,22 +3112,21 @@ export async function executeFurnace(
           const inputItem = transaction.itemAt(0);
           const fuelItem = transaction.itemAt(1);
           const outputItem = transaction.itemAt(2);
-          const slots = (
-            [
-              ["input", inputItem],
-              ["fuel", fuelItem],
-              ["output", outputItem],
-            ] as const
-          ).map(([slot, item]) => {
-            const contents = item === undefined ? "unreadable" : item === null ? "empty" : `${item.name} x${item.count}`;
-            return `${slot}: ${contents}`;
-          });
+          const telemetry = readFurnaceTelemetry(transaction.window);
+          const summaryState = formatFurnaceState(inputItem, fuelItem, outputItem, telemetry);
           const outputBlockerNote =
             outputItem !== undefined && outputItem !== null
-              ? `. Output slot window:2 holds ${outputItem.name} x${outputItem.count} (a different item in window:2 blocks smelting and can be collected with { kind: "take_output" })`
+              ? outputIdentity !== undefined && itemMatchesConstraint(outputItem, outputIdentity)
+                ? outputItem.count >= 64
+                  ? `. Output slot window:2 is full (${outputItem.name} x${outputItem.count}; collect it with { kind: "take_output" })`
+                  : ""
+                : `. Output slot window:2 holds ${outputItem.name} x${outputItem.count} (a different item in window:2 blocks smelting and can be collected with { kind: "take_output" })`
               : "";
           const fuelEmptyNote =
-            fuelItem === null && inputItem !== null && inputItem !== undefined
+            fuelItem === null &&
+            inputItem !== null &&
+            inputItem !== undefined &&
+            (telemetry.fuel === null || telemetry.fuel <= 0)
               ? "; fuel slot (window:1) is empty (add fuel with put_fuel if the furnace is not already burning)"
               : "";
           const rateGuidance = waitTimeout < defaultWaitTimeoutMs
@@ -3000,7 +3137,7 @@ export async function executeFurnace(
             : "";
           stopAtStep(
             "furnace_output_timeout",
-            `timed out waiting for furnace output (${slots.join(", ")})${outputBlockerNote}${fuelEmptyNote}${rateNote}.`
+            `timed out waiting for furnace output (${summaryState})${outputBlockerNote}${fuelEmptyNote}${rateNote}.`
           );
           break;
         }

@@ -280,6 +280,8 @@ const LOCAL_BOX_MAX_VERTICAL = 64;
 const MAX_BUDGET_EXHAUSTED_EDIT_DISTANCE = 6;
 /** Maximum alternative corridor replans after consecutive unreachable relays. */
 const MAX_CORRIDOR_BLOCKED_REPLANS = 2;
+/** Maximum sub-cell centering attempts per integer cell within one delegation run. */
+const MAX_CELL_CENTERING_ATTEMPTS = 2;
 /** Per-search wall-time budgets (always capped by remaining delegation schedule). */
 const SEARCH_TIME_BASE_MS = 2_500;
 const SEARCH_TIME_VERTICAL_MS = 5_500;
@@ -1176,8 +1178,8 @@ interface RunState {
   lastEditDiagnostic: string | null;
   /** Most recent route search result in this run, used for stop diagnostics. */
   lastSearch: MinecraftRouteSearchResult | null;
-  /** Integer cells where bounded local centering was already attempted in this run. */
-  centeredCells: Set<string>;
+  /** Bounded sub-cell centering attempt counts per integer cell in this run. */
+  readonly cellCenteringAttempts: Map<string, number>;
   /** Execution failures observed while running this delegation. */
   readonly failedTransitions: Map<string, MinecraftRouteTransitionAvoidance>;
   readonly failedStanceCounts: Map<string, number>;
@@ -2245,12 +2247,42 @@ export function createMinecraftNavigation(
     state.used = addNavigationUsage(state.used, delta);
   }
 
+  function isOffCellCenter(pose: MinecraftNavigationVec3): boolean {
+    return (
+      Math.abs(pose.x - (Math.floor(pose.x) + 0.5)) > MIN_SUBCELL_CENTERING_STEP ||
+      Math.abs(pose.z - (Math.floor(pose.z) + 0.5)) > MIN_SUBCELL_CENTERING_STEP
+    );
+  }
+
+  function hasExhaustedCellCentering(state: RunState, cellKey: string): boolean {
+    return (state.cellCenteringAttempts.get(cellKey) ?? 0) >= MAX_CELL_CENTERING_ATTEMPTS;
+  }
+
+  function recordCellCenteringAttempt(state: RunState, cellKey: string): void {
+    state.cellCenteringAttempts.set(
+      cellKey,
+      (state.cellCenteringAttempts.get(cellKey) ?? 0) + 1
+    );
+  }
+
+  function hasLocalFailedTransition(
+    state: RunState,
+    feet: MinecraftNavigationVec3
+  ): boolean {
+    if (state.failedTransitions.size === 0) return false;
+    const currentKey = stanceCellKey(feet);
+    for (const entry of state.failedTransitions.values()) {
+      if (stanceCellKey(entry.fromCell) === currentKey) return true;
+    }
+    return false;
+  }
+
   function canCalibrateTravelSearch(
     state: RunState,
     feet: MinecraftNavigationVec3
   ): boolean {
     if (feet.y - Math.floor(feet.y) > FEET_CELL_SURFACE_TOLERANCE) return true;
-    return !state.centeredCells.has(`${Math.floor(feet.x)},${feetCellY(feet.y)},${Math.floor(feet.z)}`);
+    return !hasExhaustedCellCentering(state, stanceCellKey(feet));
   }
 
   async function searchRoute(
@@ -3560,8 +3592,19 @@ export function createMinecraftNavigation(
     if (firstTransition !== undefined && (isSubCellCenteringWalk(firstTransition) || isSubCellCenteringDrop(firstTransition))) {
       const centeringCompleted = windowReached !== null ? windowReached > 0 : stopReason === null;
       if (centeringCompleted && measured?.measure.feet != null) {
-        for (const pose of [firstTransition.to, actual, measured.measure.feet]) {
-          state.centeredCells.add(`${Math.floor(pose.x)},${feetCellY(pose.y)},${Math.floor(pose.z)}`);
+        const targetKey = stanceCellKey(firstTransition.to);
+        const startKey = stanceCellKey(actual);
+        const landedKey = stanceCellKey(measured.measure.feet);
+        recordCellCenteringAttempt(state, targetKey);
+        if (startKey !== targetKey) {
+          recordCellCenteringAttempt(state, startKey);
+        }
+        if (
+          !isOffCellCenter(measured.measure.feet) &&
+          landedKey !== targetKey &&
+          landedKey !== startKey
+        ) {
+          recordCellCenteringAttempt(state, landedKey);
         }
         state.diagnostics.push(`centered in cell ${formatCell(firstTransition.to)} from offset ${round2(horizontalDistance(actual, firstTransition.to))}`);
       } else if (stopReason !== null) {
@@ -3655,7 +3698,14 @@ export function createMinecraftNavigation(
     if (staleRollingWindow) invalidateWalkWindow(state, "rolling walk window no longer fits its endpoint");
     let failedTransitionKey: string | null = null;
     const measuredFeet = measured?.measure.feet;
-    if ((stopReason === "blocked" || stopReason === "deviation") && measuredFeet != null) {
+    const transientNonPhysicalStop =
+      observedStopReason === "terrain_unknown" ||
+      observedStopReason === "landing_unconfirmed";
+    if (
+      (stopReason === "blocked" || stopReason === "deviation") &&
+      !transientNonPhysicalStop &&
+      measuredFeet != null
+    ) {
       const transition = plan.transitions[windowReached ?? 0];
       if (transition !== undefined && stanceCellKey(measuredFeet) !== stanceCellKey(transition.to)) {
         const { from, to, kind } = transition;
@@ -5182,7 +5232,7 @@ export function createMinecraftNavigation(
       lastStopDetail: null,
       lastEditDiagnostic: null,
       lastSearch: null,
-      centeredCells: new Set<string>(),
+      cellCenteringAttempts: new Map<string, number>(),
       failedTransitions: new Map<string, MinecraftRouteTransitionAvoidance>(),
       failedStanceCounts: new Map<string, number>(),
       executionReplans: 0,
@@ -6687,10 +6737,17 @@ export function createMinecraftNavigation(
               // A refused or inapplicable edit must not leak its diagnostic
               // into the later stop reason for a different destination.
               state.lastEditDiagnostic = null;
-              if (state.relaySource === "corridor" && !relayBlockedByToolOmission) {
+              if (
+                state.relaySource === "corridor" &&
+                !relayBlockedByToolOmission &&
+                !hasLocalFailedTransition(state, feet)
+              ) {
                 reportCorridorBlockedSegment(state, shaftWaypoint, search);
               }
-            } else if (state.relaySource === "corridor") {
+            } else if (
+              state.relaySource === "corridor" &&
+              !hasLocalFailedTransition(state, feet)
+            ) {
               reportCorridorBlockedSegment(state, shaftWaypoint, search);
             }
             const relayLabel = state.relaySource === "corridor"
@@ -7214,15 +7271,43 @@ export function createMinecraftNavigation(
             verification.failedStatus === "UNSUPPORTED") &&
           verification.failedCheck !== undefined
         ) {
-          const fromCell =
-            verification.failedCheck.plannedFrom ?? verification.failedCheck.from;
-          const toCell = verification.failedCheck.to;
-          const kind = verification.failedCheck.kind;
-          const failedKey = `${stanceCellKey(fromCell)}->${stanceCellKey(toCell)}|${kind}`;
-          repeatedInvalidTransition = state.failedTransitions.has(failedKey);
-          state.failedTransitions.set(failedKey, { fromCell, toCell, kind });
-          if (state.failedTransitions.size > MAX_FAILED_TRANSITIONS) {
-            state.failedTransitions.delete(state.failedTransitions.keys().next().value!);
+          const check = verification.failedCheck;
+          const fromCell = check.plannedFrom ?? check.from;
+          const toCell = check.to;
+          const kind = check.kind;
+          const plannedStart =
+            check.plannedFrom ??
+            (plan.transitions[0] !== undefined &&
+            stanceCellKey(check.from) === stanceCellKey(plan.transitions[0].from)
+              ? plan.transitions[0].from
+              : vec(Math.floor(check.from.x) + 0.5, check.from.y, Math.floor(check.from.z) + 0.5));
+          const offCenterDeparture =
+            horizontalDistance(check.from, plannedStart) > MIN_SUBCELL_CENTERING_STEP;
+          let canonicalEdgeOpen = false;
+          if (
+            offCenterDeparture &&
+            state.used.verifications < state.limits.maxVerifications &&
+            !hasExhaustedCellCentering(state, stanceCellKey(check.from))
+          ) {
+            const canonicalVerdict = await verifyLiveTransition(
+              state,
+              { kind, from: plannedStart, to: toCell },
+              signal,
+              false
+            );
+            canonicalEdgeOpen = canonicalVerdict.status === "OPEN";
+          }
+          if (canonicalEdgeOpen) {
+            state.diagnostics.push(
+              `off-center departure invalidated ${kind} while canonical edge ${stanceCellKey(plannedStart)}->${stanceCellKey(toCell)} remains OPEN; replanning with calibration`
+            );
+          } else {
+            const failedKey = `${stanceCellKey(fromCell)}->${stanceCellKey(toCell)}|${kind}`;
+            repeatedInvalidTransition = state.failedTransitions.has(failedKey);
+            state.failedTransitions.set(failedKey, { fromCell, toCell, kind });
+            if (state.failedTransitions.size > MAX_FAILED_TRANSITIONS) {
+              state.failedTransitions.delete(state.failedTransitions.keys().next().value!);
+            }
           }
         }
         discardRoute(state);
@@ -7412,20 +7497,15 @@ export function createMinecraftNavigation(
             lastActionStopReason === "edge") &&
           (execution.progress === null || lastAction?.waypointProgress?.reached === 0);
         const canReplanOffCenterStop =
+          (!canReplanBlocked || execution.failedTransitionKey !== null) &&
           plan.kind === "walk" &&
           execution.stopReason === "blocked" &&
-          (lastActionStopReason === "edge" ||
-            (lastActionStopReason === "blocked" && !canReplanBlocked)) &&
+          (lastActionStopReason === "edge" || lastActionStopReason === "blocked") &&
           execution.measure?.onGround === true &&
           measuredFeet !== null &&
           intent.allowedModes.includes("walk") &&
-          (Math.abs(measuredFeet.x - (Math.floor(measuredFeet.x) + 0.5)) >
-            MIN_SUBCELL_CENTERING_STEP ||
-            Math.abs(measuredFeet.z - (Math.floor(measuredFeet.z) + 0.5)) >
-              MIN_SUBCELL_CENTERING_STEP) &&
-          !state.centeredCells.has(
-            failedStanceKey
-          );
+          isOffCellCenter(measuredFeet) &&
+          !hasExhaustedCellCentering(state, failedStanceKey);
         const canReplanGrounded =
           execution.stopReason === "not_grounded" &&
           execution.measure?.onGround === true;
@@ -7449,8 +7529,12 @@ export function createMinecraftNavigation(
           charge(state, { replans: 1 });
           state.lastMeasure = execution.measure;
           if (canReplanCentering) {
-            state.centeredCells.add(stanceCellKey(firstTransition.to));
-            state.centeredCells.add(stanceCellKey(feet));
+            const targetKey = stanceCellKey(firstTransition.to);
+            const startKey = stanceCellKey(feet);
+            recordCellCenteringAttempt(state, targetKey);
+            if (startKey !== targetKey) {
+              recordCellCenteringAttempt(state, startKey);
+            }
             if (measuredFeet !== null && currentRemaining !== null) {
               checkStallAndOscillation(measuredFeet, currentRemaining);
             }
@@ -7473,7 +7557,7 @@ export function createMinecraftNavigation(
               if (
                 offset <= MIN_SUBCELL_CENTERING_STEP ||
                 !withinExploreCorridor ||
-                state.centeredCells.has(cellKey) ||
+                hasExhaustedCellCentering(state, cellKey) ||
                 state.used.segments >= state.limits.maxSegments ||
                 state.used.actions + 1 > state.limits.maxActions ||
                 state.used.distance + offset > state.limits.maxDistance + 1e-9 ||
@@ -7498,7 +7582,6 @@ export function createMinecraftNavigation(
                 null
               );
               if (!centerCheck.ok) continue;
-              state.centeredCells.add(cellKey);
               state.lastStopDetail = null;
               const centerExec = await executePlan(
                 state,
@@ -7508,21 +7591,25 @@ export function createMinecraftNavigation(
                 intent
               );
               if (centerExec === null) break;
+              recordCellCenteringAttempt(state, cellKey);
               if (centerExec.measure !== null) {
                 state.lastMeasure = centerExec.measure;
               }
               throwIfFatalCenteringStop(centerExec.stopReason);
               const centeredFeet = centerExec.measure?.feet;
               if (
-                lastActionStopReason === "edge" &&
+                (lastActionStopReason === "edge" || lastActionStopReason === "blocked") &&
                 execution.failedTransitionKey !== null &&
                 centerExec.stopReason === null &&
                 centeredFeet != null && centerExec.measure?.onGround === true &&
-                stanceCellKey(centeredFeet) === stanceCellKey(feet) &&
-                standingFootprintCells(feet).length > 1 &&
-                standingFootprintCells(centeredFeet).length === 1
+                stanceCellKey(centeredFeet) === stanceCellKey(measuredFeet) &&
+                (!isOffCellCenter(centeredFeet) ||
+                  (standingFootprintCells(measuredFeet).length > 1 &&
+                    standingFootprintCells(centeredFeet).length === 1))
               ) {
-                // The edge stop was measured with a different support footprint.
+                // The stop was measured from an off-center stance; after
+                // centering cleanly in the same cell, allow the transition to
+                // be retried from the centered stance.
                 state.failedTransitions.delete(execution.failedTransitionKey);
               }
               break;
@@ -7698,7 +7785,7 @@ export function createMinecraftNavigation(
         Math.abs(feet.z - center.z) > MIN_SUBCELL_CENTERING_STEP;
       if (!offCenter) continue;
       const cellKey = `${cellX},${cellY},${cellZ}`;
-      if (state.centeredCells.has(cellKey)) continue;
+      if (hasExhaustedCellCentering(state, cellKey)) continue;
       const offset = horizontalDistance(feet, center);
       if (intent.kind === "explore") {
         const projection = project(intent.origin, intent.bearing, center);
@@ -7926,7 +8013,6 @@ export function createMinecraftNavigation(
           continue;
         }
       }
-      state.centeredCells.add(cellKey);
       discardRoute(state);
       state.lastStopDetail = null;
       const execution = await executePlan(
@@ -7937,6 +8023,7 @@ export function createMinecraftNavigation(
         intent
       );
       if (execution === null) return true;
+      recordCellCenteringAttempt(state, cellKey);
       if (execution.measure !== null) {
         state.lastMeasure = execution.measure;
       }

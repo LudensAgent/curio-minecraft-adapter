@@ -174,23 +174,48 @@ test("the Minecraft blueprint domain exposes only water and lava as fluid labels
   }
 });
 
-test("minecraft blueprint material equivalence uses canonical natural drops and reserves broader matches for subgrade", () => {
+test("minecraft blueprint material equivalence uses canonical natural drops and wood-family reconciliation while reserving broader matches for subgrade", () => {
   const { equivalentMaterialGroups, subgradeMaterialGroup, inPlaceTransformations } = MINECRAFT_BLUEPRINT_DESIGN_SPEC;
   assert.ok(equivalentMaterialGroups, "missing material equivalence groups");
   assert.ok(subgradeMaterialGroup, "missing subgrade group");
   assert.equal(minecraftAdapterModule.blueprintDesign?.subgradeMaterialGroup, subgradeMaterialGroup);
-  const groups = [
+  const naturalGroups = [
     { members: ["dirt", "grass_block", "coarse_dirt", "podzol", "mycelium", "rooted_dirt"], placeWith: "dirt" },
     { members: ["cobblestone", "stone", "andesite", "diorite", "granite", "tuff"], placeWith: "cobblestone" },
     { members: ["cobbled_deepslate", "deepslate"], placeWith: "cobbled_deepslate" },
   ];
-  assert.deepEqual(equivalentMaterialGroups, groups);
+  const woodGroups = [
+    {
+      members: [
+        "oak_planks", "spruce_planks", "birch_planks", "jungle_planks", "acacia_planks",
+        "dark_oak_planks", "mangrove_planks", "cherry_planks", "bamboo_planks", "crimson_planks", "warped_planks",
+      ],
+    },
+    {
+      members: [
+        "oak_log", "spruce_log", "birch_log", "jungle_log", "acacia_log", "dark_oak_log",
+        "mangrove_log", "cherry_log", "crimson_stem", "warped_stem",
+      ],
+    },
+    {
+      members: [
+        "oak_door", "spruce_door", "birch_door", "jungle_door", "acacia_door",
+        "dark_oak_door", "mangrove_door", "cherry_door", "bamboo_door", "crimson_door", "warped_door",
+      ],
+    },
+  ];
+  assert.deepEqual(equivalentMaterialGroups, [...naturalGroups, ...woodGroups]);
+  // Wood-family groups intentionally omit placeWith so next_batch preserves the designed species
+  // while reconcile/complete accepts locally harvested wood substitutions.
+  for (const group of equivalentMaterialGroups.slice(naturalGroups.length)) {
+    assert.equal("placeWith" in group, false, `wood group must omit placeWith: ${group.members[0]}`);
+  }
   assert.deepEqual(subgradeMaterialGroup, {
-    members: [...groups.flatMap(({ members }) => members), "netherrack", "blackstone", "basalt", "smooth_basalt",
+    members: [...naturalGroups.flatMap(({ members }) => members), "netherrack", "blackstone", "basalt", "smooth_basalt",
       "sandstone", "red_sandstone", "end_stone"],
     placeWith: "dirt",
   });
-  for (const block of ["sand", "red_sand", "gravel", ...(inPlaceTransformations ?? []).map(({ to }) => to)]) {
+  for (const block of ["sand", "red_sand", "gravel", "oak_planks", "oak_door", ...(inPlaceTransformations ?? []).map(({ to }) => to)]) {
     assert.equal(subgradeMaterialGroup.members.includes(block), false, `${block} must remain distinct`);
   }
 });

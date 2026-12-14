@@ -2939,9 +2939,28 @@ export async function searchRouteCandidate(
     else if (effectiveAscentRejected) gatedReason = "ascent_limit";
   }
   const prefixEndpoint = gatedPrefix?.endpoint;
+  const boundaryAnchor = prefixEndpoint ?? bodyFeet;
+  const boundaryDistanceToAnchor = (point: MinecraftRouteVec3): number =>
+    Math.hypot(
+      point.x - boundaryAnchor.x,
+      point.y - boundaryAnchor.y,
+      point.z - boundaryAnchor.z
+    );
+  const shouldPromoteBoundary = (candidateFrom: MinecraftRouteVec3): boolean => {
+    const candidateDistance = boundaryDistanceToAnchor(candidateFrom);
+    if (candidateDistance <= 6) return true;
+    let nearestBlocked = Infinity;
+    for (const entry of gatedBoundaries) {
+      if (entry.status !== "BLOCKED") continue;
+      const dist = boundaryDistanceToAnchor(entry.from);
+      if (dist < nearestBlocked) nearestBlocked = dist;
+    }
+    return candidateDistance <= nearestBlocked + 2;
+  };
   const rejectedFluid = (prefixEndpoint === undefined
     ? undefined
     : fluidRejections.get(supportRejectionKey(prefixEndpoint))) ?? firstFluidRejection ?? null;
+  let fluidPromoted = false;
   if (
     gatedStatus !== "FOUND" &&
     gatedStatus !== "CANCELLED" &&
@@ -2957,9 +2976,7 @@ export async function searchRouteCandidate(
         : rejectedFluid.kind === "hazard"
           ? `route enters ${rejectedFluid.block} hazard at (${cell.x},${cell.y},${cell.z})`
           : `route enters water at (${cell.x},${cell.y},${cell.z}) (needs dry footing — move.swim, boat: item.use + vehicle.mount + vehicle.drive, or bridging)`;
-    if (gatedStatus === "NO_PATH_IN_MEMORY") {
-      gatedReason = detail;
-    }
+    const promoteFluid = shouldPromoteBoundary(rejectedFluid.from);
     const fluidBoundary: RawRouteBoundary = {
       from: rejectedFluid.from,
       to: rejectedFluid.to,
@@ -2967,7 +2984,15 @@ export async function searchRouteCandidate(
       reason: detail,
       evidenceCells: [cell],
     };
-    gatedBoundaries.unshift(fluidBoundary);
+    if (promoteFluid) {
+      fluidPromoted = true;
+      if (gatedStatus === "NO_PATH_IN_MEMORY") {
+        gatedReason = detail;
+      }
+      gatedBoundaries.unshift(fluidBoundary);
+    } else {
+      gatedBoundaries.push(fluidBoundary);
+    }
     if (
       gatedPrefix !== undefined &&
       Math.hypot(
@@ -2986,7 +3011,7 @@ export async function searchRouteCandidate(
     gatedStatus !== "INVALIDATED" &&
     !descentRejected &&
     !ascentRejected &&
-    rejectedFluid === null &&
+    !fluidPromoted &&
     rejectedAutoStepCeiling !== null
   ) {
     const cell = rejectedAutoStepCeiling.cell;
@@ -3028,7 +3053,8 @@ export async function searchRouteCandidate(
   ) {
     const { from, to, cell } = rejectedDestinationSupport;
     const detail = missingDestinationSupportDetail(cell);
-    if (gatedStatus === "NO_PATH_IN_MEMORY" && rejectedFluid === null) {
+    const promoteSupport = shouldPromoteBoundary(from);
+    if (promoteSupport && gatedStatus === "NO_PATH_IN_MEMORY" && !fluidPromoted) {
       gatedReason = detail;
     }
     if (!gatedBoundaries.some(entry => entry.status === "BLOCKED" && sameFlooredEdge(entry, rejectedDestinationSupport))) {
@@ -3039,7 +3065,11 @@ export async function searchRouteCandidate(
         reason: detail,
         evidenceCells: [cell],
       };
-      gatedBoundaries.unshift(boundary);
+      if (promoteSupport) {
+        gatedBoundaries.unshift(boundary);
+      } else {
+        gatedBoundaries.push(boundary);
+      }
       if (
         gatedPrefix !== undefined &&
         gatedPrefix.knownBlockerAhead === undefined &&

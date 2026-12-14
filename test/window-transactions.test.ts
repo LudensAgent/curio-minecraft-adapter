@@ -4385,3 +4385,147 @@ test("container ledger updates post-operation state for furnace.operate, item.me
     assert.equal(client.listenerCount("craft_progress_bar"), 0, "leaked listener after server-side remote close");
   });
 });
+
+test("furnace wait_output fast-fails stalled smelting with factual slot/telemetry evidence and avoids false same-item window:2 blame", async (t) => {
+  const stallCases = [
+    {
+      name: "omitted wait item with incompatible preexisting output aborts in 2.5s instead of hanging",
+      station: "furnace" as const,
+      slots: [item("cobblestone", 3, 0, 4), item("coal", 2, 1, 263), item("iron_ingot", 1, 2, 265)] as const,
+      fuel: 0,
+      progress: 0,
+      step: { kind: "wait_output" as const, count: 2, timeoutMs: 30_000 },
+      expectedStopReason: "furnace_not_smelting",
+      expectMatch: /made no smelting progress for 2500ms.*input: cobblestone x3, fuel: coal x2, output: iron_ingot x1, burn: 0%, progress: 0%.*output slot window:2 holds iron_ingot x1 \(a different item in window:2 blocks smelting/,
+      forbidMatch: null as RegExp | null,
+    },
+    {
+      name: "empty input slot aborts fast with furnace_input_empty",
+      station: "furnace" as const,
+      slots: [null, item("coal", 2, 1, 263), null] as const,
+      fuel: 0,
+      progress: 0,
+      step: { kind: "wait_output" as const, count: 1, timeoutMs: 30_000 },
+      expectedStopReason: "furnace_input_empty",
+      expectMatch: /input slot \(window:0\) is empty.*burn: 0%, progress: 0%/,
+      forbidMatch: /window:2.*blocks smelting/,
+    },
+    {
+      name: "empty fuel slot when unlit aborts fast with furnace_no_fuel",
+      station: "furnace" as const,
+      slots: [item("raw_iron", 3, 0, 110), null, null] as const,
+      fuel: 0,
+      progress: 0,
+      step: { kind: "wait_output" as const, count: 1, timeoutMs: 30_000 },
+      expectedStopReason: "furnace_no_fuel",
+      expectMatch: /not lit and fuel slot \(window:1\) is empty.*put_fuel/,
+      forbidMatch: /window:2.*blocks smelting/,
+    },
+    {
+      name: "full 64-item output stack aborts fast with furnace_output_occupied",
+      station: "furnace" as const,
+      slots: [item("raw_iron", 3, 0, 110), item("coal", 2, 1, 263), item("iron_ingot", 64, 2, 265)] as const,
+      fuel: 0.5,
+      progress: 0,
+      step: { kind: "wait_output" as const, item: { name: "iron_ingot" }, count: 65, timeoutMs: 30_000 },
+      expectedStopReason: "furnace_output_occupied",
+      expectMatch: /output slot \(window:2\) is full \(iron_ingot x64\).*take_output/,
+      forbidMatch: null as RegExp | null,
+    },
+    {
+      name: "non-smeltable input for smoker aborts fast with furnace_not_smelting and no false window:2 blame",
+      station: "smoker" as const,
+      slots: [item("cobblestone", 3, 0, 4), item("coal", 2, 1, 263), null] as const,
+      fuel: 0,
+      progress: 0,
+      step: { kind: "wait_output" as const, count: 1, timeoutMs: 30_000 },
+      expectedStopReason: "furnace_not_smelting",
+      expectMatch: /smoker made no smelting progress for 2500ms.*cobblestone may not be smeltable in smoker/,
+      forbidMatch: /window:2.*blocks smelting/,
+    },
+  ];
+
+  for (const row of stallCases) {
+    await t.test(row.name, async (sub) => {
+      sub.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      const { adapter, bot } = await setup({ blocks: [block(row.station, FURNACE)] }, { now: () => Date.now() });
+      sub.after(() => adapter.shutdown());
+      const open = bot.openFurnace.bind(bot);
+      bot.openFurnace = async (target) => {
+        const win = await open(target);
+        win.slots[0] = row.slots[0];
+        win.slots[1] = row.slots[1];
+        win.slots[2] = row.slots[2];
+        (win as unknown as { fuel: number | null; progress: number | null }).fuel = row.fuel;
+        (win as unknown as { fuel: number | null; progress: number | null }).progress = row.progress;
+        return win;
+      };
+      const startAt = Date.now();
+      const action = adapter.actions.furnace({
+        position: FURNACE,
+        expectedBlock: row.station,
+        steps: [row.step],
+      });
+      await nextTurn();
+      sub.mock.timers.tick(2_500);
+      const result = await action;
+      assert.equal(result.stopReason, row.expectedStopReason, result.summary);
+      assert.ok(result.returnedAt - startAt < 5_000, `expected fast fail <5s, got ${result.returnedAt - startAt}ms`);
+      assert.match(result.summary, row.expectMatch, result.summary);
+      if (row.forbidMatch !== null) {
+        assert.doesNotMatch(result.summary, row.forbidMatch, result.summary);
+      }
+    });
+  }
+
+  await t.test("actively smelting furnace with empty fuel slot (burning fuel > 0, progress > 0) does not false-stall", async (sub) => {
+    sub.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    const { adapter, bot } = await setup({ blocks: [block("furnace", FURNACE)] }, { now: () => Date.now() });
+    sub.after(() => adapter.shutdown());
+    const open = bot.openFurnace.bind(bot);
+    bot.openFurnace = async (target) => {
+      const win = await open(target);
+      win.slots[0] = item("raw_iron", 1, 0, 110);
+      win.slots[1] = null;
+      win.slots[2] = null;
+      (win as unknown as { fuel: number | null; progress: number | null }).fuel = 0.6;
+      (win as unknown as { fuel: number | null; progress: number | null }).progress = 0.35;
+      return win;
+    };
+    const action = adapter.actions.furnace({
+      position: FURNACE,
+      steps: [{ kind: "wait_output", count: 1, timeoutMs: 20_000 }],
+    });
+    await nextTurn();
+    sub.mock.timers.tick(8_000);
+    await nextTurn();
+    assert.ok(bot.currentWindow, "actively smelting furnace must stay open past stall detection window");
+    bot.currentWindow.slots[0] = null;
+    bot.currentWindow.slots[2] = item("iron_ingot", 1, 2, 265);
+    sub.mock.timers.tick(20);
+    const result = await action;
+    assert.equal(result.status, "completed", result.summary);
+  });
+
+  await t.test("short timeout with compatible same-item stack in window:2 does not falsely claim a different item blocks smelting", async (sub) => {
+    const { adapter, bot } = await setup({ blocks: [block("furnace", FURNACE)] });
+    sub.after(() => adapter.shutdown());
+    const open = bot.openFurnace.bind(bot);
+    bot.openFurnace = async (target) => {
+      const win = await open(target);
+      win.slots[0] = item("raw_iron", 2, 0, 110);
+      win.slots[1] = item("coal", 2, 1, 263);
+      win.slots[2] = item("iron_ingot", 1, 2, 265);
+      (win as unknown as { fuel: number | null; progress: number | null }).fuel = 0.5;
+      (win as unknown as { fuel: number | null; progress: number | null }).progress = 0.2;
+      return win;
+    };
+    const result = await adapter.actions.furnace({
+      position: FURNACE,
+      steps: [{ kind: "wait_output", item: { name: "iron_ingot" }, count: 2, timeoutMs: 25 }],
+    });
+    assert.equal(result.stopReason, "furnace_output_timeout", result.summary);
+    assert.match(result.summary, /input: raw_iron x2, fuel: coal x2, output: iron_ingot x1, burn: 50%, progress: 20%/);
+    assert.doesNotMatch(result.summary, /a different item in window:2 blocks smelting/);
+  });
+});

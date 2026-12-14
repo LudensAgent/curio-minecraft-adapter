@@ -3633,7 +3633,16 @@ class Host implements MinecraftAdapterHost {
           const reconciled = reconcileExplosionCraters(
             this.trackedExplosionCraters,
             dim,
-            readBlocks
+            readBlocks,
+            livePosition === undefined
+              ? undefined
+              : {
+                  actorPosition: {
+                    x: Math.floor(livePosition.x),
+                    y: Math.floor(livePosition.y),
+                    z: Math.floor(livePosition.z),
+                  },
+                }
           );
           if (reconciled.mutated) {
             this.trackedExplosionCraters = reconciled.retained;
