@@ -516,6 +516,35 @@ test("fishCast fails fast with bobber_not_in_water on dry blocks and reports ope
       assert.equal(obs.openWater, true, row.label);
       assert.equal(obs.waterSurfaceCells, 25, row.label);
     }
+
+    // Bobber descending in air directly above water (fracY > FLOAT_SURFACE_MAX_FRAC_Y) past LANDING_SETTLE_MS (800ms)
+    // must NOT treat water below as a grounded dry surface ("landed out of water ... on water").
+    const aboveWaterEnv = createFakeFishingBot({
+      catchItem: { name: "cod", count: 1 },
+      blockAt: (x, y, z) =>
+        y <= 62 && y >= 61 && Math.abs(x - 4) <= 2 && Math.abs(z) <= 2 ? "water" : "air",
+      onCast: ({ client, entities }) => {
+        entities[900] = {
+          id: 900,
+          name: "fishing_bobber",
+          position: { x: 4.5, y: 63.6, z: 0.5 },
+          onGround: true,
+        };
+        client.emit("spawn_entity", { entityId: 900, type: 123, objectData: 1, x: 4.5, y: 63.6, z: 0.5 });
+        setTimeout(() => {
+          entities[900]!.position = { x: 4.5, y: 63.05, z: 0.5 };
+        }, 950);
+        setTimeout(() => {
+          client.emit("entity_metadata", { entityId: 900, metadata: [{ key: 9, type: 8, value: true }] });
+        }, 1_150);
+      },
+    });
+    const aboveWaterReceipt = await aboveWaterEnv.runtime.port.fishCast!({ maxWaitMs: 3_000, timeoutMs: 6_000 });
+    assert.equal(aboveWaterReceipt.status, "completed", `air above water >800ms: ${aboveWaterReceipt.summary}`);
+    const aboveWaterObs = aboveWaterReceipt.observedEffects.find((e) => e.kind === "fishing.result")?.observed as {
+      bobberInWater: boolean;
+    };
+    assert.equal(aboveWaterObs.bobberInWater, true);
   });
 
   const envCases = [

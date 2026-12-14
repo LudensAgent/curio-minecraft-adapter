@@ -112,7 +112,8 @@ function inspectBobberContact(bot: MinecraftActionBotView, pos: Vec3Point): Bobb
     return { kind: "unknown" };
   }
   const atSolid = !isAirLikeBlockName(atBlock);
-  const belowSolid = belowBlock !== null && !isAirLikeBlockName(belowBlock);
+  const belowSolid =
+    belowBlock !== null && !isAirLikeBlockName(belowBlock) && !isWaterBlockName(belowBlock);
   return {
     kind: "out_of_water",
     pos: { x: bx, y: by, z: bz },
