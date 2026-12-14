@@ -13,6 +13,7 @@
  *   identical to voxel-by-voxel DDA (zero x-ray).
  */
 
+import { partialFlowingLavaHeight } from "./blocks.ts";
 import {
   AIR_NAMES,
   OPAQUE_FLUID_SURFACE_NAMES,
@@ -261,6 +262,7 @@ export function buildPerceptionRegistryTable(
   const nameLookup = new Map<string, number>();
   const blockNames: string[] = [];
   const partialShapes: Array<readonly [number, readonly MinecraftVisibilityShape[]]> = [];
+  const fluidPropCache = new Map<number, Readonly<Record<string, string>> | null>();
 
   for (const [stateId, blockEnum] of entries) {
     const name = normalizeBareName(blockEnum.name);
@@ -283,7 +285,14 @@ export function buildPerceptionRegistryTable(
       continue;
     }
     if (OPAQUE_FLUID_SURFACE_NAMES.has(name)) {
-      opticalClass[stateId] = OPTICAL_CLASS.OPAQUE_FLUID;
+      const props = resolveRegistryStateProperties(registry, stateId, fluidPropCache);
+      const partialHeight = partialFlowingLavaHeight(name, props);
+      if (partialHeight !== null) {
+        opticalClass[stateId] = OPTICAL_CLASS.PARTIAL_SHAPES;
+        partialShapes.push([stateId, [[0, 0, 0, 1, partialHeight, 1]]]);
+      } else {
+        opticalClass[stateId] = OPTICAL_CLASS.OPAQUE_FLUID;
+      }
       continue;
     }
     if (UNVERIFIED_EMPTY_SHAPE_NAMES.has(name)) {
@@ -1048,6 +1057,50 @@ export function traceMirrorRay(
         sectionSkips,
       };
     } else if (kind === OPTICAL_CLASS.PARTIAL_SHAPES) {
+      const nameIdx = registry.blockNameIndex[stateId] ?? UNKNOWN_NAME_INDEX;
+      const blockName =
+        nameIdx < registry.blockNames.length ? registry.blockNames[nameIdx] : null;
+      if (
+        (blockName === "lava" || blockName === "flowing_lava") &&
+        vy + 1 < maxY
+      ) {
+        // Horizontal flowing lava capped by lava or an unloaded cell above
+        // fills the full voxel height (fail-closed zero x-ray).
+        const aboveStateId = mirror.getStateId(vx, vy + 1, vz);
+        const aboveNameIdx =
+          aboveStateId >= 0 && aboveStateId <= maxStateId
+            ? (registry.blockNameIndex[aboveStateId] ?? UNKNOWN_NAME_INDEX)
+            : UNKNOWN_NAME_INDEX;
+        const aboveName =
+          aboveNameIdx < registry.blockNames.length
+            ? registry.blockNames[aboveNameIdx]
+            : null;
+        if (
+          aboveStateId < 0 ||
+          aboveName === "lava" ||
+          aboveName === "flowing_lava"
+        ) {
+          return {
+            stop: "surface",
+            exhausted: false,
+            air,
+            gap: null,
+            diagnostics,
+            surface: buildMirrorSurface(
+              mirror,
+              registry,
+              vx,
+              vy,
+              vz,
+              stateId,
+              entry,
+              observedAt
+            ),
+            reachedDistance: entry,
+            sectionSkips,
+          };
+        }
+      }
       const shapes = registry.partialShapes.get(stateId);
       if (shapes !== undefined && shapes.length > 0) {
         const exit = Math.min(next, maxDistance);

@@ -345,6 +345,103 @@ test("fluids emit opaque surface hits without x-raying behind, while unverified 
   assert.equal(lavaResult.rayStops.surface, 1);
   assert.equal(lava.readCount(2, 64, 0), 0, "must never read behind lava (zero x-ray)");
 
+  // Horizontal flowing lava(level=2, height 6/9 ≈ 0.667m) blocks rays hitting its liquid
+  // body (y=64.5) while letting rays through the upper air strip (y=64.85) observe behind it.
+  // Source (level=0) and falling (level=8) lava always stay full-cube opaque at y=64.85.
+  const fluidHeightCases: ReadonlyArray<{
+    readonly label: string;
+    readonly level: number;
+    readonly above: "air" | "lava" | "unloaded";
+    readonly eyeY: number;
+    readonly expectSurfaceX: number;
+    readonly expectSurfaceName: string;
+    readonly expectReadBehind: number;
+  }> = [
+    {
+      label: "flowing lava(level=2) blocks ray hitting lower liquid body",
+      level: 2,
+      above: "air",
+      eyeY: 64.5,
+      expectSurfaceX: 1,
+      expectSurfaceName: "lava",
+      expectReadBehind: 0,
+    },
+    {
+      label: "flowing lava(level=2) with air above lets high ray through upper air gap see recessed spring behind",
+      level: 2,
+      above: "air",
+      eyeY: 64.85,
+      expectSurfaceX: 2,
+      expectSurfaceName: "lava",
+      expectReadBehind: 1,
+    },
+    {
+      label: "flowing lava(level=2) capped by lava at y+1 stays full-cube opaque (zero x-ray)",
+      level: 2,
+      above: "lava",
+      eyeY: 64.85,
+      expectSurfaceX: 1,
+      expectSurfaceName: "lava",
+      expectReadBehind: 0,
+    },
+    {
+      label: "flowing lava(level=2) with unloaded y+1 fails closed as full-cube opaque",
+      level: 2,
+      above: "unloaded",
+      eyeY: 64.85,
+      expectSurfaceX: 1,
+      expectSurfaceName: "lava",
+      expectReadBehind: 0,
+    },
+    {
+      label: "lava(level=0) source blocks even high ray at y=64.85 (zero x-ray)",
+      level: 0,
+      above: "air",
+      eyeY: 64.85,
+      expectSurfaceX: 1,
+      expectSurfaceName: "lava",
+      expectReadBehind: 0,
+    },
+    {
+      label: "lava(level=8) falling column blocks high ray at y=64.85 (zero x-ray)",
+      level: 8,
+      above: "air",
+      eyeY: 64.85,
+      expectSurfaceX: 1,
+      expectSurfaceName: "lava",
+      expectReadBehind: 0,
+    },
+  ];
+  for (const row of fluidHeightCases) {
+    const world = new WorldReader();
+    world.air(0, 64, 0);
+    world.set(1, 64, 0, { ...solidSample("lava", []), properties: { level: String(row.level) } });
+    if (row.above === "air") world.air(1, 65, 0);
+    else if (row.above === "lava") world.set(1, 65, 0, solidSample("lava", []));
+    world.set(2, 64, 0, { ...solidSample("lava", []), properties: { level: "0" } });
+    const res = await scanMinecraftVisibility({
+      pose: { eye: { x: 0.5, y: row.eyeY, z: 0.5 }, yaw: -Math.PI / 2, pitch: 0 },
+      bounds: { minY: -64, height: 384 },
+      scope: SCOPE,
+      config: resolveVisibilityLimits({
+        maxDistance: 8,
+        gridColumns: 1,
+        gridRows: 1,
+        maxPlannedRays: 1,
+      }),
+      readBlock: (pos) => world.read(pos),
+      now: () => 1_000,
+      yieldControl: async () => {},
+      isScopeCurrent: () => true,
+    });
+    assert.deepEqual(
+      res.surfaces.map((s) => [s.position.x, s.name]),
+      [[row.expectSurfaceX, row.expectSurfaceName]],
+      row.label
+    );
+    assert.equal(world.readCount(2, 64, 0), row.expectReadBehind, row.label);
+  }
+
   const powderSnow = new WorldReader();
   powderSnow.air(0, 64, 0);
   powderSnow.set(1, 64, 0, solidSample("powder_snow", []));

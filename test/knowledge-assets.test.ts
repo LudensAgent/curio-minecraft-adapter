@@ -516,6 +516,8 @@ test("Java 1.20.1 P0 and P1 wiki knowledge assets are factual, version-scoped, a
       sectionId: "lava-flow-and-source",
       facts: [
         ["overworld flow 3 blocks / 30 ticks and non-renewable lavaSourceConversion=false", /3[\s\S]*30[\s\S]*lavaSourceConversion[\s\S]*false/],
+        ["overworld horizontal level step is 2 (0 -> 2 -> 4 -> 6) without odd levels", /0.*2.*4.*6/],
+        ["falling lava level 8..15 resets horizontal spread to level 2 on landing ledges", /8[–-]15[\s\S]*level=2/],
       ],
       aliases: ["lava source", "lake_lava_surface", "lake_lava_underground", "spring_lava"],
     },

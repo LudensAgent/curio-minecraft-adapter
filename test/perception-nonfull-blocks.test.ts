@@ -7,6 +7,7 @@ import {
   hasStateLabelAnnotation,
   isBlockVisuallyObserved,
 } from "../src/perception/blocks.ts";
+import { createBlockEnclosureCheck } from "../src/perception/snapshot.ts";
 import {
   block,
   createActionAdapter,
@@ -313,4 +314,254 @@ test("cave_vines and cave_vines_plant expose berries state and surface berry-bea
       assert.ok(value.value.includes(`${vineName}(berries)@(4,65,0)`), value.value);
     });
   }
+});
+
+test("partial-height flowing lava reveals cliffside springs from open angles while preserving strict zero-x-ray", async (t) => {
+  // Cliffside spring at (-40, 83, 82) surrounded on 5 faces by solid cliff and
+  // opening south into (-40, 83, 83) lava(flowing, level=2) -> falls (-40, 82, 83) level=8.
+  const springPos = { x: -40, y: 83, z: 82 };
+  const cliffBlocks: FakeBlock[] = [
+    // Fill open air around the viewing area
+    ...Array.from({ length: 15 }, (_, ix) =>
+      Array.from({ length: 8 }, (_, iy) =>
+        Array.from({ length: 10 }, (_, iz) =>
+          block("air", { x: -50 + ix, y: 80 + iy, z: 79 + iz })
+        )
+      )
+    ).flat(2),
+    // Solid cliff behind and beside the spring
+    block("stone", { x: -41, y: 84, z: 82 }),
+    block("stone", { x: -40, y: 84, z: 82 }),
+    block("stone", { x: -41, y: 83, z: 82 }),
+    block("stone", { x: -40, y: 83, z: 81 }),
+    block("stone", { x: -39, y: 83, z: 82 }),
+    block("stone", { x: -40, y: 82, z: 82 }),
+    block("stone", { x: -41, y: 82, z: 82 }),
+    block("dirt", { x: -39, y: 83, z: 83 }),
+    block("grass_block", { x: -39, y: 84, z: 83 }),
+    block("grass_block", { x: -38, y: 84, z: 84 }),
+    // Spring source + outflow + falling column
+    block("lava", springPos, { boundingBox: "empty", props: { level: 0 } }),
+    block("lava", { x: -40, y: 83, z: 83 }, { boundingBox: "empty", props: { level: 2 } }),
+    block("lava", { x: -40, y: 82, z: 83 }, { boundingBox: "empty", props: { level: 8 } }),
+    // Buried diamond_ore under shallow flowing lava(level=6) (MUST stay occluded!)
+    block("lava", { x: -42, y: 83, z: 85 }, { boundingBox: "empty", props: { level: 6 } }),
+    block("diamond_ore", { x: -42, y: 82, z: 85 }),
+    block("stone", { x: -43, y: 82, z: 85 }),
+    block("stone", { x: -41, y: 82, z: 85 }),
+    block("stone", { x: -42, y: 82, z: 84 }),
+    block("stone", { x: -42, y: 82, z: 86 }),
+    block("stone", { x: -42, y: 81, z: 85 }),
+    // Diamond_ore directly behind falling lava(level=8) waterfall (MUST stay occluded!)
+    block("diamond_ore", { x: -40, y: 82, z: 82 }), // note: overrides stone at (-40,82,82) behind L8
+    block("stone", { x: -40, y: 82, z: 81 }),
+    block("stone", { x: -39, y: 82, z: 82 }),
+    block("stone", { x: -40, y: 81, z: 82 }),
+    // Diamond_ore directly beneath a lava(level=0) source pool (MUST stay occluded!)
+    block("lava", { x: -44, y: 83, z: 85 }, { boundingBox: "empty", props: { level: 0 } }),
+    block("diamond_ore", { x: -44, y: 82, z: 85 }),
+    block("stone", { x: -45, y: 82, z: 85 }),
+    block("stone", { x: -43, y: 82, z: 85 }),
+    block("stone", { x: -44, y: 82, z: 84 }),
+    block("stone", { x: -44, y: 82, z: 86 }),
+    block("stone", { x: -44, y: 81, z: 85 }),
+    // Recessed diamond_ore behind lava(level=2) that is capped by lava at y+1 (MUST stay occluded!)
+    block("stone", { x: -47, y: 84, z: 82 }),
+    block("stone", { x: -48, y: 83, z: 82 }),
+    block("stone", { x: -46, y: 83, z: 82 }),
+    block("stone", { x: -47, y: 83, z: 81 }),
+    block("stone", { x: -47, y: 82, z: 82 }),
+    block("diamond_ore", { x: -47, y: 83, z: 82 }),
+    block("lava", { x: -47, y: 83, z: 83 }, { boundingBox: "empty", props: { level: 2 } }),
+    block("lava", { x: -47, y: 84, z: 83 }, { boundingBox: "empty", props: { level: 8 } }),
+    // Recessed diamond_ore behind unknown-level lava (MUST stay occluded!)
+    block("stone", { x: -45, y: 84, z: 82 }),
+    block("stone", { x: -46, y: 83, z: 82 }),
+    block("stone", { x: -44, y: 83, z: 82 }),
+    block("stone", { x: -45, y: 83, z: 81 }),
+    block("stone", { x: -45, y: 82, z: 82 }),
+    block("diamond_ore", { x: -45, y: 83, z: 82 }),
+    block("lava", { x: -45, y: 83, z: 83 }, { boundingBox: "empty", props: {} }),
+  ];
+
+  const cases: ReadonlyArray<{
+    readonly label: string;
+    readonly feet: { readonly x: number; readonly y: number; readonly z: number };
+    readonly min: { readonly x: number; readonly y: number; readonly z: number };
+    readonly max: { readonly x: number; readonly y: number; readonly z: number };
+    readonly expectedTargetStatus: "observed" | "occluded";
+    readonly expectedBlock?: string;
+    readonly expectedLevel?: number;
+    readonly summaryMatch?: RegExp;
+    readonly summaryForbid?: RegExp;
+  }> = [
+    {
+      label: "open south vantage sees cliffside lava(source) through upper air strip above lava(level=2)",
+      feet: { x: -39.5, y: 83, z: 85.5 },
+      min: springPos,
+      max: springPos,
+      expectedTargetStatus: "observed",
+      expectedBlock: "lava",
+      expectedLevel: 0,
+      summaryMatch: /lava\(source\)x1@\(-40,83,82\)/,
+    },
+    {
+      label: "grass ledge vantage sees cliffside lava(source) over lava(level=2)",
+      feet: { x: -38.5, y: 85, z: 84.5 },
+      min: springPos,
+      max: springPos,
+      expectedTargetStatus: "observed",
+      expectedBlock: "lava",
+      expectedLevel: 0,
+    },
+    {
+      label: "west pillar vantage stays occluded by solid cliff stone and reports foreground stone blocker",
+      feet: { x: -49.5, y: 84, z: 81.5 },
+      min: { x: -41, y: 83, z: 82 },
+      max: { x: -39, y: 83, z: 84 },
+      expectedTargetStatus: "occluded",
+      summaryMatch: /occluded_cells=.*\(-40,83,82\).*blocked_by=\[[^\]]*stone@\(-41,83,82\).*from_eye=\(-49\.5,85\.6,81\.5\)/,
+      summaryForbid: /lava\(source\)/,
+    },
+    {
+      label: "negative: diamond_ore under shallow flowing lava(level=6) stays strictly occluded (zero x-ray)",
+      feet: { x: -41.5, y: 84, z: 85.5 },
+      min: { x: -42, y: 82, z: 85 },
+      max: { x: -42, y: 82, z: 85 },
+      expectedTargetStatus: "occluded",
+      summaryMatch: /blocked_by=\[lava\(flowing,level=6\)@\(-42,83,85\)/,
+      summaryForbid: /diamond_ore/,
+    },
+    {
+      label: "negative: diamond_ore under lava(source) pool stays strictly occluded (zero x-ray)",
+      feet: { x: -43.5, y: 84, z: 85.5 },
+      min: { x: -44, y: 82, z: 85 },
+      max: { x: -44, y: 82, z: 85 },
+      expectedTargetStatus: "occluded",
+      summaryMatch: /blocked_by=\[lava\(source\)@\(-44,83,85\)/,
+      summaryForbid: /diamond_ore/,
+    },
+    {
+      label: "negative: diamond_ore behind falling lava(level=8) waterfall stays strictly occluded (zero x-ray)",
+      feet: { x: -39.5, y: 81, z: 85.5 },
+      min: { x: -40, y: 82, z: 82 },
+      max: { x: -40, y: 82, z: 82 },
+      expectedTargetStatus: "occluded",
+      summaryMatch: /blocked_by=\[lava\(falling,level=8\)@\(-40,82,83\)/,
+      summaryForbid: /diamond_ore/,
+    },
+    {
+      label: "negative: low eye angle looking straight through lava(level=2) body stays occluded",
+      feet: { x: -39.5, y: 81.7, z: 85.5 }, // eye y = 83.32, well below 83.67
+      min: springPos,
+      max: springPos,
+      expectedTargetStatus: "occluded",
+      summaryMatch: /blocked_by=\[lava\(flowing,level=2\)@\(-40,83,83\)/,
+      summaryForbid: /lava\(source\)/,
+    },
+    {
+      label: "negative: flowing lava(level=2) capped by lava at y+1 stays full-cube opaque (zero x-ray)",
+      feet: { x: -46.5, y: 82.25, z: 85.5 }, // eye y = 83.87: horizontal through upper strip of (-47,83,83)
+      min: { x: -47, y: 83, z: 82 },
+      max: { x: -47, y: 83, z: 82 },
+      expectedTargetStatus: "occluded",
+      summaryMatch: /blocked_by=\[lava\(flowing,level=2\)@\(-47,83,83\)/,
+      summaryForbid: /diamond_ore/,
+    },
+    {
+      label: "negative: lava with unknown level stays full-cube opaque (zero x-ray)",
+      feet: { x: -44.5, y: 83, z: 85.5 },
+      min: { x: -45, y: 83, z: 82 },
+      max: { x: -45, y: 83, z: 82 },
+      expectedTargetStatus: "occluded",
+      summaryMatch: /blocked_by=\[lava@\(-45,83,83\)/,
+      summaryForbid: /diamond_ore/,
+    },
+  ];
+
+  const transport = createActionTransport({ blocks: cliffBlocks });
+  const adapter = createActionAdapter(transport);
+  const bot = await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+
+  for (const row of cases) {
+    bot.setPosition(row.feet.x, row.feet.y, row.feet.z);
+    const result = capabilities.inspectBox({ min: row.min, max: row.max, includeProperties: true });
+    const targetCell = result.cells.find(
+      (c) =>
+        c.position.x === (row.min.x === row.max.x ? row.min.x : springPos.x) &&
+        c.position.y === (row.min.y === row.max.y ? row.min.y : springPos.y) &&
+        c.position.z === (row.min.z === row.max.z ? row.min.z : springPos.z)
+    );
+    assert.equal(targetCell?.status, row.expectedTargetStatus, `${row.label}: ${result.summary}`);
+    if (row.expectedBlock !== undefined) {
+      assert.equal(targetCell?.block, row.expectedBlock, row.label);
+    }
+    if (row.expectedLevel !== undefined) {
+      assert.equal(targetCell?.properties?.level, row.expectedLevel, row.label);
+    }
+    if (row.summaryMatch !== undefined) {
+      assert.match(result.summary, row.summaryMatch, `${row.label}: ${result.summary}`);
+    }
+    if (row.summaryForbid !== undefined) {
+      assert.doesNotMatch(result.summary, row.summaryForbid, `${row.label}: ${result.summary}`);
+    }
+  }
+
+  // Enclosure check agrees: recessed spring next to lava(level=2) is NOT enclosed,
+  // while diamond_ore buried beneath lava(level=6) IS enclosed.
+  const byKey = new Map<string, FakeBlock>();
+  for (const item of cliffBlocks) {
+    byKey.set(`${item.position.x},${item.position.y},${item.position.z}`, item);
+  }
+  const isEnclosed = createBlockEnclosureCheck(
+    (x, y, z) => byKey.get(`${x},${y},${z}`)?.name ?? null,
+    { x: -40.5, y: 84.62, z: 85.5 },
+    (x, y, z) => byKey.get(`${x},${y},${z}`)?.props ?? null
+  );
+  assert.equal(isEnclosed(springPos), false, "cliffside spring beside lava(level=2) must not be marked enclosed");
+  assert.equal(
+    isEnclosed({ x: -42, y: 82, z: 85 }),
+    true,
+    "block capped directly beneath shallow lava(level=6) must stay enclosed"
+  );
+  assert.equal(
+    isEnclosed({ x: -47, y: 83, z: 82 }),
+    true,
+    "block beside lava(level=2) capped by lava at y+1 must stay enclosed"
+  );
+  assert.equal(
+    isEnclosed({ x: -45, y: 83, z: 82 }),
+    true,
+    "block beside unknown-level lava must stay enclosed"
+  );
+});
+
+test("inspectBox large occluded box omits per-cell list while summarizing top foreground blockers", async (t) => {
+  const blocks: FakeBlock[] = [
+    block("air", { x: 0, y: 65, z: 0 }),
+    block("air", { x: 0, y: 64, z: 0 }),
+    ...Array.from({ length: 3 }, (_, iy) =>
+      Array.from({ length: 3 }, (_, iz) => [
+        block("stone", { x: 1, y: 64 + iy, z: -1 + iz }),
+        block("diamond_ore", { x: 2, y: 64 + iy, z: -1 + iz }),
+      ])
+    ).flat(2),
+  ];
+  const transport = createActionTransport({ blocks });
+  const adapter = createActionAdapter(transport);
+  await startActionAdapter(adapter, transport);
+  t.after(() => adapter.shutdown());
+  const capabilities = createMinecraftCapabilities({ body: adapter });
+
+  const result = capabilities.inspectBox({
+    min: { x: 2, y: 64, z: -1 },
+    max: { x: 2, y: 66, z: 1 },
+  });
+  assert.equal(result.counts.observed, 0);
+  assert.equal(result.counts.occluded, 9);
+  assert.doesNotMatch(result.summary, /occluded_cells=/, "large occluded box should omit cell list");
+  assert.doesNotMatch(result.summary, /diamond_ore/, "must never leak occluded blocks");
+  assert.match(result.summary, /blocked_by=\[stone@\(1,6[456],-?[01]\)x\d+.*from_eye=\(/, result.summary);
 });

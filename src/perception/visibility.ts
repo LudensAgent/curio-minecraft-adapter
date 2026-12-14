@@ -12,6 +12,8 @@
  * this module only answers one bounded scan request.
  */
 
+import { partialFlowingLavaHeight } from "./blocks.ts";
+
 export interface MinecraftVisibilityVec3 {
   readonly x: number;
   readonly y: number;
@@ -671,26 +673,61 @@ function traceRay(
     } else if (SEE_THROUGH_NAMES.has(name)) {
       // Approved see-through material: the ray continues without evidence.
     } else if (OPAQUE_FLUID_SURFACE_NAMES.has(name)) {
-      // Zero-x-ray fluid boundary: stop immediately and emit the fluid surface
-      // without ever reading cells behind water or lava.
-      return {
-        stop: "surface",
-        exhausted: false,
-        air,
-        gap: null,
-        diagnostics,
-        surface: {
-          position: { ...voxel },
-          name,
-          stateId: sample.stateId,
-          properties: sample.properties,
-          stateComplete: sample.properties !== null,
-          ...(sample.biome === undefined ? {} : { biome: sample.biome }),
-          observedAt: sample.observedAt,
-          distance: entry,
-        },
-        reachedDistance: entry,
-      };
+      // Zero-x-ray fluid boundary: source/falling/unknown-level fluids, water,
+      // and any lava capped by lava or an unreadable cell at y+1 stop immediately
+      // as full cubes; uncapped horizontal flowing lava (level 1..7) stops any
+      // ray hitting [0, (8 - level) / 9] while letting rays through the empty
+      // upper air gap observe recessed springs.
+      let partialHeight = partialFlowingLavaHeight(name, sample.properties);
+      if (partialHeight !== null && voxel.y + 1 < maxY) {
+        const above = readSample(
+          { x: voxel.x, y: voxel.y + 1, z: voxel.z },
+          readBlock,
+          cache,
+          counters
+        );
+        if (above.status !== "observed") {
+          partialHeight = null;
+        } else {
+          partialHeight = partialFlowingLavaHeight(
+            name,
+            sample.properties,
+            normalizeName(above.name)
+          );
+        }
+      }
+      let hitDistance: number | null = entry;
+      if (partialHeight !== null) {
+        const exit = Math.min(next, config.maxDistance);
+        hitDistance = intersectVisibilityShapes(
+          origin,
+          direction,
+          voxel,
+          [[0, 0, 0, 1, partialHeight, 1]],
+          entry,
+          exit
+        );
+      }
+      if (hitDistance !== null) {
+        return {
+          stop: "surface",
+          exhausted: false,
+          air,
+          gap: null,
+          diagnostics,
+          surface: {
+            position: { ...voxel },
+            name,
+            stateId: sample.stateId,
+            properties: sample.properties,
+            stateComplete: sample.properties !== null,
+            ...(sample.biome === undefined ? {} : { biome: sample.biome }),
+            observedAt: sample.observedAt,
+            distance: hitDistance,
+          },
+          reachedDistance: hitDistance,
+        };
+      }
     } else if (UNVERIFIED_EMPTY_SHAPE_NAMES.has(name)) {
       diagnostics.push({
         position: { ...voxel },

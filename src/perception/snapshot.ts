@@ -24,6 +24,7 @@ import {
   isEntityOccludedByTerrain,
   isOpaqueOcclusionBlock,
   isTallBarrierBlock,
+  partialFlowingLavaHeight,
   readCaveVineBerriesState,
   readOpenBlockState,
   type MinecraftEntityPathBarrier,
@@ -1008,17 +1009,27 @@ export function createBlockEnclosureCheck(
   const eyeX = Math.floor(eye.x);
   const eyeY = Math.floor(eye.y);
   const eyeZ = Math.floor(eye.z);
-  const opaque = (x: number, y: number, z: number) => {
+  const sealsFace = (x: number, y: number, z: number, fromAbove: boolean) => {
     const name = readName(x, y, z);
-    return name !== null && isOpaqueOcclusionBlock(
-      name, readProperties === undefined ? undefined : () => readProperties(x, y, z)
-    );
+    if (name === null) return false;
+    const props = readProperties === undefined ? null : readProperties(x, y, z);
+    if (!isOpaqueOcclusionBlock(name, readProperties === undefined ? undefined : () => props)) {
+      return false;
+    }
+    if (
+      !fromAbove &&
+      readProperties !== undefined &&
+      partialFlowingLavaHeight(name, props, readName(x, y + 1, z)) !== null
+    ) {
+      return false;
+    }
+    return true;
   };
   return ({ x, y, z }) =>
     (x !== eyeX || y !== eyeY || z !== eyeZ) &&
-    opaque(x + 1, y, z) && opaque(x - 1, y, z) &&
-    opaque(x, y + 1, z) && opaque(x, y - 1, z) &&
-    opaque(x, y, z + 1) && opaque(x, y, z - 1);
+    sealsFace(x + 1, y, z, false) && sealsFace(x - 1, y, z, false) &&
+    sealsFace(x, y + 1, z, true) && sealsFace(x, y - 1, z, false) &&
+    sealsFace(x, y, z + 1, false) && sealsFace(x, y, z - 1, false);
 }
 
 export function isFluidVisuallyObserved(

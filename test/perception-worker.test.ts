@@ -258,6 +258,72 @@ test("buildPerceptionRegistryTable classifies every optical class and decodes st
   assert.deepEqual(resolveRegistryStateProperties(registry, STATE_BELL, propCache), {
     powered: "true",
   });
+
+  // Lava states with declared `level` property: level=0 and level=8..15 stay OPAQUE_FLUID;
+  // horizontal flowing states level=1..7 map to PARTIAL_SHAPES with height (8 - level) / 9.
+  const lavaStates = [{ name: "level", type: "int", num_values: 16 }];
+  const lavaRegistry = {
+    blocksByStateId: {
+      0: { name: "air", minStateId: 0, shapes: [], states: [] },
+      ...Object.fromEntries(
+        Array.from({ length: 16 }, (_, lvl) => [
+          100 + lvl,
+          { name: "lava", minStateId: 100, shapes: [], states: lavaStates },
+        ])
+      ),
+    },
+    biomes: [],
+  };
+  const lavaTable = buildPerceptionRegistryTable(lavaRegistry);
+  assert.ok(lavaTable);
+  const partialByState = new Map(lavaTable.partialShapes);
+  for (let lvl = 0; lvl < 16; lvl += 1) {
+    const sid = 100 + lvl;
+    if (lvl >= 1 && lvl <= 7) {
+      assert.equal(lavaTable.opticalClass[sid], OPTICAL_CLASS.PARTIAL_SHAPES, `lava level=${lvl}`);
+      assert.deepEqual(partialByState.get(sid), [[0, 0, 0, 1, (8 - lvl) / 9, 1]], `lava shape level=${lvl}`);
+    } else {
+      assert.equal(lavaTable.opticalClass[sid], OPTICAL_CLASS.OPAQUE_FLUID, `lava level=${lvl}`);
+      assert.equal(partialByState.has(sid), false, `lava no partial shape level=${lvl}`);
+    }
+  }
+
+  // Verify mirror raycast respects partial height for uncapped lava(level=2) and stays
+  // full-cube opaque when lava(level=2) is capped by lava at y+1 (zero x-ray).
+  const mirrorCases: ReadonlyArray<{
+    readonly label: string;
+    readonly eyeY: number;
+    readonly cappedAbove: boolean;
+    readonly expectedHitX: number;
+  }> = [
+    { label: "uncapped lava(level=2) blocks low ray at y=64.5", eyeY: 64.5, cappedAbove: false, expectedHitX: 2 },
+    { label: "uncapped lava(level=2) lets high ray at y=64.85 see lava(level=0) behind", eyeY: 64.85, cappedAbove: false, expectedHitX: 3 },
+    { label: "lava-capped lava(level=2) blocks high ray at y=64.85 (zero x-ray)", eyeY: 64.85, cappedAbove: true, expectedHitX: 2 },
+  ];
+  const compiledLavaTable = compileRegistryTable(lavaTable);
+  for (const row of mirrorCases) {
+    const mirror = new CompactWorldMirror();
+    mirror.setRegistry(lavaTable);
+    const cellMap = new Map<string, number>([
+      ["2,64,0", 102], // lava(level=2)
+      ["3,64,0", 100], // lava(level=0) behind
+    ]);
+    if (row.cappedAbove) cellMap.set("2,65,0", 108); // lava(level=8) directly above
+    const col = extractCompactChunkColumn(createFakeChunkColumn(cellMap, 0, 0, 0), 0, 0, lavaTable.opticalClass)!;
+    mirror.setColumn(col.column);
+    const cast = castMirrorVisibilityRay({
+      mirror,
+      registry: compiledLavaTable,
+      pose: { eye: { x: 0.5, y: row.eyeY, z: 0.5 }, yaw: -Math.PI / 2, pitch: 0 },
+      bounds: BOUNDS,
+      direction: { x: 1, y: 0, z: 0 },
+      maxDistance: 8,
+      maxSteps: 32,
+      observedAt: 1_000,
+    });
+    assert.equal(cast.status, "blocked", row.label);
+    assert.equal(cast.surface?.position.x, row.expectedHitX, row.label);
+  }
   // Memoized reference equality on second lookup.
   assert.equal(
     resolveRegistryStateProperties(registry, STATE_OAK_LOG_X, propCache),

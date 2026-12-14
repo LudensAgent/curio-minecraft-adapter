@@ -42,6 +42,7 @@ import {
 } from "./common.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import {
+  findFirstLineOfSightBlocker,
   formatBlockLabelWithState,
   isBlockVisuallyObserved,
   isOpaqueOcclusionBlock,
@@ -2373,6 +2374,7 @@ export function inspectBox(
     let minEmptyY = Infinity;
     let maxEmptyY = -Infinity;
     let occludedCount = 0;
+    const occludedCoords: MinecraftBlockPosition[] = [];
     let notLoadedCount = 0;
     const solidCoordsByBlock = new Map<string, { notable: boolean; coords: MinecraftBlockPosition[] }>();
     const stairCells: MinecraftBlockPosition[] = [];
@@ -2395,6 +2397,7 @@ export function inspectBox(
         !isBlockVisuallyObserved(readName, eye, pos, readProperties)
       ) {
         occludedCount += 1;
+        occludedCoords.push(pos);
         cells.push(Object.freeze({ position: pos, status: "occluded" as const }));
         continue;
       }
@@ -2582,11 +2585,55 @@ export function inspectBox(
         }
       }
     }
+    let occlusionSummary = "";
+    if (occludedCount > 0) {
+      if (occludedCoords.length <= 6) {
+        occlusionSummary += ` occluded_cells=${occludedCoords.map(coordinateLabel).join(",")}`;
+      }
+      const maxSampledOccluded = 64;
+      const stride = Math.max(1, Math.floor(occludedCoords.length / maxSampledOccluded));
+      const blockers = new Map<
+        string,
+        { readonly label: string; readonly position: MinecraftBlockPosition; count: number; readonly dist: number }
+      >();
+      for (let i = 0, sampled = 0; i < occludedCoords.length && sampled < maxSampledOccluded; i += stride, sampled += 1) {
+        const blocker = findFirstLineOfSightBlocker(readName, readProperties, eye, occludedCoords[i]!);
+        if (blocker === null) continue;
+        const bKey = `${blocker.label}@${boxKey(blocker.position.x, blocker.position.y, blocker.position.z)}`;
+        const existing = blockers.get(bKey);
+        if (existing !== undefined) {
+          existing.count += 1;
+        } else {
+          blockers.set(bKey, {
+            label: blocker.label,
+            position: blocker.position,
+            count: 1,
+            dist: distanceToCell(blocker.position),
+          });
+        }
+      }
+      if (blockers.size > 0) {
+        const topBlockers = [...blockers.values()]
+          .sort(
+            (left, right) =>
+              right.count - left.count ||
+              left.dist - right.dist ||
+              left.position.y - right.position.y ||
+              left.position.x - right.position.x ||
+              left.position.z - right.position.z
+          )
+          .slice(0, 3)
+          .map(({ label, position, count }) => `${label}@${coordinateLabel(position)}x${count}`);
+        const eyeLabel = `(${eye.x.toFixed(1)},${eye.y.toFixed(1)},${eye.z.toFixed(1)})`;
+        occlusionSummary += ` blocked_by=[${topBlockers.join(", ")}] from_eye=${eyeLabel}`;
+      }
+    }
     const summary =
       `inspect_box (${request.min.x},${request.min.y},${request.min.z})..(${request.max.x},${request.max.y},${request.max.z}): ` +
       `${observedCount}/${total} visible (${emptyCount} empty, ${occludedCount} occluded, ${notLoadedCount} not_loaded)` +
       openSidesSummary + stairsSummary + floorsSummary + airSummary +
-      (topSolids.length > 0 ? ` [${topSolids}]` : "");
+      (topSolids.length > 0 ? ` [${topSolids}]` : "") +
+      occlusionSummary;
 
     return Object.freeze({
       ...capabilityResultBase(context, {

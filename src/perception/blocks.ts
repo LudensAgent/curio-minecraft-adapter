@@ -458,8 +458,67 @@ export function findCrystalEnclosureBarrier(
   return null;
 }
 
+/**
+ * Visual height (in blocks, `(0, 1)`) of a horizontal flowing lava voxel
+ * (`level` 1..7) when no lava sits immediately above it, matching vanilla Java
+ * 1.20.1 (`(8 - level) / 9`). Returns `null` for non-lava blocks, sources
+ * (`level === 0`), falling lava (`level >= 8`), missing/invalid levels, or any
+ * flowing lava capped by lava above — all of which remain full 1x1x1 opaque
+ * occluders (zero x-ray under lava lakes or behind lava falls).
+ */
+export function partialFlowingLavaHeight(
+  name: string,
+  properties: Readonly<Record<string, unknown>> | null | undefined,
+  blockAbove?: string | null
+): number | null {
+  if (name !== "lava" && name !== "flowing_lava") return null;
+  if (blockAbove === "lava" || blockAbove === "flowing_lava") return null;
+  const level = nonNegativeIntProperty(properties, "level");
+  if (level === null || level < 1 || level > 7) return null;
+  return (8 - level) / 9;
+}
+
+/**
+ * Returns the vertical occlusion height in `[0, 1]` of one loaded voxel:
+ * `0` for non-occluding cells, `(0, 1)` for horizontal flowing lava `level 1..7`
+ * (not capped by lava above), and `1` for unloaded or full-opaque blocks.
+ */
+function voxelOcclusionHeight(
+  readName: (x: number, y: number, z: number) => string | null,
+  readProperties: ((x: number, y: number, z: number) => BlockProperties | null) | undefined,
+  x: number,
+  y: number,
+  z: number
+): number {
+  const name = readName(x, y, z);
+  if (name === null) return 1;
+  const props = readProperties === undefined ? null : readProperties(x, y, z);
+  if (!isOpaqueOcclusionBlock(name, readProperties === undefined ? undefined : () => props)) {
+    return 0;
+  }
+  if (readProperties !== undefined) {
+    const partial = partialFlowingLavaHeight(name, props, readName(x, y + 1, z));
+    if (partial !== null) return partial;
+  }
+  return 1;
+}
+
+function targetVisualTopY(
+  readName: (x: number, y: number, z: number) => string | null,
+  readProperties: ((x: number, y: number, z: number) => BlockProperties | null) | undefined,
+  target: MinecraftBlockPosition
+): number {
+  const name = readName(target.x, target.y, target.z);
+  if (name !== "lava" && name !== "flowing_lava") return 1;
+  const above = readName(target.x, target.y + 1, target.z);
+  if (above === "lava" || above === "flowing_lava") return 1;
+  const level = nonNegativeIntProperty(readProperties?.(target.x, target.y, target.z), "level");
+  if (level === null || level >= 8) return 1;
+  return (8 - level) / 9;
+}
+
 function rayClearToBlock(
-  isOccludedAt: (x: number, y: number, z: number) => boolean,
+  occlusionHeightAt: (x: number, y: number, z: number) => number,
   eye: { readonly x: number; readonly y: number; readonly z: number },
   targetPoint: { readonly x: number; readonly y: number; readonly z: number },
   targetBlock: MinecraftBlockPosition
@@ -495,15 +554,26 @@ function rayClearToBlock(
       ? Number.POSITIVE_INFINITY
       : ((stepZ > 0 ? vz + 1 : vz) - eye.z) / dz;
 
+  let entryT = 0;
   for (let steps = 0; steps < 64; steps += 1) {
     if (vx === targetBlock.x && vy === targetBlock.y && vz === targetBlock.z) {
       return true;
     }
-    if ((vx !== startX || vy !== startY || vz !== startZ) && isOccludedAt(vx, vy, vz)) {
-      return false;
-    }
     const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    const exitT = Math.min(nextT, 1);
+    if (vx !== startX || vy !== startY || vz !== startZ) {
+      const occHeight = occlusionHeightAt(vx, vy, vz);
+      if (occHeight >= 1) return false;
+      if (occHeight > 0) {
+        const yEntry = eye.y + dy * entryT;
+        const yExit = eye.y + dy * exitT;
+        if (Math.min(yEntry, yExit) <= vy + occHeight + 1e-6) {
+          return false;
+        }
+      }
+    }
     if (nextT > 1) return true;
+    entryT = nextT;
     if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
       vx += stepX;
       tMaxX += tDeltaX;
@@ -526,11 +596,14 @@ const FACE_SAMPLE_OFFSETS: ReadonlyArray<readonly [number, number]> = [
   [0.8, 0.8],
 ];
 
+const PARTIAL_STRIP_HORIZONTAL_OFFSETS: readonly number[] = [0.5, 0.2, 0.8];
+
 /**
  * Physical line-of-sight check that prevents x-ray perception through solid
- * terrain. Uses an O(1) exposed-face prefilter followed by 3D DDA raycasts
- * from the eye position to each exposed face (center and four inset corners,
- * closest face first).
+ * terrain and opaque fluid bodies. Uses an O(1) exposed-face prefilter followed
+ * by 3D DDA raycasts from the eye position to each exposed face (center and
+ * four inset corners, or the exposed upper air strip above adjacent horizontal
+ * flowing lava, closest face first).
  */
 export function isBlockVisuallyObserved(
   readName: (x: number, y: number, z: number) => string | null,
@@ -545,30 +618,61 @@ export function isBlockVisuallyObserved(
   ) {
     return true;
   }
-  const isOccludedAt = (x: number, y: number, z: number): boolean => {
-    const name = readName(x, y, z);
-    return name === null || isOpaqueOcclusionBlock(
-      name,
-      readProperties === undefined ? undefined : () => readProperties(x, y, z)
-    );
-  };
+  const occlusionHeightAt = (x: number, y: number, z: number): number =>
+    voxelOcclusionHeight(readName, readProperties, x, y, z);
   const exposedFaces: Array<{
     readonly nx: number;
     readonly ny: number;
     readonly nz: number;
     readonly distSq: number;
+    readonly stripMinY: number | null;
+    readonly stripMaxY: number | null;
   }> = [];
+  let cachedTargetTopY: number | null = null;
   for (const [nx, ny, nz] of FACE_NORMALS) {
-    if (isOccludedAt(target.x + nx, target.y + ny, target.z + nz)) continue;
+    const adjOcc = occlusionHeightAt(target.x + nx, target.y + ny, target.z + nz);
+    if (adjOcc >= 1) continue;
+    // Partial flowing lava sitting directly on top of a block covers its top face.
+    if (ny === 1 && adjOcc > 0) continue;
+    let stripMinY: number | null = null;
+    let stripMaxY: number | null = null;
+    if (ny === 0 && adjOcc > 0) {
+      if (cachedTargetTopY === null) {
+        cachedTargetTopY = targetVisualTopY(readName, readProperties, target);
+      }
+      const minV = adjOcc + 0.04;
+      const maxV = Math.min(cachedTargetTopY - 0.02, 0.96);
+      if (minV >= maxV) continue;
+      stripMinY = minV;
+      stripMaxY = maxV;
+    }
     const fx = target.x + 0.5 + nx * 0.48;
-    const fy = target.y + 0.5 + ny * 0.48;
+    const fy =
+      stripMinY !== null && stripMaxY !== null
+        ? target.y + (stripMinY + stripMaxY) / 2
+        : target.y + 0.5 + ny * 0.48;
     const fz = target.z + 0.5 + nz * 0.48;
     const distSq = (fx - eye.x) ** 2 + (fy - eye.y) ** 2 + (fz - eye.z) ** 2;
-    exposedFaces.push({ nx, ny, nz, distSq });
+    exposedFaces.push({ nx, ny, nz, distSq, stripMinY, stripMaxY });
   }
   if (exposedFaces.length === 0) return false;
   exposedFaces.sort((left, right) => left.distSq - right.distSq);
   for (const face of exposedFaces) {
+    if (face.stripMinY !== null && face.stripMaxY !== null) {
+      const yOffsets = [(face.stripMinY + face.stripMaxY) / 2, face.stripMaxY];
+      for (const yOff of yOffsets) {
+        for (const w of PARTIAL_STRIP_HORIZONTAL_OFFSETS) {
+          const point =
+            face.nx !== 0
+              ? { x: target.x + 0.5 + face.nx * 0.48, y: target.y + yOff, z: target.z + w }
+              : { x: target.x + w, y: target.y + yOff, z: target.z + 0.5 + face.nz * 0.48 };
+          if (rayClearToBlock(occlusionHeightAt, eye, point, target)) {
+            return true;
+          }
+        }
+      }
+      continue;
+    }
     for (const [u, w] of FACE_SAMPLE_OFFSETS) {
       const point =
         face.nx !== 0
@@ -576,12 +680,117 @@ export function isBlockVisuallyObserved(
           : face.ny !== 0
             ? { x: target.x + u, y: target.y + 0.5 + face.ny * 0.48, z: target.z + w }
             : { x: target.x + u, y: target.y + w, z: target.z + 0.5 + face.nz * 0.48 };
-      if (rayClearToBlock(isOccludedAt, eye, point, target)) {
+      if (rayClearToBlock(occlusionHeightAt, eye, point, target)) {
         return true;
       }
     }
   }
   return false;
+}
+
+/**
+ * Finds the first visible foreground blocker along a zero-x-ray 3D DDA ray from
+ * `eye` toward the center of `targetBlock`. Stops at the very first opaque,
+ * fluid-body, or unloaded cell before reaching `targetBlock`, never reading or
+ * revealing `targetBlock` itself.
+ */
+export function findFirstLineOfSightBlocker(
+  readName: (x: number, y: number, z: number) => string | null,
+  readProperties: ((x: number, y: number, z: number) => BlockProperties | null) | undefined,
+  eye: { readonly x: number; readonly y: number; readonly z: number },
+  targetBlock: MinecraftBlockPosition
+): MinecraftEntityPathBarrier | null {
+  const startX = Math.floor(eye.x);
+  const startY = Math.floor(eye.y);
+  const startZ = Math.floor(eye.z);
+  if (startX === targetBlock.x && startY === targetBlock.y && startZ === targetBlock.z) {
+    return null;
+  }
+  const eyeName = readName(startX, startY, startZ);
+  if (eyeName === null) {
+    return { block: "unloaded", label: "unloaded", position: { x: startX, y: startY, z: startZ } };
+  }
+  const eyeProps = readProperties?.(startX, startY, startZ) ?? null;
+  if (isOpaqueOcclusionBlock(eyeName, readProperties === undefined ? undefined : () => eyeProps)) {
+    return {
+      block: eyeName,
+      label: formatBlockLabelWithState(eyeName, eyeProps),
+      position: { x: startX, y: startY, z: startZ },
+    };
+  }
+
+  const targetPoint = {
+    x: targetBlock.x + 0.5,
+    y: targetBlock.y + 0.5,
+    z: targetBlock.z + 0.5,
+  };
+  const dx = targetPoint.x - eye.x;
+  const dy = targetPoint.y - eye.y;
+  const dz = targetPoint.z - eye.z;
+  let vx = startX;
+  let vy = startY;
+  let vz = startZ;
+
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const stepZ = dz > 0 ? 1 : dz < 0 ? -1 : 0;
+
+  const tDeltaX = stepX === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dx);
+  const tDeltaY = stepY === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dy);
+  const tDeltaZ = stepZ === 0 ? Number.POSITIVE_INFINITY : Math.abs(1 / dz);
+
+  let tMaxX =
+    stepX === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepX > 0 ? vx + 1 : vx) - eye.x) / dx;
+  let tMaxY =
+    stepY === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepY > 0 ? vy + 1 : vy) - eye.y) / dy;
+  let tMaxZ =
+    stepZ === 0
+      ? Number.POSITIVE_INFINITY
+      : ((stepZ > 0 ? vz + 1 : vz) - eye.z) / dz;
+
+  let entryT = 0;
+  for (let steps = 0; steps < 64; steps += 1) {
+    if (vx === targetBlock.x && vy === targetBlock.y && vz === targetBlock.z) {
+      return null;
+    }
+    const nextT = Math.min(tMaxX, tMaxY, tMaxZ);
+    const exitT = Math.min(nextT, 1);
+    if (vx !== startX || vy !== startY || vz !== startZ) {
+      const name = readName(vx, vy, vz);
+      if (name === null) {
+        return { block: "unloaded", label: "unloaded", position: { x: vx, y: vy, z: vz } };
+      }
+      const occHeight = voxelOcclusionHeight(readName, readProperties, vx, vy, vz);
+      const blocked =
+        occHeight >= 1 ||
+        (occHeight > 0 &&
+          Math.min(eye.y + dy * entryT, eye.y + dy * exitT) <= vy + occHeight + 1e-6);
+      if (blocked) {
+        return {
+          block: name,
+          label: formatBlockLabelWithState(name, readProperties?.(vx, vy, vz)),
+          position: { x: vx, y: vy, z: vz },
+        };
+      }
+    }
+    if (nextT > 1) return null;
+    entryT = nextT;
+    if (tMaxX <= tMaxY && tMaxX <= tMaxZ) {
+      vx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY <= tMaxZ) {
+      vy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      vz += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+  }
+  return null;
 }
 
 function findObservedOpaqueRayBlocker(
