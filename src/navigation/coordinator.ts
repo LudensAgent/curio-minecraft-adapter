@@ -33,6 +33,7 @@ import {
 } from "../perception/snapshot.ts";
 import { createHostileApproachWatch, validateStopOnHostileDistance, type HostileApproachWatch } from "../perception/hostile-watch.ts";
 import { blockStateOfSample } from "../spatial/ingest.ts";
+import { createCorridorEntryConnectivityChecker } from "../spatial/corridor-connectivity.ts";
 import type { MinecraftSpatialMemory } from "../spatial/memory.ts";
 import type {
   MinecraftCorridorRelayPlan,
@@ -4689,12 +4690,30 @@ export function createMinecraftNavigation(
             z: Math.floor(feet.z),
           },
           minVerticalSpan: 10,
-          limit: 4,
+          limit: 8,
         });
+        const checkConnectivity = createCorridorEntryConnectivityChecker(
+          spatial,
+          state.scope.dimension,
+          feet
+        );
         // A giant merged corridor component reports the bot's own feet as its
-        // entry (distance 0). Echoing that back as navigation guidance would
-        // hide an actionable nearby opening, so only a distinct shaft counts.
-        const first = entries.find((entry) => entry.distance > 2);
+        // entry (distance 0), and buried/distant isolated fragments with no
+        // directed path from feet (`"no"`) are dead-end traps. Prefer a distinct
+        // connected shaft opening, allow `"unknown"` off-lattice, and only fall
+        // back to a `"no"` opening when it sits at the same elevation within a
+        // short walkable gap (`|dy| <= 4 && distance <= 12`).
+        const feetY = Math.floor(feet.y);
+        const distinct = entries
+          .filter((entry) => entry.distance > 2)
+          .map((entry) => ({ entry, connectivity: checkConnectivity(entry.entry) }));
+        const first =
+          distinct.find(({ connectivity }) => connectivity === "yes")?.entry ??
+          distinct.find(({ connectivity }) => connectivity === "unknown")?.entry ??
+          distinct.find(
+            ({ entry }) =>
+              Math.abs(entry.entry.y - feetY) <= 4 && entry.distance <= 12
+          )?.entry;
         if (first !== undefined) {
           nearestCorridorEntry = Object.freeze({
             position: copyVec(first.entry),

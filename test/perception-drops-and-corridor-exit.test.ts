@@ -125,6 +125,78 @@ for (const [label, entries, position, expected] of [
   });
 }
 
+for (const nonOverworld of ["the_nether", "the_end"] as const) {
+  test(`resolveConnectedSurfaceExit returns null outside overworld — ${nonOverworld}`, () => {
+    const dimCorridor = visits(
+      [
+        [-110, 74, -56], [-97, 67, -56], [-94, 63, -57], [-90, 59, -57],
+        [-86, 55, -57], [-82, 51, -57], [-78, 47, -57], [-74, 43, -57],
+        [-70, 39, -57],
+      ],
+      nonOverworld
+    );
+    assert.equal(
+      resolveConnectedSurfaceExit(dimCorridor, {
+        dimension: nonOverworld,
+        currentPosition,
+        anchor: { x: -110, y: 74, z: -56 },
+      }),
+      null
+    );
+  });
+}
+
+test("Non-overworld dimensions never emit minecraft:corridor_exit observations", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "nether-no-corridor-exit-"));
+  const netherCorridor = [
+    { x: -110, y: 74, z: -56 },
+    { x: -97, y: 67, z: -56 },
+    { x: -94, y: 63, z: -57 },
+    { x: -90, y: 59, z: -57 },
+    { x: -86, y: 55, z: -57 },
+    { x: -82, y: 51, z: -57 },
+    { x: -78, y: 47, z: -57 },
+    { x: -74, y: 43, z: -57 },
+    { x: -70, y: 39, z: -57 },
+  ];
+  const transport = createActionTransport({
+    dimension: "the_nether",
+    onGround: true,
+    blocks: netherCorridor.map(({ x, y, z }) => block("netherrack", { x, y: y - 1, z })),
+  });
+  let now = 1_700_000_000_000;
+  const module = createMinecraftAdapterModule({ createBot: transport.createBot, spatial: true });
+  const host = await module.createHost({
+    ...(await moduleHostInput(directory, transport)),
+    clock: () => now,
+  });
+  try {
+    const lease = host.openLease({ portId: "port-nether-exit", scopeId: "scope-nether-exit" });
+    const initialized = lease.gameAdapterPort.initialize?.();
+    await waitFor(() => transport.bots.length === 1, "nether bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await initialized;
+    bot.entity.onGround = true;
+    for (const { x, y, z } of netherCorridor) {
+      now += 1_000;
+      bot.setPosition(x + 0.5, y, z + 0.5);
+      host.subscribeObservations?.(() => {})?.();
+      await setImmediate();
+    }
+    bot.setPosition(currentPosition.x + 0.5, currentPosition.y, currentPosition.z + 0.5);
+    const observations = host.readRunObservations?.() ?? [];
+    assert.ok(observations.some(({ id }) => id === "minecraft:spatial_memory:the_nether"));
+    assert.equal(
+      observations.find(({ id }) => id === "minecraft:corridor_exit:the_nether"),
+      undefined
+    );
+  } finally {
+    await host.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 const verticalShaft = visits([
   [-12, 73, -12], [0, 36, 0], [0, 40, 0], [0, 44, 0],
   [0, 48, 0], [0, 52, 0], [0, 56, 0], [0, 60, 0], [0, 62, 0],

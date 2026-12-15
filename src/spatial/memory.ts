@@ -168,6 +168,8 @@ export interface MinecraftSpatialMemorySummary {
   readonly distinctResourceLabels?: number;
   readonly hasRestoredFacts: boolean;
   readonly staleRestoredEvidence?: boolean;
+  /** Prompt-cache-stable hub anchor (bed or portal) for this dimension, when recorded. */
+  readonly stableReference?: MinecraftBlockPosition;
 }
 import { SPATIAL_FACTS_LIMITS } from "@ludensagent/cognitive-resources/spatial/contracts";
 
@@ -3938,6 +3940,64 @@ export function createMinecraftSpatialMemory(
     });
   }
 
+  function selectStableBaseReference(
+    places: readonly {
+      readonly place: {
+        readonly label: string;
+        readonly location:
+          | { readonly kind: "exact"; readonly pos: MinecraftBlockPosition }
+          | { readonly kind: string };
+      };
+      readonly placedByAgent: boolean;
+    }[],
+    containers: readonly { readonly pos: MinecraftBlockPosition }[]
+  ): MinecraftBlockPosition | undefined {
+    const exactPlaces = places.filter(
+      (
+        item
+      ): item is typeof item & {
+        readonly place: { readonly location: { readonly kind: "exact"; readonly pos: MinecraftBlockPosition } };
+      } => item.place.location.kind === "exact"
+    );
+    const beds = exactPlaces.filter((item) => item.place.label.endsWith("_bed"));
+    const candidates =
+      beds.length > 0
+        ? beds
+        : exactPlaces.filter((item) => item.place.label === "nether_portal");
+    if (candidates.length === 0) return undefined;
+    const supportPositions: readonly MinecraftBlockPosition[] = [
+      ...exactPlaces
+        .filter((item) => !item.place.label.endsWith("_bed") && item.place.label !== "nether_portal")
+        .map((item) => item.place.location.pos),
+      ...containers.map((container) => container.pos),
+    ];
+    let best: (typeof candidates)[number] | undefined;
+    let bestSupport = -1;
+    for (const candidate of candidates) {
+      const pos = candidate.place.location.pos;
+      const support = supportPositions.filter(
+        (other) => Math.hypot(other.x - pos.x, other.z - pos.z) <= 24
+      ).length;
+      if (best === undefined) {
+        best = candidate;
+        bestSupport = support;
+        continue;
+      }
+      const bestPos = best.place.location.pos;
+      const placedDiff = Number(candidate.placedByAgent) - Number(best.placedByAgent);
+      const supportDiff = support - bestSupport;
+      const coordDiff = pos.x - bestPos.x || pos.y - bestPos.y || pos.z - bestPos.z;
+      if (
+        placedDiff > 0 ||
+        (placedDiff === 0 && (supportDiff > 0 || (supportDiff === 0 && coordDiff < 0)))
+      ) {
+        best = candidate;
+        bestSupport = support;
+      }
+    }
+    return best === undefined ? undefined : Object.freeze({ ...best.place.location.pos });
+  }
+
   function readSummary(dim: string): MinecraftSpatialMemorySummary {
     if (lifecycle !== "open" || session === null) {
       return Object.freeze({
@@ -3973,6 +4033,7 @@ export function createMinecraftSpatialMemory(
       places.some((item) => item.stale) ||
       containers.some((item) => item.source.sessionId !== sessionId) ||
       resources.some((item) => item.sessionId !== sessionId);
+    const stableReference = selectStableBaseReference(places, containers);
     return Object.freeze({
       initialized: true,
       dim,
@@ -3985,6 +4046,7 @@ export function createMinecraftSpatialMemory(
       distinctResourceLabels: countsByLabel.size,
       hasRestoredFacts,
       staleRestoredEvidence: resolved.staleRestoredEvidence,
+      ...(stableReference === undefined ? {} : { stableReference }),
     });
   }
 

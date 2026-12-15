@@ -8,6 +8,7 @@ import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import {
   createMinecraftFootprintLedger,
   formatVisitedExtentSummary,
+  isSealedVerticalStep,
   queryDeepestFootprints,
   resolveConnectedShaftWaypoints,
   resolveConnectedSurfaceExit,
@@ -777,6 +778,131 @@ test("resolveConnectedShaftWaypoints routes via open alternate staircase when cl
       assert.ok(waypoints.length >= 1, JSON.stringify(waypoints));
       const usedAltShaft = waypoints.every((w) => Math.floor(w.x) === -36);
       assert.equal(usedAltShaft, row.expectAltShaft, JSON.stringify(waypoints));
+    });
+  }
+});
+
+test("partially observed tunnel walls and stacked floor slabs disconnect separate corridors", async (t) => {
+  // Two vertical shafts at x=0 (y=40,44..72) and x=4 (y=24,28..40) that only
+  // connect horizontally at y=40 across an interior wall column at x=2 (sampleY=40).
+  const step4 = (bottom: number, top: number, x: number) =>
+    Array.from({ length: (top - bottom) / 4 + 1 }, (_, i) => visit(x, bottom + i * 4, 0));
+  const parallelEntries = [visit(0, 72, 0), visit(1, 68, 0), ...step4(40, 64, 0), ...step4(24, 40, 4)];
+  const wallCases = [
+    {
+      name: "wall observed only at [0,+1,+2] (below-floor buried rock unobserved)",
+      slice: (dy: number) => (dy === -1 ? null : "stone"),
+      connected: false,
+    },
+    {
+      name: "wall observed only at [-1,0,+1] (above-ceiling buried rock unobserved)",
+      slice: (dy: number) => (dy === 2 ? null : "stone"),
+      connected: false,
+    },
+    {
+      name: "wall observed only at [0,+1] (both floor-below and ceiling-above unobserved)",
+      slice: (dy: number) => (dy === 0 || dy === 1 ? "stone" : null),
+      connected: false,
+    },
+    {
+      name: "wall observed only at [+1,+2] with zero passable cells",
+      slice: (dy: number) => (dy >= 1 ? "stone" : null),
+      connected: false,
+    },
+    {
+      name: "wall observed only at [-1,0] with zero passable cells",
+      slice: (dy: number) => (dy <= 0 ? "stone" : null),
+      connected: false,
+    },
+    {
+      name: "floor-and-ceiling only ([-1,+2] solid, body unobserved) stays connected",
+      slice: (dy: number) => (dy === -1 || dy === 2 ? "stone" : null),
+      connected: true,
+    },
+    {
+      name: "observed 2-high open tunnel ([0,+1] air) stays connected",
+      slice: (dy: number) => (dy === 0 || dy === 1 ? "air" : "stone"),
+      connected: true,
+    },
+  ] as const;
+
+  for (const row of wallCases) {
+    await t.test(row.name, () => {
+      const readBlocks: BlockReadSeam = (positions) => ({
+        facts: positions.map(({ x, y }) => {
+          if ((x === 0 && y === 71) || (x === 1 && y === 67)) {
+            return { status: "observed", block: "stone" };
+          }
+          if (x !== 2) return { status: "observed", block: "air" };
+          const dy = y - 40;
+          if (dy < -1 || dy > 2) return { status: "observed", block: "stone" };
+          const block = row.slice(dy);
+          return block === null
+            ? { status: "unobserved", block: null }
+            : { status: "observed", block };
+        }),
+      });
+      const extent = summarizeVisitedExtent(parallelEntries, {
+        dimension: "overworld",
+        anchor: position(0, 72, 0),
+        readBlocks,
+      });
+      assert.equal(extent?.deepestEntry !== undefined, row.connected, row.name);
+    });
+  }
+
+  // Stacked tunnels: lower tunnel at y=36..39, upper tunnel at y=41..42, separated by y=40 slab.
+  const lowerTunnel = [visit(-7, 36, -54, 20), visit(-7, 38, -54, 21), visit(-7, 36, -56, 22)];
+  const upperTunnel = [
+    visit(-7, 41, -56, 10),
+    visit(-7, 41, -54, 11),
+    visit(-8, 41, -55, 12),
+    ...Array.from({ length: 8 }, (_, i) => visit(-7 - i, 41 + i * 3, -56, 13 + i)),
+  ];
+  const stackedEntries = [visit(-20, 68, -56, 1), ...upperTunnel, ...lowerTunnel];
+  const slabCases = [
+    { name: "continuous solid horizontal slab at y=40 disconnects stacked tunnels", openAtMid: false, expectExit: false },
+    { name: "stair opening at (-7,40,-55) connects lower and upper tunnels", openAtMid: true, expectExit: true },
+  ] as const;
+
+  for (const row of slabCases) {
+    await t.test(row.name, () => {
+      const readBlocks: BlockReadSeam = (positions) => ({
+        facts: positions.map(({ x, y, z }) => {
+          if (x === -14 && y === 61 && z === -56) {
+            return { status: "observed", block: "stone" };
+          }
+          if (y === 40 && x >= -8 && x <= -7 && z >= -56 && z <= -54) {
+            if (row.openAtMid && x === -7 && z === -55) {
+              return { status: "observed", block: "air" };
+            }
+            // Buried diagonal wall column (-8, 40, -54) unobserved while y=39 & y=41 are solid.
+            if (x === -8 && z === -54) {
+              return { status: "unobserved", block: null };
+            }
+            return { status: "observed", block: "netherrack" };
+          }
+          if (x === -8 && z === -54 && (y === 39 || y === 41)) {
+            return { status: "observed", block: "netherrack" };
+          }
+          return { status: "observed", block: "air" };
+        }),
+      });
+      const exit = resolveConnectedSurfaceExit(stackedEntries, {
+        dimension: "overworld",
+        currentPosition: position(-7, 38, -54),
+        anchor: position(-20, 68, -56),
+        readBlocks,
+      });
+      assert.equal(exit !== null, row.expectExit, `${row.name}: got ${JSON.stringify(exit)}`);
+      // Also exercise the diagonal buried-corner sandwich check directly.
+      const isBlocking = (fact: ReturnType<BlockReadSeam>["facts"][number]) =>
+        fact.status === "observed" && fact.block !== null && fact.block !== "air";
+      assert.equal(
+        isSealedVerticalStep(readBlocks, position(-7, 38, -54), position(-8, 41, -55), isBlocking),
+        !row.openAtMid,
+        `${row.name}: diagonal slab`
+      );
     });
   }
 });

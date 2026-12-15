@@ -42,6 +42,10 @@ import {
 } from "./common.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import {
+  createCorridorEntryConnectivityChecker,
+  rankCorridorEntryConnectivity,
+} from "../spatial/corridor-connectivity.ts";
+import {
   CROP_MAX_AGE,
   findFirstLineOfSightBlocker,
   formatBlockLabelWithState,
@@ -995,45 +999,68 @@ const FOOTPRINT_DIRECTIONS = new Set<MinecraftFootprintDirection>([
 function corridorEntriesNear(
   deps: MinecraftCapabilityDependencies,
   dim: string,
-  reference: { readonly x: number; readonly y: number; readonly z: number }
+  reference: { readonly x: number; readonly y: number; readonly z: number },
+  selfPosition: { readonly x: number; readonly y: number; readonly z: number } | null = reference
 ): readonly MinecraftSpatialCorridorEntry[] {
   if (typeof deps.spatial?.queryCorridorEntries !== "function") return [];
-  return deps.spatial.queryCorridorEntries({
+  const rawEntries = deps.spatial.queryCorridorEntries({
     dim,
     reference: {
       x: Math.floor(reference.x),
       y: Math.floor(reference.y),
       z: Math.floor(reference.z),
     },
-    limit: 5,
-  }).slice(0, 5).map((fact) => Object.freeze({
-    entry: Object.freeze({
-      x: fact.entry.x,
-      y: fact.entry.y,
-      z: fact.entry.z,
-    }),
-    ...(fact.bottom === undefined
-      ? {}
-      : {
-          bottom: Object.freeze({
-            x: fact.bottom.x,
-            y: fact.bottom.y,
-            z: fact.bottom.z,
-          }),
+    limit: 12,
+  });
+  if (rawEntries.length === 0) return [];
+  const checkConnectivity = createCorridorEntryConnectivityChecker(
+    deps.spatial,
+    dim,
+    selfPosition
+  );
+  return rawEntries
+    .map((fact, index) => ({
+      fact,
+      index,
+      connectedFromSelf: checkConnectivity(fact.entry),
+    }))
+    .sort(
+      (a, b) =>
+        rankCorridorEntryConnectivity(a.connectedFromSelf) -
+          rankCorridorEntryConnectivity(b.connectedFromSelf) || a.index - b.index
+    )
+    .slice(0, 5)
+    .map(({ fact, connectedFromSelf }) =>
+      Object.freeze({
+        entry: Object.freeze({
+          x: fact.entry.x,
+          y: fact.entry.y,
+          z: fact.entry.z,
         }),
-    distance: roundDistance(fact.distance),
-    minY: fact.minY,
-    maxY: fact.maxY,
-    hits: fact.hits,
-  }));
+        ...(fact.bottom === undefined
+          ? {}
+          : {
+              bottom: Object.freeze({
+                x: fact.bottom.x,
+                y: fact.bottom.y,
+                z: fact.bottom.z,
+              }),
+            }),
+        distance: roundDistance(fact.distance),
+        minY: fact.minY,
+        maxY: fact.maxY,
+        hits: fact.hits,
+        connectedFromSelf,
+      })
+    );
 }
 
 function formatCorridorEntries(
   entries: readonly MinecraftSpatialCorridorEntry[]
 ): string {
   if (entries.length === 0) return "";
-  return `; corridor_entries=[${entries.map(({ entry, distance, minY, maxY, hits, bottom }) =>
-    `entry@(${entry.x},${entry.y},${entry.z}) dist=${distance}m -> reaches y=${minY}..${maxY} (hits=${hits})${bottom === undefined ? "" : ` bottom@(${bottom.x},${bottom.y},${bottom.z})`}`
+  return `; corridor_entries=[${entries.map(({ entry, distance, minY, maxY, hits, bottom, connectedFromSelf }) =>
+    `entry@(${entry.x},${entry.y},${entry.z}) dist=${distance}m -> reaches y=${minY}..${maxY} (hits=${hits})${bottom === undefined ? "" : ` bottom@(${bottom.x},${bottom.y},${bottom.z})`}${connectedFromSelf === undefined ? "" : ` (connected_from_self=${connectedFromSelf})`}`
   ).join(", ")}]`;
 }
 
@@ -1251,7 +1278,7 @@ export async function querySpatial(
           limit,
           readBlocks: (positions) => deps.body.readBlocks(positions),
         });
-        const corridorEntries = corridorEntriesNear(deps, currentDim, refPoint);
+        const corridorEntries = corridorEntriesNear(deps, currentDim, refPoint, feet);
         let deepestReachable: MinecraftSpatialDeepestReachable | null = null;
         let reachabilityPrefix = "";
         const diagnostics: string[] = [];

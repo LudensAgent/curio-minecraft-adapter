@@ -221,6 +221,64 @@ export function isSealedVerticalStep(
       if (allExitsBlocked) return true;
     }
   }
+  // Continuous horizontal separating slab between stacked tunnels (e.g., a
+  // solid floor/ceiling layer at `sepY` with `lower.y + 2 <= sepY <= upper.y - 1`):
+  // if every column in the footprint bounding box blocks `sepY` (either directly
+  // observed solid at `sepY`, or an unobserved buried wall cell sandwiched by
+  // observed solids at `sepY - 1` and `sepY + 1`), no stair or shaft can cross.
+  if (
+    dy >= 3 &&
+    (dx > 0 || dz > 0) &&
+    dx <= BUCKET_SIZE &&
+    dz <= BUCKET_SIZE &&
+    (dx + 1) * (dz + 1) <= 16
+  ) {
+    const minX = Math.min(lower.x, upper.x);
+    const maxX = Math.max(lower.x, upper.x);
+    const minZ = Math.min(lower.z, upper.z);
+    const maxZ = Math.max(lower.z, upper.z);
+    const interiorColumns: { readonly x: number; readonly z: number }[] = [];
+    for (let x = minX; x <= maxX; x += 1) {
+      for (let z = minZ; z <= maxZ; z += 1) {
+        if ((x === lower.x && z === lower.z) || (x === upper.x && z === upper.z)) continue;
+        interiorColumns.push({ x, z });
+      }
+    }
+    for (let sepY = lower.y + 2; sepY <= upper.y - 1; sepY += 1) {
+      const endpointFacts = read([
+        { x: lower.x, y: sepY, z: lower.z },
+        { x: upper.x, y: sepY, z: upper.z },
+      ]).facts;
+      if (!isBlocking(endpointFacts[0]!) || !isBlocking(endpointFacts[1]!)) continue;
+      if (interiorColumns.length === 0) return true;
+      const slabFacts = read(
+        interiorColumns.map(({ x, z }) => ({ x, y: sepY, z }))
+      ).facts;
+      const unobservedColumns: { readonly x: number; readonly z: number }[] = [];
+      let openColumn = false;
+      for (let i = 0; i < interiorColumns.length; i += 1) {
+        const fact = slabFacts[i]!;
+        if (isBlocking(fact)) continue;
+        if (fact.status === "observed") {
+          openColumn = true;
+          break;
+        }
+        unobservedColumns.push(interiorColumns[i]!);
+      }
+      if (openColumn) continue;
+      if (unobservedColumns.length === 0) return true;
+      const bracketFacts = read(
+        unobservedColumns.flatMap(({ x, z }) => [
+          { x, y: sepY - 1, z },
+          { x, y: sepY + 1, z },
+        ])
+      ).facts;
+      const allSandwiched = unobservedColumns.every((_, i) =>
+        isBlocking(bracketFacts[i * 2]!) && isBlocking(bracketFacts[i * 2 + 1]!)
+      );
+      if (allSandwiched) return true;
+    }
+  }
   // Straight 2- to 4-block stair step straddling interior columns (up to one
   // 4x4x4 bucket leapfrog, e.g., (-32,55) to (-36,51) across a sealed tread at
   // (-35,52)): blocked when any interior column blocks passing at midY AND
@@ -371,6 +429,22 @@ function indexShaftBuckets(
   const nearbyBuckets = (coords: ReturnType<typeof bucketCoordinates>) => neighboringBuckets(byBucket, coords);
   const blocksBody = ({ status, block }: ReturnType<BlockReadSeam>["facts"][number]) =>
     status === "observed" && block !== null && (FLUID_BLOCKS.has(block) || !BODY_PASSABLE.has(block));
+  const isObservedPassable = ({ status, block }: ReturnType<BlockReadSeam>["facts"][number]) =>
+    status === "observed" && block !== null && !FLUID_BLOCKS.has(block) && BODY_PASSABLE.has(block);
+  const isBlockingWallColumn = (
+    facts: readonly ReturnType<BlockReadSeam>["facts"][number][]
+  ): boolean => {
+    const b0 = blocksBody(facts[0]!);
+    const b1 = blocksBody(facts[1]!);
+    const b2 = blocksBody(facts[2]!);
+    const b3 = blocksBody(facts[3]!);
+    // Observed solids at both body heights [sampleY, sampleY+1] eliminate every 2-high window in [-1..+2].
+    if (b1 && b2) return true;
+    // Underground tunnel walls rarely expose the buried cell below the floor or above the ceiling;
+    // two adjacent observed solids with zero observed passable cells still prove a solid partition.
+    if (facts.some(isObservedPassable)) return false;
+    return (b0 && b1) || (b2 && b3);
+  };
   const isSameColumnShaftChute = ({ x, y, z }: MinecraftBlockPosition): boolean =>
     byColumn.get(`${x},${z}`)?.some((otherY) => otherY !== y && Math.abs(otherY - y) <= 8) ?? false;
   const isUnsupportedRelayStance = (pos: MinecraftBlockPosition): boolean => {
@@ -413,7 +487,7 @@ function indexShaftBuckets(
       const progress = (crossedX + crossedZ) / totalSteps;
       const sampleY = Math.round(a.y + (b.y - a.y) * progress);
       const { facts } = read([-1, 0, 1, 2].map((dy) => ({ x, y: sampleY + dy, z })));
-      if (facts.every(blocksBody)) {
+      if (isBlockingWallColumn(facts)) {
         return true;
       }
     }
@@ -625,8 +699,9 @@ function resolveSurfaceReferenceY(
 }
 
 /**
- * Finds the closest surface mouth in the current footprint component.
- * Connectivity is based on retained stances.
+ * Finds the closest Overworld surface mouth in the current footprint component.
+ * Connectivity is based on retained stances. Returns `null` outside `overworld`
+ * because the Nether and End have no Overworld surface collar.
  */
 export function resolveConnectedSurfaceExit(
   entries: readonly MinecraftFootprintFact[],
@@ -637,6 +712,7 @@ export function resolveConnectedSurfaceExit(
     readonly readBlocks?: BlockReadSeam;
   }
 ): VisitedCorridorExit | null {
+  if (options.dimension !== "overworld") return null;
   const visited = entries.filter((entry) => entry.dimension === options.dimension);
   if (visited.length === 0) return null;
   const reference = options.anchor ?? oldestVisitedPosition(visited);

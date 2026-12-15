@@ -187,6 +187,11 @@ import {
   readSpatialVisionCell,
   type CreateMinecraftSpatialMemoryOptions,
 } from "./spatial/memory.ts";
+import {
+  createCorridorEntryConnectivityChecker,
+  isRealDescentCorridor,
+  rankCorridorEntryConnectivity,
+} from "./spatial/corridor-connectivity.ts";
 import type { MinecraftSpatialVisionIngestReport } from "./spatial/types.ts";
 import { MINECRAFT_BLUEPRINT_DESIGN_SPEC } from "./blueprint-design.ts";
 import {
@@ -3568,15 +3573,34 @@ class Host implements MinecraftAdapterHost {
               reference: visitedExtent.reference,
             });
             if (coverageGaps !== null) parts.push(coverageGaps);
+            const descentReference = spatialSummary.stableReference ?? visitedExtent.reference;
             const measuredShafts = (() => {
               if (typeof this.spatial?.queryCorridorEntries !== "function") return [];
               try {
-                return this.spatial.queryCorridorEntries({
+                const candidates = this.spatial
+                  .queryCorridorEntries({
+                    dim,
+                    reference: descentReference,
+                    minVerticalSpan: 10,
+                    limit: 12,
+                  })
+                  .filter((fact) => isRealDescentCorridor(fact, 10));
+                if (candidates.length === 0) return [];
+                const checkConnectivity = createCorridorEntryConnectivityChecker(
+                  this.spatial,
                   dim,
-                  reference: visitedExtent.reference,
-                  minVerticalSpan: 10,
-                  limit: 3,
-                });
+                  descentReference,
+                  { snapAnchorToCorridor: spatialSummary.stableReference !== undefined }
+                );
+                return candidates
+                  .map((fact, index) => ({
+                    fact,
+                    index,
+                    rank: rankCorridorEntryConnectivity(checkConnectivity(fact.entry)),
+                  }))
+                  .sort((a, b) => a.rank - b.rank || a.index - b.index)
+                  .slice(0, 4)
+                  .map(({ fact }) => fact);
               } catch {
                 return [];
               }
@@ -3608,7 +3632,7 @@ class Host implements MinecraftAdapterHost {
               source: MINECRAFT_ADAPTER_ID,
             })
           );
-          if (visitedExtent !== null && livePosition !== undefined) {
+          if (dim === "overworld" && visitedExtent !== null && livePosition !== undefined) {
             const corridorExit = resolveConnectedSurfaceExit(footprints, {
               dimension: dim,
               currentPosition: livePosition,

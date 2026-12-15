@@ -39,6 +39,7 @@ import type {
 import type {
   MinecraftCorridorEntryFact,
   MinecraftCorridorProximityFact,
+  MinecraftCorridorRelayPlan,
   MinecraftRouteSearchRequest,
   MinecraftRouteSearchResult,
 } from "../spatial/navigation-types.ts";
@@ -192,6 +193,15 @@ export interface MinecraftCapabilitySpatialPort {
     readonly reference?: MinecraftBlockPosition;
     readonly maxRadius?: number;
   }): MinecraftCorridorProximityFact | null;
+  /** Read-only directed corridor relay check between two positions. */
+  resolveCorridorRelays?(request: {
+    readonly dim: string;
+    readonly from: MinecraftBlockPosition;
+    readonly to: MinecraftBlockPosition;
+    readonly maxSpacingMeters?: number;
+    readonly maxHops?: number;
+    readonly allowFluid?: boolean;
+  }): MinecraftCorridorRelayPlan | null;
   /** Records one measured grounded stance transition into the disposable corridor lattice. */
   recordCorridorTransition?(input: {
     readonly dim: string;
@@ -1080,6 +1090,8 @@ export interface MinecraftSpatialCorridorEntry {
   readonly minY: number;
   readonly maxY: number;
   readonly hits: number;
+  /** Whether a recorded, unblocked corridor path connects from the caller's stance to `entry`. */
+  readonly connectedFromSelf?: "yes" | "no" | "unknown";
 }
 
 export interface MinecraftSpatialQueryResult extends MinecraftCapabilityResultBase {

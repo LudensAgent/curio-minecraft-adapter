@@ -3206,3 +3206,190 @@ test("corridor relay tool refusal preserves exact refusal without cooling corrid
     );
   });
 });
+
+test("corridor_entries and travelTo nearestCorridorEntry distinguish connected shafts from disconnected fragments", async (t) => {
+  const cases = [
+    {
+      name: "on-corridor stance ranks connected shaft ahead of closer disconnected fragment and skips fragment in travelTo",
+      seedOriginCorridor: true,
+      includeConnectedShaft: true,
+      expectConnectedLabel: "yes",
+      expectDisconnectedLabel: "no",
+      expectNearbyEntry: point(18, 64, 0),
+    },
+    {
+      name: "on-corridor stance with only disconnected fragments omits nearestCorridorEntry",
+      seedOriginCorridor: true,
+      includeConnectedShaft: false,
+      expectConnectedLabel: null,
+      expectDisconnectedLabel: "no",
+      expectNearbyEntry: undefined,
+    },
+    {
+      name: "off-corridor stance marks entries unknown rather than falsely disconnected",
+      seedOriginCorridor: false,
+      includeConnectedShaft: false,
+      expectConnectedLabel: null,
+      expectDisconnectedLabel: "unknown",
+      expectNearbyEntry: point(6, 48, 0),
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.name, async (t) => {
+      const { harness, navigation } = await createCorridorNavigation(t, {
+        body: createFakeBody({ position: point(0.5, 64, 0.5) }),
+        search(request) {
+          return resultFor(request, { status: "NO_PATH_IN_MEMORY" });
+        },
+      });
+      // Closer isolated fragment at (6, 48, 0) -> (6, 30, 0), never connected to origin.
+      seedCorridor(
+        harness.memory,
+        Array.from({ length: 19 }, (_, i) => point(6, 48 - i, 0)),
+        "isolated-fragment"
+      );
+      if (row.seedOriginCorridor) {
+        // Horizontal corridor starting at origin (0, 64, 0) heading east.
+        const walkwayLen = row.includeConnectedShaft ? 19 : 3;
+        seedCorridor(
+          harness.memory,
+          Array.from({ length: walkwayLen }, (_, x) => point(x, 64, 0)),
+          "origin-walkway"
+        );
+      }
+      if (row.includeConnectedShaft) {
+        // Farther connected shaft starting at (18, 64, 0) descending to (18, 40, -24).
+        seedCorridor(
+          harness.memory,
+          Array.from({ length: 25 }, (_, i) => point(18, 64 - i, -i)),
+          "connected-shaft"
+        );
+      }
+
+      const capabilities = createMinecraftCapabilities({
+        body: createCapabilityBody({ position: point(0.5, 64, 0.5) }),
+        spatial: harness.memory,
+        worldGeneration: GENERATION,
+      });
+
+      const queried = await capabilities.querySpatial({
+        mode: "anchors",
+        category: "all",
+        query: "矿道",
+      });
+      assert.equal(queried.status, "completed", queried.summary);
+      assert.ok(queried.corridorEntries !== undefined && queried.corridorEntries.length >= 1, queried.summary);
+      const frag = queried.corridorEntries.find((e) => e.entry.x === 6 && e.entry.y === 48);
+      assert.ok(frag, `expected fragment entry: ${JSON.stringify(queried.corridorEntries)}`);
+      assert.equal(frag.connectedFromSelf, row.expectDisconnectedLabel, row.name);
+      assert.match(
+        queried.summary,
+        new RegExp(`entry@\\(6,48,0\\)[^\\]]*bottom@\\(6,30,0\\) \\(connected_from_self=${row.expectDisconnectedLabel}\\)`),
+        queried.summary
+      );
+      if (row.expectConnectedLabel !== null) {
+        const connected = queried.corridorEntries.find((e) => e.entry.x === 18 && e.entry.y === 64);
+        assert.ok(connected, `expected connected shaft entry: ${JSON.stringify(queried.corridorEntries)}`);
+        assert.equal(connected.connectedFromSelf, row.expectConnectedLabel, row.name);
+        assert.ok(
+          queried.corridorEntries.indexOf(connected) < queried.corridorEntries.indexOf(frag),
+          `connected entry must rank ahead of closer disconnected fragment: ${JSON.stringify(queried.corridorEntries)}`
+        );
+      }
+
+      const travel = await navigation.travelTo({
+        delegationId: `nearby-entry-${row.name}`,
+        target: { kind: "feet", position: point(0, 64, -40) },
+        arrival: { kind: "near", radius: 2 },
+        allowedModes: ["walk"],
+        budget: { maxSearchRuns: 1 },
+      });
+      assert.equal(travel.status, "NO_PATH", travel.summary);
+      assert.deepEqual(travel.nearestCorridorEntry?.position, row.expectNearbyEntry, row.name);
+    });
+  }
+
+  await t.test("truncated corridor relay (>6m short of entry) is classified connected_from_self=no", async (t) => {
+    const harness = await createNavigationHarness();
+    t.after(() => harness.dispose());
+    // Origin at (0, 64, 0) with a corridor reaching x=10, then a solid wall / break, then entry at x=24.
+    const westLeg = Array.from({ length: 11 }, (_, x) => point(x, 64, 0));
+    const eastShaft = Array.from({ length: 15 }, (_, i) => point(24, 64 - i, -i));
+    seedCorridor(harness.memory, westLeg, "west-leg");
+    seedCorridor(harness.memory, eastShaft, "east-shaft");
+    // Stub resolveCorridorRelays returning a truncated prefix ending 14m short of (24,64,0).
+    const spatialWithTruncatedRelay = {
+      ...harness.memory,
+      resolveCorridorRelays(request: Parameters<typeof harness.memory.resolveCorridorRelays>[0]) {
+        if (request.to.x === 24) {
+          return {
+            waypoints: [point(0, 64, 0), point(10, 64, 0)],
+            bucketKeys: ["overworld|0,32,0", "overworld|5,32,0"],
+            totalHops: 5,
+          };
+        }
+        return harness.memory.resolveCorridorRelays(request);
+      },
+    };
+    const capabilities = createMinecraftCapabilities({
+      body: createCapabilityBody({ position: point(0.5, 64, 0.5) }),
+      spatial: spatialWithTruncatedRelay,
+      worldGeneration: GENERATION,
+    });
+    const deepest = await capabilities.querySpatial({ mode: "deepest", maxHorizontalDistance: 64 });
+    assert.equal(deepest.status, "completed", deepest.summary);
+    const eastEntry = deepest.corridorEntries?.find((e) => e.entry.x === 24);
+    assert.ok(eastEntry, `expected east entry in ${JSON.stringify(deepest.corridorEntries)}`);
+    assert.equal(eastEntry.connectedFromSelf, "no");
+    assert.match(deepest.summary, /entry@\(24,64,0\)[^\]]*bottom@\(24,50,-14\) \(connected_from_self=no\)/, deepest.summary);
+  });
+
+  await t.test("corridor connectivity helper handles direct proximity, missing ports, non-finite coords, and descent filtering", async () => {
+    const {
+      createCorridorEntryConnectivityChecker,
+      isRealDescentCorridor,
+      rankCorridorEntryConnectivity,
+    } = await import("../src/spatial/corridor-connectivity.ts");
+
+    assert.equal(isRealDescentCorridor({ entry: point(0, 70, 0), bottom: point(0, 60, 0), minY: 60, maxY: 70 }), true);
+    assert.equal(isRealDescentCorridor({ entry: point(0, 70, 0), bottom: point(0, 70, 0), minY: 70, maxY: 84 }), false);
+    assert.equal(isRealDescentCorridor({ entry: point(0, 70, 0), minY: 55, maxY: 70 }), true);
+    assert.equal(isRealDescentCorridor({ entry: point(0, 70, 0), minY: 65, maxY: 70 }), false);
+    assert.deepEqual(
+      (["yes", "unknown", "no"] as const).map(rankCorridorEntryConnectivity),
+      [0, 1, 2]
+    );
+
+    assert.equal(createCorridorEntryConnectivityChecker(undefined, NAVIGATION_DIM, point(0, 64, 0))(point(5, 64, 0)), "unknown");
+    assert.equal(
+      createCorridorEntryConnectivityChecker({ resolveCorridorRelays: () => null }, NAVIGATION_DIM, null)(point(5, 64, 0)),
+      "unknown"
+    );
+    assert.equal(
+      createCorridorEntryConnectivityChecker({ resolveCorridorRelays: () => null }, NAVIGATION_DIM, point(Number.NaN, 64, 0))(point(5, 64, 0)),
+      "unknown"
+    );
+    // Immediate entry within 2m is always "yes", and empty-waypoint same-bucket plans count as "yes".
+    const directAndSameBucket = createCorridorEntryConnectivityChecker(
+      {
+        resolveCorridorRelays: () => ({ waypoints: [], bucketKeys: [], totalHops: 0 }),
+      },
+      NAVIGATION_DIM,
+      point(0, 64, 0)
+    );
+    assert.equal(directAndSameBucket(point(1, 64, 0)), "yes");
+    assert.equal(directAndSameBucket(point(10, 64, 0)), "yes");
+    // snapAnchorToCorridor with no nearby corridor falls back to "unknown".
+    const offLatticeHub = createCorridorEntryConnectivityChecker(
+      {
+        queryNearestCorridor: () => null,
+        resolveCorridorRelays: () => null,
+      },
+      NAVIGATION_DIM,
+      point(0, 64, 0),
+      { snapAnchorToCorridor: true }
+    );
+    assert.equal(offLatticeHub(point(20, 64, 0)), "unknown");
+  });
+});

@@ -23,9 +23,10 @@ import {
 } from "../src/module.ts";
 import { createMinecraftNavigation } from "../src/navigation/coordinator.ts";
 import { containerEnvelopeProblem } from "../src/spatial/ingest.ts";
-import type { MinecraftSpatialMemory } from "../src/spatial/index.ts";
+import { createMinecraftSpatialMemory, type MinecraftSpatialMemory } from "../src/spatial/index.ts";
 import type { CreateMinecraftSpatialMemoryOptions } from "../src/spatial/memory.ts";
 import { block, createActionTransport } from "./fixtures/action-owner.ts";
+import { blockObservation, snapshotOf } from "./fixtures/spatial-fixtures.ts";
 import {
   MODULE_CONNECTION,
   MODULE_IMPLEMENTATIONS,
@@ -2227,6 +2228,148 @@ test("spatial_memory labels measured vertical/stair corridors as visited descent
     assert.ok(memory, "overworld spatial_memory observation emitted");
     assert.match(memory.summary, /visited descents:.*\[stair\]/, memory.summary);
     assert.doesNotMatch(memory.summary, /measured shafts:/, memory.summary);
+  } finally {
+    await host.shutdown();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("spatial_memory visited descents anchors to stable base bed, drops 0-block uphill artifacts, and prefers connected shafts", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "module-stable-descents-"));
+  // Day-1 spawn at (-200, 70, 0), base with white_bed at (0, 70, 0).
+  const spawnUphill = Array.from({ length: 13 }, (_, i) => ({ x: -200, y: 70 + i, z: i }));
+  const baseShaftA = Array.from({ length: 20 }, (_, i) => ({ x: 0, y: 70 - i, z: -i }));
+  const baseWalkToB = Array.from({ length: 10 }, (_, i) => ({ x: i, y: 70, z: 0 }));
+  const baseShaftB = Array.from({ length: 16 }, (_, i) => ({ x: 10, y: 70 - i, z: -i }));
+  // Disconnected closer underground fragment at (4, 48, 2) -> (4, 34, 16), never linked to base.
+  const disconnectedFrag = Array.from({ length: 15 }, (_, i) => ({ x: 4, y: 48 - i, z: 2 + i }));
+
+  const allSteps = [...spawnUphill, ...baseShaftA, ...baseWalkToB, ...baseShaftB, ...disconnectedFrag];
+  const transport = createActionTransport({
+    dimension: "overworld",
+    onGround: true,
+    blocks: [
+      { position: { x: 0, y: 70, z: 1 }, name: "white_bed", properties: { part: "foot", facing: "north" } },
+      { position: { x: 1, y: 70, z: 1 }, name: "crafting_table" },
+      ...allSteps.map(({ x, y, z }) => ({ position: { x, y: y - 1, z }, name: "stone" })),
+    ],
+  });
+  let now = 1_700_000_000_000;
+  let spatialRef: ReturnType<typeof createMinecraftSpatialMemory> | undefined;
+  const module = createMinecraftAdapterModule({
+    createBot: transport.createBot,
+    spatial: true,
+    spatialFactory: (config) => {
+      spatialRef = createMinecraftSpatialMemory(config);
+      return spatialRef;
+    },
+  });
+  const host = (await module.createHost({
+    ...(await moduleHostInput(directory, transport)),
+    clock: () => now,
+  })) as MinecraftAdapterHost;
+  try {
+    const lease = host.openLease({ portId: "port-stable-descents", scopeId: "scope-stable-descents" });
+    const initialized = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => transport.bots.length === 1, "stable descents bot");
+    const bot = transport.bots[0]!;
+    bot.emit("spawn");
+    await initialized;
+    assert.ok(spatialRef);
+    const { sourceEpoch, adapterWorldIdentity } = spatialRef.readDiagnostics();
+    const { environmentRevision } = await host.readEnvironmentIdentity();
+    // Record Day-1 spawn visit first so oldestVisitedPosition is (-200, 70, 0).
+    bot.entity.onGround = true;
+    bot.setPosition(-199.5, 70, 0.5);
+    host.subscribeObservations?.(() => {})?.();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Ingest base bed + crafting_table anchors into spatial memory.
+    await spatialRef.ingestSnapshot({
+      ...snapshotOf(
+        [
+          blockObservation({ x: 0, y: 70, z: 1 }, "white_bed"),
+          blockObservation({ x: 1, y: 70, z: 1 }, "crafting_table"),
+        ],
+        { sourceEpoch, worldIdentity: adapterWorldIdentity }
+      ),
+      environmentRevision,
+    });
+
+    // Seed each corridor component separately so they stay distinct components.
+    const recordPath = (positions: readonly { x: number; y: number; z: number }[], opId: string) => {
+      positions.forEach((position, idx) => {
+        now += 100;
+        spatialRef!.recordCorridorTransition({
+          dim: "overworld",
+          position,
+          observedAt: now,
+          operationId: `${opId}:${idx}`,
+        });
+      });
+    };
+    recordPath(spawnUphill, "spawn-uphill");
+    recordPath(baseShaftA, "base-shaft-a");
+    recordPath(baseWalkToB, "base-walk-b");
+    recordPath(baseShaftB, "base-shaft-b");
+    recordPath(disconnectedFrag, "disconnected-frag");
+
+    const readMemory = (pos: { x: number; y: number; z: number }) => {
+      bot.entity.onGround = false;
+      bot.setPosition(pos.x + 0.5, pos.y, pos.z + 0.5);
+      return host
+        .readRunObservations?.()
+        .find((obs) => obs.id === "minecraft:spatial_memory:overworld");
+    };
+
+    const atBase = readMemory({ x: 0, y: 70, z: 0 });
+    assert.ok(atBase, "spatial_memory emitted at base");
+    const descentsMatch = atBase.summary.match(/visited descents: (.+?)(?:, underground|, observed biomes| \(query )/);
+    assert.ok(descentsMatch, `expected visited descents in summary: ${atBase.summary}`);
+    const descentsText = descentsMatch[1]!;
+
+    // Degenerate 0-block uphill artifact (-200,70,0)->(-200,70,0) must never appear.
+    assert.doesNotMatch(descentsText, /\(-200,70,0\)->\(-200,70,0\)/, descentsText);
+    // Connected base shafts must appear before the closer disconnected fragment (4,48,2).
+    const idxA = descentsText.indexOf("->(0,51,-19)");
+    const idxB = descentsText.indexOf("(10,70,0)->(10,55,-15)");
+    const idxFrag = descentsText.indexOf("(4,48,2)->(4,35,15)");
+    assert.ok(idxA >= 0, `expected base shaft A in descents: ${descentsText}`);
+    assert.ok(idxB >= 0, `expected base shaft B in descents: ${descentsText}`);
+    assert.ok(idxFrag === -1 || (idxA < idxFrag && idxB < idxFrag), `connected base shafts must rank ahead of disconnected fragment: ${descentsText}`);
+
+    // Prompt-cache stability: moving away from base must not mutate minecraft:spatial_memory:overworld.
+    const farAway = readMemory({ x: -180, y: 70, z: 0 });
+    assert.equal(farAway?.summary, atBase.summary);
+
+    // Portal fallback & bed tie-breaking in readSummary().stableReference:
+    // Nether without any bed anchors deterministically to its nether_portal;
+    // adding a second bed with more supporting stations wins without depending on observedAt.
+    await spatialRef.ingestSnapshot({
+      ...snapshotOf(
+        [
+          blockObservation({ x: -13, y: 33, z: 18 }, "nether_portal"),
+          blockObservation({ x: -14, y: 33, z: 18 }, "nether_portal"),
+        ],
+        { dimension: "the_nether", sourceEpoch, worldIdentity: adapterWorldIdentity }
+      ),
+      environmentRevision,
+    });
+    assert.deepEqual(spatialRef.readSummary("the_nether").stableReference, { x: -14, y: 33, z: 18 });
+
+    await spatialRef.ingestSnapshot({
+      ...snapshotOf(
+        [
+          blockObservation({ x: 80, y: 70, z: 80 }, "red_bed"),
+          blockObservation({ x: 81, y: 70, z: 80 }, "crafting_table"),
+          blockObservation({ x: 82, y: 70, z: 80 }, "furnace"),
+          blockObservation({ x: 83, y: 70, z: 80 }, "brewing_stand"),
+        ],
+        { dimension: "overworld", sourceEpoch, worldIdentity: adapterWorldIdentity }
+      ),
+      environmentRevision,
+    });
+    assert.deepEqual(spatialRef.readSummary("overworld").stableReference, { x: 80, y: 70, z: 80 });
   } finally {
     await host.shutdown();
     await rm(directory, { recursive: true, force: true });
