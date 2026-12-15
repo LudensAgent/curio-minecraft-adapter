@@ -64,10 +64,12 @@ import {
   attachAnvilCostTracker,
   attachBrewingStandTracker,
   attachEnchantingTableTracker,
+  attachFurnaceTracker,
   buildAnvilNameItemPacket,
   buildEnchantItemPacket,
   formatEnchantingOptionsSummary,
   formatEnchantmentBracket,
+  type FurnacePropertyTracker,
 } from "./workstation-protocol.ts";
 import {
   CRAFTING_WINDOW_TYPES,
@@ -2873,7 +2875,11 @@ interface FurnaceTelemetry {
   readonly progress: number | null;
 }
 
-function readFurnaceTelemetry(window: unknown): FurnaceTelemetry {
+function readFurnaceTelemetry(
+  window: unknown,
+  tracker?: FurnacePropertyTracker
+): FurnaceTelemetry {
+  if (tracker !== undefined) return tracker.readTelemetry();
   if (!isRecord(window)) return { hasTelemetry: false, fuel: null, progress: null };
   // Real Mineflayer furnace windows expose both burn (`fuel`) and smelt (`progress`)
   // telemetry; requiring both ensures we can distinguish an active burn from an unlit station.
@@ -2944,18 +2950,27 @@ export async function executeFurnace(
     }
   }
   const bot = execution.bot;
-  const opened = await openContainer(
-    execution,
-    context,
-    { position: request.position, expectedBlock },
-    (type) => FURNACE_TYPES.has(type),
-    typeof bot.openFurnace === "function"
-      ? (block) => bot.openFurnace?.(block) ?? Promise.reject(new Error("openFurnace unavailable"))
-      : undefined
-  );
+  const furnaceTracker = attachFurnaceTracker(bot);
+  let opened: Awaited<ReturnType<typeof openContainer>>;
+  try {
+    opened = await openContainer(
+      execution,
+      context,
+      { position: request.position, expectedBlock },
+      (type) => FURNACE_TYPES.has(type),
+      typeof bot.openFurnace === "function"
+        ? (block) => bot.openFurnace?.(block) ?? Promise.reject(new Error("openFurnace unavailable"))
+        : undefined
+    );
+  } catch (error) {
+    furnaceTracker.dispose();
+    throw error;
+  }
   const transaction = opened.transaction;
   const initial = transaction.observe();
+  furnaceTracker.bindWindow(transaction.window, initial.windowId);
   if (initial.inventoryStart < 3) {
+    furnaceTracker.dispose();
     if (request.closeContainer !== false && transaction.cursor() === null) {
       await closeIfActive(execution, transaction.window).catch(() => false);
     }
@@ -3168,7 +3183,7 @@ export async function executeFurnace(
             const now = execution.now();
             const currentInput = transaction.itemAt(0);
             const currentFuel = transaction.itemAt(1);
-            const telemetry = readFurnaceTelemetry(transaction.window);
+            const telemetry = readFurnaceTelemetry(transaction.window, furnaceTracker);
             const inputCount = currentInput === undefined ? null : (currentInput?.count ?? 0);
             const outputProgressed =
               currentOutput !== undefined &&
@@ -3258,7 +3273,7 @@ export async function executeFurnace(
           const inputItem = transaction.itemAt(0);
           const fuelItem = transaction.itemAt(1);
           const outputItem = transaction.itemAt(2);
-          const telemetry = readFurnaceTelemetry(transaction.window);
+          const telemetry = readFurnaceTelemetry(transaction.window, furnaceTracker);
           const summaryState = formatFurnaceState(inputItem, fuelItem, outputItem, telemetry);
           const outputBlockerNote =
             outputItem !== undefined && outputItem !== null
@@ -3438,6 +3453,8 @@ export async function executeFurnace(
       }
       throw error;
     }
+  } finally {
+    furnaceTracker.dispose();
   }
   const synced = interrupted ? false : await transaction.sync().catch(() => false);
   const after = transaction.observe();

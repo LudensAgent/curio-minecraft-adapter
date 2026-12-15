@@ -550,3 +550,135 @@ export function attachBrewingStandTracker(
     },
   };
 }
+
+export interface FurnacePropertyTracker {
+  bindWindow(window: unknown, windowId: number): void;
+  readTelemetry(): {
+    readonly hasTelemetry: boolean;
+    readonly fuel: number | null;
+    readonly progress: number | null;
+  };
+  dispose(): void;
+}
+
+/**
+ * Tracks Java 1.20.1 furnace `craft_progress_bar` properties (0=fuelTicks,
+ * 1=totalFuelTicks, 2=progressTicks, 3=totalProgressTicks) starting BEFORE
+ * `openFurnace` resolves so initial totals sent alongside `open_window` are
+ * never lost to Mineflayer's post-open listener race.
+ */
+export function attachFurnaceTracker(
+  bot: MinecraftActionBotView
+): FurnacePropertyTracker {
+  let boundWindow: unknown = null;
+  let boundWindowId: number | null = null;
+  let fuelTicks: number | null = null;
+  let totalFuelTicks: number | null = null;
+  let progressTicks: number | null = null;
+  let totalProgressTicks: number | null = null;
+
+  interface BufferedFurnaceProps {
+    fuelTicks: number | null;
+    totalFuelTicks: number | null;
+    progressTicks: number | null;
+    totalProgressTicks: number | null;
+  }
+  const buffered = new Map<number, BufferedFurnaceProps>();
+
+  const applyProperty = (target: BufferedFurnaceProps, prop: number, val: number): void => {
+    if (prop === 0) target.fuelTicks = val;
+    else if (prop === 1) target.totalFuelTicks = val;
+    else if (prop === 2) target.progressTicks = val;
+    else if (prop === 3) target.totalProgressTicks = val;
+  };
+
+  const onProperty = (packet: unknown): void => {
+    if (!isRecord(packet)) return;
+    const windowId = finiteNumber(packet.windowId);
+    const prop = finiteNumber(packet.property);
+    const val = finiteNumber(packet.value);
+    if (
+      windowId === null ||
+      !Number.isInteger(windowId) ||
+      windowId <= 0 ||
+      prop === null ||
+      val === null ||
+      !Number.isInteger(prop) ||
+      !Number.isInteger(val) ||
+      prop < 0 ||
+      prop > 3 ||
+      val < 0
+    ) {
+      return;
+    }
+    if (boundWindowId === null) {
+      const entry = buffered.get(windowId) ?? {
+        fuelTicks: null,
+        totalFuelTicks: null,
+        progressTicks: null,
+        totalProgressTicks: null,
+      };
+      applyProperty(entry, prop, val);
+      buffered.set(windowId, entry);
+      return;
+    }
+    if (windowId !== boundWindowId) return;
+    if (prop === 0) fuelTicks = val;
+    else if (prop === 1) totalFuelTicks = val;
+    else if (prop === 2) progressTicks = val;
+    else if (prop === 3) totalProgressTicks = val;
+  };
+
+  const subscription = subscribeCraftProgressBar(bot, onProperty);
+
+  const readWindowRatio = (field: "fuel" | "progress"): number | null => {
+    if (!isRecord(boundWindow)) return null;
+    const raw = (boundWindow as Record<string, unknown>)[field];
+    return typeof raw === "number" && Number.isFinite(raw) ? raw : null;
+  };
+
+  const ratioOf = (current: number, total: number | null, fallbackTotal: number): number => {
+    if (current <= 0) return 0;
+    const denom = total !== null && total > 0 ? total : fallbackTotal;
+    return Math.min(1, current / denom);
+  };
+
+  return {
+    bindWindow(window: unknown, windowId: number): void {
+      boundWindow = window;
+      boundWindowId = windowId;
+      const prior = buffered.get(windowId);
+      if (prior !== undefined) {
+        if (prior.fuelTicks !== null) fuelTicks = prior.fuelTicks;
+        if (prior.totalFuelTicks !== null) totalFuelTicks = prior.totalFuelTicks;
+        if (prior.progressTicks !== null) progressTicks = prior.progressTicks;
+        if (prior.totalProgressTicks !== null) totalProgressTicks = prior.totalProgressTicks;
+      }
+      buffered.clear();
+    },
+
+    readTelemetry() {
+      const hasWindowFields =
+        isRecord(boundWindow) && "fuel" in boundWindow && "progress" in boundWindow;
+      const hasPacketTelemetry = fuelTicks !== null || progressTicks !== null;
+      const fuel =
+        fuelTicks !== null
+          ? ratioOf(fuelTicks, totalFuelTicks, 200)
+          : readWindowRatio("fuel");
+      const progress =
+        progressTicks !== null
+          ? ratioOf(progressTicks, totalProgressTicks, 200)
+          : readWindowRatio("progress");
+      return {
+        hasTelemetry: hasPacketTelemetry || hasWindowFields,
+        fuel,
+        progress,
+      };
+    },
+
+    dispose(): void {
+      buffered.clear();
+      subscription.dispose();
+    },
+  };
+}

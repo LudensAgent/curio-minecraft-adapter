@@ -4584,3 +4584,93 @@ test("equipment slot diagnostics and armor cursor-recovery hint surface exact sl
     assert.ok(clicked.summary.includes('item.equip({ item: "empty", destination: "torso" })'), clicked.summary);
   });
 });
+
+test("furnace wait_output tracks craft_progress_bar packets across openFurnace so missing totalFuel/totalProgress never triggers false furnace_not_smelting", async (t) => {
+  const cases = [
+    {
+      name: "buffers initial properties 0..3 sent before openFurnace resolves while window.fuel/progress stay 0",
+      sendTotalsOnOpen: true,
+      emitActiveTicks: true,
+      expectedStatus: "completed" as const,
+      expectedStopReason: null as string | null,
+    },
+    {
+      name: "keeps smelting active on positive raw fuel/progress ticks even when totalFuel/totalProgress are absent",
+      sendTotalsOnOpen: false,
+      emitActiveTicks: true,
+      expectedStatus: "completed" as const,
+      expectedStopReason: null as string | null,
+    },
+    {
+      name: "still fast-fails with furnace_not_smelting when craft_progress_bar reports 0 fuel and 0 progress",
+      sendTotalsOnOpen: true,
+      emitActiveTicks: false,
+      expectedStatus: "partial" as const,
+      expectedStopReason: "furnace_not_smelting" as string | null,
+    },
+  ];
+
+  for (const tc of cases) {
+    await t.test(tc.name, async (sub) => {
+      sub.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      const { adapter, bot } = await setup({ blocks: [block("furnace", FURNACE)] }, { now: () => Date.now() });
+      sub.after(() => adapter.shutdown());
+      const client = new EventEmitter();
+      (bot as unknown as { _client?: EventEmitter })._client = client;
+
+      let activeWin: Awaited<ReturnType<typeof bot.openFurnace>> | null = null;
+      const open = bot.openFurnace.bind(bot);
+      bot.openFurnace = async (target) => {
+        const win = await open(target);
+        activeWin = win;
+        win.slots[0] = item("raw_iron", 8, 0, 110);
+        win.slots[1] = item("coal", 1, 1, 263);
+        win.slots[2] = null;
+        // Simulate Mineflayer's missed-totals bug: window.fuel and window.progress are stuck at 0.
+        (win as unknown as { fuel: number | null; progress: number | null }).fuel = 0;
+        (win as unknown as { fuel: number | null; progress: number | null }).progress = 0;
+        if (tc.sendTotalsOnOpen) {
+          client.emit("craft_progress_bar", { windowId: win.id, property: 1, value: 1600 });
+          client.emit("craft_progress_bar", { windowId: win.id, property: 3, value: 200 });
+        }
+        client.emit("craft_progress_bar", { windowId: win.id, property: 0, value: tc.emitActiveTicks ? 1200 : 0 });
+        client.emit("craft_progress_bar", { windowId: win.id, property: 2, value: tc.emitActiveTicks ? 40 : 0 });
+        return win;
+      };
+
+      const action = adapter.actions.furnace({
+        position: FURNACE,
+        expectedBlock: "furnace",
+        steps: [{ kind: "wait_output", item: { name: "iron_ingot" }, count: 1, timeoutMs: 15_000 }],
+      });
+
+      await nextTurn();
+      // Advance past FURNACE_STALL_DETECT_MS (2500ms) while server emits raw tick progress.
+      for (let step = 1; step <= 4; step += 1) {
+        sub.mock.timers.tick(1_000);
+        await nextTurn();
+        if (activeWin !== null) {
+          client.emit("craft_progress_bar", {
+            windowId: activeWin.id,
+            property: 0,
+            value: tc.emitActiveTicks ? 1200 - step * 20 : 0,
+          });
+          client.emit("craft_progress_bar", {
+            windowId: activeWin.id,
+            property: 2,
+            value: tc.emitActiveTicks ? 40 + step * 30 : 0,
+          });
+        }
+      }
+      if (tc.emitActiveTicks && activeWin !== null) {
+        activeWin.slots[0] = item("raw_iron", 7, 0, 110);
+        activeWin.slots[2] = item("iron_ingot", 1, 2, 265);
+      }
+      sub.mock.timers.tick(200);
+      const outcome = await action;
+      assert.equal(outcome.status, tc.expectedStatus, outcome.summary);
+      assert.equal(outcome.stopReason, tc.expectedStopReason, outcome.summary);
+      assert.equal(client.listenerCount("craft_progress_bar"), 0, "must dispose craft_progress_bar listener");
+    });
+  }
+});
