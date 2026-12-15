@@ -695,7 +695,7 @@
     "contracts": [
       {
         "id": "ludens.minecraft.java.contract.anvil.operate.input",
-        "version": "2",
+        "version": "3",
         "path": "contracts/minecraft-java-1.20.1/anvil.input.contract.json"
       },
       {
@@ -815,7 +815,7 @@
       },
       {
         "id": "ludens.minecraft.java.contract.enchant.operate.input",
-        "version": "2",
+        "version": "3",
         "path": "contracts/minecraft-java-1.20.1/enchant.input.contract.json"
       },
       {
@@ -945,7 +945,7 @@
       },
       {
         "id": "ludens.minecraft.java.contract.item.repair.input",
-        "version": "1",
+        "version": "2",
         "path": "contracts/minecraft-java-1.20.1/repair.input.contract.json"
       },
       {
@@ -1259,7 +1259,7 @@
         {
           "path": "skills/base/anvil.skill.json",
           "skillId": "anvil.operate",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/anvil",
           "implementationId": "minecraft.base.anvil",
           "implementationVersion": "1.0.0"
@@ -1355,7 +1355,7 @@
         {
           "path": "skills/base/enchant.skill.json",
           "skillId": "enchant.operate",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/enchant",
           "implementationId": "minecraft.base.enchant",
           "implementationVersion": "1.0.0"
@@ -1459,7 +1459,7 @@
         {
           "path": "skills/base/repair.skill.json",
           "skillId": "item.repair",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/repair_items",
           "implementationId": "minecraft.base.repair_items",
           "implementationVersion": "1.0.0"
@@ -1731,8 +1731,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/anvil.input.contract.json",
-        "sha256": "sha256:bb7648274dc7031a362c72f50b88623f15bd0d5c9a16ded57fc3b354143832bb",
-        "bytes": 3847
+        "sha256": "sha256:4e9b1df96e826a2ff0e585b9e21d19ae2a43e9f4cc66e454fc78367a403f5602",
+        "bytes": 4270
       },
       {
         "path": "contracts/minecraft-java-1.20.1/anvil.output.contract.json",
@@ -1851,8 +1851,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/enchant.input.contract.json",
-        "sha256": "sha256:a22e1700fc9f2176b6e114b2f89439e312824a5b52aca800355ca3e423c5e593",
-        "bytes": 2794
+        "sha256": "sha256:6d66eeaa374da3734eb41cca4e1f12b0da85cb521c4dcdf877f38486a6d8957c",
+        "bytes": 3193
       },
       {
         "path": "contracts/minecraft-java-1.20.1/enchant.output.contract.json",
@@ -2116,8 +2116,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/repair.input.contract.json",
-        "sha256": "sha256:4944e51f3ccdc7ce70bcf46c76532ad4b9b9ea1e080e285f6128b54d27320a7b",
-        "bytes": 2182
+        "sha256": "sha256:a2ee9adb70f2721850fdcbf15bc0f4fea9b0a04a47512bc4b77d43874a0e8bfa",
+        "bytes": 2283
       },
       {
         "path": "contracts/minecraft-java-1.20.1/repair.output.contract.json",
@@ -2511,8 +2511,8 @@
       },
       {
         "path": "skills/base/anvil.skill.json",
-        "sha256": "sha256:eda1fd28ee2e31ec9764a5a2a6856fb7031c72fd04906e52e6434f1bf488a850",
-        "bytes": 1007
+        "sha256": "sha256:bd53e7dd6bcdc4cfda61829c8108657c38d5d54b3ca2c8c32914555724eb5280",
+        "bytes": 1093
       },
       {
         "path": "skills/base/approach.skill.json",
@@ -2571,8 +2571,8 @@
       },
       {
         "path": "skills/base/enchant.skill.json",
-        "sha256": "sha256:edfccfd9b9bd6b1b808152759dfd9ca88f43c6860b9c0eb791f9600df722e0a6",
-        "bytes": 1018
+        "sha256": "sha256:36ca5929f88ba8bc6bd03aeb829213c1839c56bc118c93b86f98183ff86b8b62",
+        "bytes": 1121
       },
       {
         "path": "skills/base/engage-entity.skill.json",
@@ -2701,8 +2701,8 @@
       },
       {
         "path": "skills/base/repair.skill.json",
-        "sha256": "sha256:a78891408fe9b036724511d8c090b7c79a9835d5852e5176b35257d52367f855",
-        "bytes": 1192
+        "sha256": "sha256:064629a66f7f3cb5ffed01954ee45d01ef02ad29b1ebb3adb040bada6bc645bd",
+        "bytes": 1109
       },
       {
         "path": "skills/base/respawn.skill.json",

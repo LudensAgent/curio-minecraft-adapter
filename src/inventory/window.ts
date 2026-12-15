@@ -668,6 +668,113 @@ export function resolveWindowIndex(
   return index >= openStart && index < openEnd ? index : null;
 }
 
+export const PLAYER_EQUIPMENT_DESTINATIONS: Readonly<
+  Record<number, "head" | "torso" | "legs" | "feet" | "off-hand">
+> = Object.freeze({
+  5: "head",
+  6: "torso",
+  7: "legs",
+  8: "feet",
+  45: "off-hand",
+});
+
+export function isEquipmentPlayerSlot(ref: MinecraftWindowSlotRef): boolean {
+  return ref.namespace === "player" && Object.hasOwn(PLAYER_EQUIPMENT_DESTINATIONS, ref.slot);
+}
+
+/**
+ * Returns the vanilla Java 1.20.1 player armor slot index (5..8) that accepts
+ * `itemName`, or `null` when the item is not wearable in an armor slot.
+ */
+export function armorSlotIndexForItem(itemName: string): 5 | 6 | 7 | 8 | null {
+  if (
+    itemName.endsWith("_helmet") ||
+    itemName === "turtle_helmet" ||
+    itemName === "carved_pumpkin" ||
+    itemName.endsWith("_skull") ||
+    itemName.endsWith("_head")
+  ) {
+    return 5;
+  }
+  if (itemName.endsWith("_chestplate") || itemName === "elytra") {
+    return 6;
+  }
+  if (itemName.endsWith("_leggings")) {
+    return 7;
+  }
+  if (itemName.endsWith("_boots")) {
+    return 8;
+  }
+  return null;
+}
+
+/**
+ * Reads empty player storage/hotbar slots (9..44) from `bot.inventory.slots`.
+ * Returns `null` when the player inventory slots array cannot be read.
+ */
+export function findEmptyPlayerStorageSlots(
+  bot: MinecraftActionBotView,
+  limit = 3,
+  exclude?: ReadonlySet<number>
+): number[] | null {
+  const slots = windowSlots(bot.inventory);
+  if (slots === null) return null;
+  const maxSlot = Math.min(44, slots.length - 1);
+  const empty: number[] = [];
+  for (let slot = 9; slot <= maxSlot; slot += 1) {
+    if (exclude?.has(slot)) continue;
+    if (slots[slot] === null) {
+      empty.push(slot);
+      if (empty.length >= limit) break;
+    }
+  }
+  return empty;
+}
+
+/**
+ * Produces an actionable factual diagnostic when a caller slot reference is
+ * unaddressable in the active or target container/workstation window.
+ */
+export function describeUnaddressablePlayerSlot(
+  bot: MinecraftActionBotView,
+  ref: MinecraftWindowSlotRef,
+  label: string,
+  mode: "source" | "destination",
+  windowLabel = "a container window"
+): string {
+  if (ref.namespace !== "player") {
+    return `${label} (${ref.namespace}:${ref.slot}) is not addressable in this window`;
+  }
+  const dest = PLAYER_EQUIPMENT_DESTINATIONS[ref.slot];
+  if (dest !== undefined) {
+    const playerSlots = windowSlots(bot.inventory);
+    const held = playerSlots !== null && ref.slot < playerSlots.length
+      ? observedItemOf(playerSlots[ref.slot])
+      : undefined;
+    const heldNote = held !== undefined && held !== null ? `, holds ${held.name}` : "";
+    const emptySlots = findEmptyPlayerStorageSlots(bot, 3);
+    const emptyNote =
+      emptySlots === null
+        ? ""
+        : emptySlots.length > 0
+          ? `; empty slots: ${emptySlots.join(", ")}`
+          : "; inventory slots 9..44 are full (free a slot first)";
+    if (mode === "source") {
+      const targetSlot = emptySlots !== null && emptySlots.length > 0 ? emptySlots[0]! : 9;
+      const moveHint =
+        emptySlots !== null && emptySlots.length === 0
+          ? `free a slot in 9..44 first, then unequip via item.equip({ item: "empty", destination: "${dest}" }) or item.transfer to slots 9..44`
+          : `unequip it first via item.equip({ item: "empty", destination: "${dest}" }) or item.transfer({ source: { namespace: "player", slot: ${ref.slot} }, destination: { namespace: "player", slot: ${targetSlot} }, count: 1 })${emptyNote}, then retry with that slot`;
+      return `${label} player slot ${ref.slot} (equipped ${dest}${heldNote}) is not addressable while ${windowLabel} is open (only player slots 9..44 are exposed); ${moveHint}`;
+    }
+    return `${label} player slot ${ref.slot} (equipped ${dest}${heldNote}) is not addressable while ${windowLabel} is open; use inventory slots 9..44${emptyNote}`;
+  }
+  if (ref.slot >= 0 && ref.slot <= 4) {
+    return `${label} player slot ${ref.slot} (2x2 crafting grid) is not addressable while ${windowLabel} is open; use inventory slots 9..44`;
+  }
+  return `${label} player slot ${ref.slot} is not addressable in this window; use inventory slots 9..44`;
+}
+
 export function cursorOccupiedMessage(bot: MinecraftActionBotView, cursor: unknown, when: string): string {
   const held = isRecord(cursor) ? cursor : null;
   const name = typeof held?.name === "string" && held.name.length > 0 ? held.name : "items";
@@ -679,6 +786,16 @@ export function cursorOccupiedMessage(bot: MinecraftActionBotView, cursor: unkno
     const index = resolveWindowIndex(bot, window, { namespace: "player", slot });
     if (index !== null && slots?.[index] === null) {
       return `${fact}. Clear the cursor via window.click({ slot: { namespace: "player", slot: ${slot} }, button: 0, mode: 0 })`;
+    }
+  }
+  if (bot.currentWindow === null || bot.currentWindow === undefined) {
+    const armorSlot = armorSlotIndexForItem(name);
+    if (armorSlot !== null) {
+      const armorIdx = resolveWindowIndex(bot, window, { namespace: "player", slot: armorSlot });
+      if (armorIdx !== null && slots?.[armorIdx] === null) {
+        const dest = PLAYER_EQUIPMENT_DESTINATIONS[armorSlot];
+        return `${fact}. There are no empty player slots (9..44) visible, but the matching ${dest} armor slot (player:${armorSlot}) is empty; clear the cursor via window.click({ slot: { namespace: "player", slot: ${armorSlot} }, button: 0, mode: 0 })`;
+      }
     }
   }
   return `${fact}. There are no empty player slots (9..44) visible. A window.click with button 0, mode 0 can merge into a matching partial stack up to its remaining capacity, or place the items in an empty writable slot in the current window if available.`;
@@ -947,15 +1064,11 @@ export function stationMismatchHint(bot: MinecraftActionBotView, target: Minecra
     : `; nearest observed ${target.expectedBlock} within 6m is at (${near.x},${near.y},${near.z}) (${near.eyeDistance.toFixed(2)}m from eye)`;
 }
 
-export async function openContainer(
-  execution: MinecraftActionExecution,
-  context: MinecraftWindowContext,
+export function validateContainerOpenPreflight(
+  bot: MinecraftActionBotView,
   target: MinecraftContainerTarget,
-  acceptsType: (type: string) => boolean,
-  opener?: (block: unknown) => Promise<unknown>,
-  maxClicks?: number
-): Promise<OpenContainerResult> {
-  const bot = execution.bot;
+  opener?: (block: unknown) => Promise<unknown>
+): { readonly block: unknown; readonly name: string; readonly open: (block: unknown) => Promise<unknown> } {
   const open = opener ?? bot.openBlock?.bind(bot);
   if (typeof open !== "function") {
     throw new MinecraftActionRejection(
@@ -1003,6 +1116,19 @@ export async function openContainer(
       formatContainerBlockedMessage(name, target.position, blocker)
     );
   }
+  return { block: read.block, name, open };
+}
+
+export async function openContainer(
+  execution: MinecraftActionExecution,
+  context: MinecraftWindowContext,
+  target: MinecraftContainerTarget,
+  acceptsType: (type: string) => boolean,
+  opener?: (block: unknown) => Promise<unknown>,
+  maxClicks?: number
+): Promise<OpenContainerResult> {
+  const bot = execution.bot;
+  const { block: targetBlock, name, open } = validateContainerOpenPreflight(bot, target, opener);
 
   // If a prior container window is still open and the cursor is empty, close it
   // cleanly before opening the caller's requested container so stale windows
@@ -1018,7 +1144,7 @@ export async function openContainer(
   }
 
   try {
-    await wrapperWithSignal(execution, () => open(read.block), "open_window");
+    await wrapperWithSignal(execution, () => open(targetBlock), "open_window");
   } catch (error) {
     if (error instanceof MinecraftActionInterruption || error instanceof MinecraftActionRejection) throw error;
 
@@ -1074,7 +1200,7 @@ export async function openContainer(
   const transaction = requireWindowTransaction(execution, context, maxClicks);
   const partnerPosition =
     transaction.initial.inventoryStart === DOUBLE_CHEST_SLOT_COUNT
-      ? findDoubleChestPartnerPosition(bot, target.position, read.block, name)
+      ? findDoubleChestPartnerPosition(bot, target.position, targetBlock, name)
       : undefined;
   const binding: OpenContainerBinding = Object.freeze({
     target: Object.freeze({ position: target.position, expectedBlock: name }),

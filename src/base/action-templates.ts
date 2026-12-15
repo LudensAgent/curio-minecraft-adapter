@@ -2244,10 +2244,10 @@ export function createActionTemplates(
         "enchanted items require explicit allowStripEnchantments=true",
       ],
       inputConstraints: {
-        item: "exact damageable Minecraft item name (e.g. stone_pickaxe, iron_pickaxe)",
-        firstSlot: '{ namespace: "player", slot: 9–45 }',
-        secondSlot: '{ namespace: "player", slot: 9–45 } (distinct from firstSlot)',
-        destination: 'optional { namespace: "player", slot: 9–44 }',
+        item: "exact damageable Minecraft item name (e.g. stone_pickaxe, iron_chestplate)",
+        firstSlot: '{ namespace: "player", slot: 5–45 } (5–8 armor, 9–44 inventory/hotbar, 45 off-hand)',
+        secondSlot: '{ namespace: "player", slot: 5–45 } (distinct from firstSlot)',
+        destination: 'optional { namespace: "player", slot: 5–45 } (armor 5–8 must match item)',
         allowStripEnchantments: "optional boolean (default false)",
         timeoutMs: TIMEOUT(15_000),
       },
@@ -2269,25 +2269,25 @@ export function createActionTemplates(
           ],
           ["item", "firstSlot", "secondSlot"]
         );
-        const readPlayerSlot = (value: unknown, field: string, maxSlot: number) => {
+        const readPlayerSlot = (value: unknown, field: string, minSlot: number, maxSlot: number) => {
           const slotRef = readSlotRef(value, field);
           if (slotRef.namespace !== "player") {
             inputFail(`${field}.namespace`, 'must be "player"');
           }
-          if (slotRef.slot < 9 || slotRef.slot > maxSlot) {
-            inputFail(`${field}.slot`, `must be an integer between 9 and ${maxSlot}`);
+          if (slotRef.slot < minSlot || slotRef.slot > maxSlot) {
+            inputFail(`${field}.slot`, `must be an integer between ${minSlot} and ${maxSlot}`);
           }
           return slotRef;
         };
-        const firstSlot = readPlayerSlot(raw.firstSlot, "inputs.firstSlot", 45);
-        const secondSlot = readPlayerSlot(raw.secondSlot, "inputs.secondSlot", 45);
+        const firstSlot = readPlayerSlot(raw.firstSlot, "inputs.firstSlot", 5, 45);
+        const secondSlot = readPlayerSlot(raw.secondSlot, "inputs.secondSlot", 5, 45);
         if (firstSlot.slot === secondSlot.slot) {
           inputFail("inputs.secondSlot", "must differ from firstSlot");
         }
         const destination =
           raw.destination === undefined
             ? undefined
-            : readPlayerSlot(raw.destination, "inputs.destination", 44);
+            : readPlayerSlot(raw.destination, "inputs.destination", 5, 45);
         const allowStripEnchantments = readOptionalBoolean(
           raw.allowStripEnchantments,
           "inputs.allowStripEnchantments"
@@ -2466,14 +2466,15 @@ export function createActionTemplates(
       preconditions: [
         "the exact anvil block matches expectedBlock and is in reach",
         "the authorized XP level bound is respected",
+        "explicit worn armor (5–8) or off-hand (45) inputs require 1 free slot in 9–44 for temporary unequip/re-equip staging; if interrupted, the item's observed slot is reported",
       ],
       inputConstraints: {
         position: "integer x/y/z",
         expectedBlock: "anvil | chipped_anvil | damaged_anvil",
-        input: "{namespace, slot}",
-        second: "{namespace, slot}",
+        input: "{namespace, slot} (player 9–44, or equipped 5–8/45 auto-staged via 1 free slot)",
+        second: "{namespace, slot} (player 9–44, or equipped 5–8/45 auto-staged via 1 free slot)",
         rename: "string",
-        destination: "{namespace, slot} (optional when previewOnly=true)",
+        destination: "{namespace, slot} (player 9–44, matching armor 5–8, or 45; optional when previewOnly=true)",
         expectedResult: "observed item constraint",
         maxXpLevels: "0–100",
         previewOnly: "optional boolean (inspect output and XP cost without spending)",
@@ -2511,15 +2512,16 @@ export function createActionTemplates(
       noun: "enchanting operation",
       preconditions: [
         "the exact enchanting table matches expectedBlock and is in reach",
-        "either previewOnly=true or option (0–2), lapis, destination, and maxXpLevels are supplied",
+        "either previewOnly=true or option (0–2), lapis (player 9–44), destination, and maxXpLevels are supplied",
+        "an explicit worn armor (5–8) or off-hand (45) item requires 1 free slot in 9–44 for temporary unequip/re-equip staging; if interrupted, the item's observed slot is reported",
       ],
       inputConstraints: {
         position: "integer x/y/z",
         expectedBlock: "enchanting_table",
-        item: "{namespace, slot}",
-        lapis: "{namespace, slot} (optional when previewOnly=true)",
+        item: "{namespace, slot} (player 9–44, or equipped 5–8/45 auto-staged via 1 free slot)",
+        lapis: "{namespace, slot} (player 9–44; optional when previewOnly=true)",
         option: "0–2 (optional when previewOnly=true)",
-        destination: "{namespace, slot} (optional when previewOnly=true)",
+        destination: "{namespace, slot} (player 9–44, matching armor 5–8, or 45; optional when previewOnly=true)",
         expectedEnchantment: "enchantment id",
         maxXpLevels: "0–100",
         previewOnly: "optional boolean (inspect 3 table options without spending)",

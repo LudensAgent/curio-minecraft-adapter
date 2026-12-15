@@ -3,16 +3,16 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "enchant.operate",
-    "version": "1.0.1",
+    "version": "1.0.2",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Preview the 3 table options (previewOnly=true) or apply option 0-2 at the exact enchanting table, bounded by maxXpLevels.",
+    "description": "Preview the 3 table options (previewOnly=true) or apply option 0-2 at the enchanting table, bounded by maxXpLevels. Supports player 9..44 or equipped armor 5..8 / off-hand 45 (briefly staged via 1 free slot and re-equipped).",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.enchant.operate.input",
-      "version": "2"
+      "version": "3"
     },
     "outputContract": {
       "id": "ludens.minecraft.java.contract.enchant.operate.output",

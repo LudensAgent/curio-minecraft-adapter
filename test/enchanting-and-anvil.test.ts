@@ -776,3 +776,442 @@ test("snapshot and inventory.find_item surface player XP level and exact enchant
   assert.ok(found.summary.includes("enchanted_book[mending 1] s20"), found.summary);
   assert.ok(found.summary.includes("enchanted_book[fortune 3] w4"), found.summary);
 });
+
+test("enchant.operate and anvil.operate pre-reject invalid/blocked equipment & non-container slots with zero side effects and clarify empty window slots", async (t) => {
+  const fullStorage = (): FakeItem[] =>
+    Array.from({ length: 36 }, (_, idx) => item("cobblestone", 64, 9 + idx, 4));
+
+  for (const tc of [
+    {
+      label: "enchant.operate rejects 2x2 crafting grid item slot player:1 before opening table",
+      items: [item("iron_chestplate", 1, 6, 307), item("lapis_lazuli", 10, 37, 351)],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.enchant({
+          position: ENCHANT_POS,
+          expectedBlock: "enchanting_table",
+          item: { namespace: "player", slot: 1 },
+          previewOnly: true,
+        }),
+      expectedReason: "slot_unavailable",
+      expectedMatch: /player slot 1 \(2x2 crafting grid\).*slots 9\.\.44/,
+    },
+    {
+      label: "enchant.operate rejects offhand lapis slot player:45 before opening table",
+      items: [
+        item("diamond_pickaxe", 1, 36, 777),
+        item("lapis_lazuli", 10, 45, 351),
+      ],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.enchant({
+          position: ENCHANT_POS,
+          expectedBlock: "enchanting_table",
+          item: { namespace: "player", slot: 36 },
+          lapis: { namespace: "player", slot: 45 },
+          destination: { namespace: "player", slot: 36 },
+          option: 0,
+        }),
+      expectedReason: "slot_unavailable",
+      expectedMatch: /player slot 45 \(equipped off-hand, holds lapis_lazuli\).*slots 9\.\.44/,
+    },
+    {
+      label: "enchant.operate rejects incompatible armor destination slot player:5 for pickaxe before opening table",
+      items: [item("diamond_pickaxe", 1, 36, 777), item("lapis_lazuli", 10, 37, 351)],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.enchant({
+          position: ENCHANT_POS,
+          expectedBlock: "enchanting_table",
+          item: { namespace: "player", slot: 36 },
+          lapis: { namespace: "player", slot: 37 },
+          destination: { namespace: "player", slot: 5 },
+          option: 0,
+        }),
+      expectedReason: "destination_slot_unavailable",
+      expectedMatch: /player slot 5 \(equipped head\).*diamond_pickaxe cannot be equipped in head/,
+    },
+    {
+      label: "enchant.operate rejects worn armor player:6 when 9..44 storage is full without unequipping",
+      items: [item("iron_chestplate", 1, 6, 307), ...fullStorage()],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.enchant({
+          position: ENCHANT_POS,
+          expectedBlock: "enchanting_table",
+          item: { namespace: "player", slot: 6 },
+          previewOnly: true,
+        }),
+      expectedReason: "inventory_full",
+      expectedMatch: /cannot temporarily unequip iron_chestplate from torso \(player:6\).*no empty slot/,
+    },
+    {
+      label: "enchant.operate rejects already-enchanted worn armor player:6 before unequipping",
+      items: [
+        item("iron_chestplate", 1, 6, 307, { enchants: [{ name: "protection", lvl: 1 }] }),
+        item("lapis_lazuli", 10, 37, 351),
+      ],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.enchant({
+          position: ENCHANT_POS,
+          expectedBlock: "enchanting_table",
+          item: { namespace: "player", slot: 6 },
+          previewOnly: true,
+        }),
+      expectedReason: "item_already_enchanted",
+      expectedMatch: /iron_chestplate already has enchantments/,
+    },
+    {
+      label: "enchant.operate rejects insufficient lapis before unequipping worn armor player:6",
+      items: [item("iron_chestplate", 1, 6, 307), item("lapis_lazuli", 1, 37, 351)],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.enchant({
+          position: ENCHANT_POS,
+          expectedBlock: "enchanting_table",
+          item: { namespace: "player", slot: 6 },
+          lapis: { namespace: "player", slot: 37 },
+          destination: { namespace: "player", slot: 6 },
+          option: 2,
+        }),
+      expectedReason: "insufficient_lapis",
+      expectedMatch: /needs 3 lapis_lazuli/,
+    },
+    {
+      label: "anvil.operate rejects empty offhand second slot player:45 before opening anvil",
+      items: [item("diamond_pickaxe", 1, 36, 777)],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.anvil({
+          position: ANVIL_POS,
+          expectedBlock: "anvil",
+          input: { namespace: "player", slot: 36 },
+          second: { namespace: "player", slot: 45 },
+          destination: { namespace: "player", slot: 36 },
+        }),
+      expectedReason: "second_slot_empty",
+      expectedMatch: /equipped off-hand player:45.*is empty/,
+    },
+    {
+      label: "anvil.operate rejects incompatible armor destination slot player:8 for pickaxe before opening anvil",
+      items: [item("diamond_pickaxe", 1, 36, 777)],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.anvil({
+          position: ANVIL_POS,
+          expectedBlock: "anvil",
+          input: { namespace: "player", slot: 36 },
+          rename: "Pick",
+          destination: { namespace: "player", slot: 8 },
+        }),
+      expectedReason: "destination_slot_unavailable",
+      expectedMatch: /player slot 8 \(equipped feet\).*diamond_pickaxe cannot be equipped in feet/,
+    },
+    {
+      label: "anvil.operate rejects occupied destination player:21 before unequipping worn armor player:6",
+      items: [item("iron_chestplate", 1, 6, 307), item("cobblestone", 32, 21, 4)],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.anvil({
+          position: ANVIL_POS,
+          expectedBlock: "anvil",
+          input: { namespace: "player", slot: 6 },
+          rename: "Aegis",
+          destination: { namespace: "player", slot: 21 },
+        }),
+      expectedReason: "destination_mismatch",
+      expectedMatch: /holds cobblestone x32/,
+    },
+    {
+      label: "anvil.operate rejects stacked offhand second used as destination before unequipping",
+      items: [item("iron_chestplate", 1, 36, 307), item("iron_ingot", 4, 45, 265)],
+      run: (adapter: Awaited<ReturnType<typeof setupWorkstation>>["adapter"]) =>
+        adapter.actions.anvil({
+          position: ANVIL_POS,
+          expectedBlock: "anvil",
+          input: { namespace: "player", slot: 36 },
+          second: { namespace: "player", slot: 45 },
+          destination: { namespace: "player", slot: 45 },
+        }),
+      expectedReason: "destination_mismatch",
+      expectedMatch: /player:45 holds iron_ingot x4/,
+    },
+  ]) {
+    await t.test(tc.label, async (sub) => {
+      const { adapter, bot, cleanup } = await setupWorkstation({
+        items: tc.items,
+        blocks: [block("enchanting_table", ENCHANT_POS), block("anvil", ANVIL_POS)],
+        xpLevel: 30,
+      });
+      sub.after(cleanup);
+
+      let opened = false;
+      const origEnchant = bot.openEnchantmentTable.bind(bot);
+      const origAnvil = bot.openAnvil.bind(bot);
+      bot.openEnchantmentTable = async (b) => {
+        opened = true;
+        return origEnchant(b);
+      };
+      bot.openAnvil = async (b) => {
+        opened = true;
+        return origAnvil(b);
+      };
+
+      const result = await tc.run(adapter);
+      assert.equal(result.status, "rejected", `${tc.label}: got ${result.status} (${result.summary})`);
+      assert.equal(result.stopReason, tc.expectedReason, tc.label);
+      assert.match(result.summary, tc.expectedMatch, tc.label);
+      assert.equal(opened, false, `${tc.label}: container window must not be opened`);
+      assert.equal(
+        bot.calls.some((call) => call.method === "clickWindow"),
+        false,
+        `${tc.label}: must not click window before preflight passes`
+      );
+      assert.equal(bot.currentWindow, null, `${tc.label}: no lingering open window`);
+    });
+  }
+
+  await t.test("enchant.operate and anvil.operate clarify empty window:* input slots to pass player:9..44 or equipped slots", async (sub) => {
+    const { adapter, cleanup } = await setupWorkstation({
+      items: [item("iron_chestplate", 1, 36, 307), item("lapis_lazuli", 10, 37, 351)],
+      blocks: [block("enchanting_table", ENCHANT_POS), block("anvil", ANVIL_POS)],
+      xpLevel: 30,
+    });
+    sub.after(cleanup);
+
+    const enchantRes = await adapter.actions.enchant({
+      position: ENCHANT_POS,
+      expectedBlock: "enchanting_table",
+      item: { namespace: "window", slot: 0 },
+      previewOnly: true,
+    });
+    assert.equal(enchantRes.status, "failed");
+    assert.equal(enchantRes.stopReason, "item_slot_empty");
+    assert.match(enchantRes.summary, /window:0.*player:9\.\.44/);
+
+    const anvilRes = await adapter.actions.anvil({
+      position: ANVIL_POS,
+      expectedBlock: "anvil",
+      input: { namespace: "window", slot: 0 },
+      rename: "Chest",
+      previewOnly: true,
+    });
+    assert.equal(anvilRes.status, "failed");
+    assert.equal(anvilRes.stopReason, "input_slot_empty");
+    assert.match(anvilRes.summary, /window:0.*player:9\.\.44/);
+  });
+});
+
+test("enchant.operate and anvil.operate stage worn armor and off-hand slots via empty 9..44 storage and re-equip or report failure honestly", async (t) => {
+  await t.test("enchant.operate previews worn iron_chestplate (player:6) and re-equips it", async (sub) => {
+    const { adapter, bot, cleanup } = await setupWorkstation({
+      items: [item("iron_chestplate", 1, 6, 307)],
+      blocks: [block("enchanting_table", ENCHANT_POS)],
+      xpLevel: 20,
+    });
+    sub.after(cleanup);
+
+    const result = await adapter.actions.enchant({
+      position: ENCHANT_POS,
+      expectedBlock: "enchanting_table",
+      item: { namespace: "player", slot: 6 },
+      previewOnly: true,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.currentWindow, null);
+    assert.equal(bot.inventory.slots[6]?.name, "iron_chestplate");
+    assert.equal(bot.inventory.slots[9], null);
+    assert.match(result.summary, /re-equipped torso/);
+  });
+
+  await t.test("enchant.operate enchants worn iron_chestplate (player:6) and re-equips when destination is player:6", async (sub) => {
+    const { adapter, bot, cleanup } = await setupWorkstation({
+      items: [item("iron_chestplate", 1, 6, 307), item("lapis_lazuli", 5, 37, 351)],
+      blocks: [block("enchanting_table", ENCHANT_POS)],
+      xpLevel: 30,
+    });
+    sub.after(cleanup);
+
+    const result = await adapter.actions.enchant({
+      position: ENCHANT_POS,
+      expectedBlock: "enchanting_table",
+      item: { namespace: "player", slot: 6 },
+      lapis: { namespace: "player", slot: 37 },
+      destination: { namespace: "player", slot: 6 },
+      option: 0,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.currentWindow, null);
+    assert.equal(bot.inventory.slots[6]?.name, "iron_chestplate");
+    assert.ok((bot.inventory.slots[6]?.enchants?.length ?? 0) > 0, "re-equipped chestplate must carry enchantment");
+    assert.equal(bot.inventory.slots[9], null);
+    assert.match(result.summary, /re-equipped torso/);
+  });
+
+  await t.test("enchant.operate leaves enchanted worn chestplate in player:21 when destination is player:21", async (sub) => {
+    const { adapter, bot, cleanup } = await setupWorkstation({
+      items: [item("iron_chestplate", 1, 6, 307), item("lapis_lazuli", 5, 37, 351)],
+      blocks: [block("enchanting_table", ENCHANT_POS)],
+      xpLevel: 30,
+    });
+    sub.after(cleanup);
+
+    const result = await adapter.actions.enchant({
+      position: ENCHANT_POS,
+      expectedBlock: "enchanting_table",
+      item: { namespace: "player", slot: 6 },
+      lapis: { namespace: "player", slot: 37 },
+      destination: { namespace: "player", slot: 21 },
+      option: 0,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.inventory.slots[6], null, "must honor player:21 destination without re-equipping player:6");
+    assert.equal(bot.inventory.slots[21]?.name, "iron_chestplate");
+    assert.ok((bot.inventory.slots[21]?.enchants?.length ?? 0) > 0);
+    assert.doesNotMatch(result.summary, /re-equipped/);
+  });
+
+  await t.test("enchant.operate enchants 1 book from stacked off-hand (player:45) into player:21 and restores remaining books to player:45", async (sub) => {
+    const { adapter, bot, cleanup } = await setupWorkstation({
+      items: [item("book", 4, 45, 340), item("lapis_lazuli", 5, 37, 351)],
+      blocks: [block("enchanting_table", ENCHANT_POS)],
+      xpLevel: 20,
+    });
+    sub.after(cleanup);
+
+    const result = await adapter.actions.enchant({
+      position: ENCHANT_POS,
+      expectedBlock: "enchanting_table",
+      item: { namespace: "player", slot: 45 },
+      lapis: { namespace: "player", slot: 37 },
+      destination: { namespace: "player", slot: 21 },
+      option: 0,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.inventory.slots[21]?.name, "enchanted_book");
+    assert.equal(bot.inventory.slots[21]?.count, 1);
+    assert.equal(bot.inventory.slots[45]?.name, "book");
+    assert.equal(bot.inventory.slots[45]?.count, 3);
+    assert.match(result.summary, /re-equipped off-hand/);
+  });
+
+  await t.test("enchant.operate enchants carried iron_chestplate (player:36) and equips it into empty player:6", async (sub) => {
+    const { adapter, bot, cleanup } = await setupWorkstation({
+      items: [item("iron_chestplate", 1, 36, 307), item("lapis_lazuli", 5, 37, 351)],
+      blocks: [block("enchanting_table", ENCHANT_POS)],
+      xpLevel: 30,
+    });
+    sub.after(cleanup);
+
+    const result = await adapter.actions.enchant({
+      position: ENCHANT_POS,
+      expectedBlock: "enchanting_table",
+      item: { namespace: "player", slot: 36 },
+      lapis: { namespace: "player", slot: 37 },
+      destination: { namespace: "player", slot: 6 },
+      option: 0,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(bot.inventory.slots[36], null);
+    assert.equal(bot.inventory.slots[6]?.name, "iron_chestplate");
+    assert.ok((bot.inventory.slots[6]?.enchants?.length ?? 0) > 0);
+    assert.match(result.summary, /re-equipped torso/);
+  });
+
+  await t.test("anvil.operate renames worn iron_chestplate (player:6) with off-hand second (player:45) and restores/re-equips", async (sub) => {
+    const { adapter, bot, cleanup } = await setupWorkstation({
+      items: [
+        item("iron_chestplate", 1, 6, 307, { durabilityUsed: 100, maxDurability: 240 }),
+        item("iron_ingot", 3, 45, 265),
+      ],
+      blocks: [block("anvil", ANVIL_POS)],
+      xpLevel: 20,
+    });
+    sub.after(cleanup);
+
+    // Preview only first: restores both player:6 and player:45 without spending XP.
+    const preview = await adapter.actions.anvil({
+      position: ANVIL_POS,
+      expectedBlock: "anvil",
+      input: { namespace: "player", slot: 6 },
+      second: { namespace: "player", slot: 45 },
+      rename: "Aegis",
+      previewOnly: true,
+    });
+    assert.equal(preview.status, "completed", preview.summary);
+    assert.equal(bot.inventory.slots[6]?.name, "iron_chestplate");
+    assert.equal(bot.inventory.slots[45]?.name, "iron_ingot");
+    assert.equal(bot.inventory.slots[45]?.count, 3);
+    assert.match(preview.summary, /re-equipped torso, off-hand/);
+
+    // Commit: re-equips repaired/renamed chestplate in player:6 and restores leftover ingots (if any) to player:45.
+    const committed = await adapter.actions.anvil({
+      position: ANVIL_POS,
+      expectedBlock: "anvil",
+      input: { namespace: "player", slot: 6 },
+      second: { namespace: "player", slot: 45 },
+      rename: "Aegis",
+      destination: { namespace: "player", slot: 6 },
+    });
+    assert.equal(committed.status, "completed", committed.summary);
+    assert.equal(bot.inventory.slots[6]?.name, "iron_chestplate");
+    assert.equal(bot.inventory.slots[6]?.customName, "Aegis");
+    assert.equal(bot.inventory.slots[9], null);
+    assert.equal(bot.inventory.slots[10], null);
+    assert.match(committed.summary, /re-equipped torso/);
+  });
+
+  await t.test("anvil.operate restores staged worn armor when openAnvil fails", async (sub) => {
+    const { adapter, bot, cleanup } = await setupWorkstation({
+      items: [item("iron_chestplate", 1, 6, 307)],
+      blocks: [block("anvil", ANVIL_POS)],
+      xpLevel: 20,
+    });
+    sub.after(cleanup);
+
+    bot.openAnvil = async () => {
+      throw new Error("simulated anvil open failure");
+    };
+
+    const result = await adapter.actions.anvil({
+      position: ANVIL_POS,
+      expectedBlock: "anvil",
+      input: { namespace: "player", slot: 6 },
+      rename: "Aegis",
+      destination: { namespace: "player", slot: 6 },
+    });
+    assert.equal(result.status, "failed", result.summary);
+    assert.equal(bot.inventory.slots[6]?.name, "iron_chestplate", "chestplate must be restored after open failure");
+    assert.equal(bot.inventory.slots[9], null);
+    assert.match(result.summary, /restored torso/);
+  });
+
+  await t.test("anvil.operate reports re_equip_failed and exact storage slot when re-equip fails after workstation commit", async (sub) => {
+    const { adapter, bot, cleanup } = await setupWorkstation({
+      items: [item("iron_chestplate", 1, 6, 307)],
+      blocks: [block("anvil", ANVIL_POS)],
+      xpLevel: 20,
+    });
+    sub.after(cleanup);
+
+    let sawAnvilClose = false;
+    const origClose = bot.closeWindow.bind(bot);
+    bot.closeWindow = (win) => {
+      sawAnvilClose = true;
+      return origClose(win);
+    };
+    const origClick = bot.clickWindow.bind(bot);
+    bot.clickWindow = async (slot, button, mode) => {
+      if (sawAnvilClose && bot.currentWindow === null) {
+        throw new Error("simulated re-equip disconnect");
+      }
+      return origClick(slot, button, mode);
+    };
+
+    const result = await adapter.actions.anvil({
+      position: ANVIL_POS,
+      expectedBlock: "anvil",
+      input: { namespace: "player", slot: 6 },
+      rename: "Aegis",
+      destination: { namespace: "player", slot: 6 },
+    });
+    assert.equal(result.status, "failed", result.summary);
+    assert.equal(result.stopReason, "re_equip_failed", result.summary);
+    assert.equal(bot.inventory.slots[6], null);
+    assert.equal(bot.inventory.slots[9]?.name, "iron_chestplate");
+    assert.equal(bot.inventory.slots[9]?.customName, "Aegis");
+    assert.match(result.summary, /iron_chestplate remains unequipped in player:9 \(not re-equipped to torso player:6\)/);
+  });
+});

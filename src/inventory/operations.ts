@@ -71,11 +71,16 @@ import {
 } from "./workstation-protocol.ts";
 import {
   CRAFTING_WINDOW_TYPES,
+  PLAYER_EQUIPMENT_DESTINATIONS,
+  armorSlotIndexForItem,
   closeIfActive,
   emitWindowClose,
   CONTAINER_WINDOW_TYPES,
   cursorOccupiedMessage,
+  describeUnaddressablePlayerSlot,
+  findEmptyPlayerStorageSlots,
   findNearestObservedStationBlock,
+  isEquipmentPlayerSlot,
   itemMatchesConstraint,
   type MinecraftWindowContext,
   observedItemOf,
@@ -86,6 +91,7 @@ import {
   requireWindowTransaction,
   sameItemState,
   stationMismatchHint,
+  validateContainerOpenPreflight,
   type WindowTransaction,
 } from "./window.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
@@ -622,7 +628,20 @@ export async function executeWindowClick(
   }
   const transaction = requireWindowTransaction(execution, context);
   const index = transaction.resolve(request.slot);
-  if (index === null) reject("slot_unavailable", "the slot is not addressable in this window");
+  if (index === null) {
+    reject(
+      "slot_unavailable",
+      describeUnaddressablePlayerSlot(
+        execution.bot,
+        request.slot,
+        "the clicked slot",
+        "source",
+        transaction.initial.state === "open"
+          ? `an open ${transaction.initial.windowType} window`
+          : "this window"
+      )
+    );
+  }
   const before = transaction.itemAt(index);
   if (before === undefined) reject("slot_unreadable", "the slot cannot be read");
   if (request.expectedItem !== undefined && !itemMatchesConstraint(before, request.expectedItem)) {
@@ -708,7 +727,13 @@ export async function executeTransfer(
     ) {
       reject(
         "source_slot_unavailable",
-        `player slot ${request.source.slot} (armor/offhand/crafting) is not addressable while a container window is open; move the item to inventory slots 9..44 first`
+        describeUnaddressablePlayerSlot(
+          execution.bot,
+          request.source,
+          "the source",
+          "source",
+          `a ${request.container.expectedBlock} window`
+        )
       );
     }
     if (
@@ -717,7 +742,13 @@ export async function executeTransfer(
     ) {
       reject(
         "destination_slot_unavailable",
-        `player slot ${request.destination.slot} (armor/offhand/crafting) is not addressable while a container window is open; use inventory slots 9..44`
+        describeUnaddressablePlayerSlot(
+          execution.bot,
+          request.destination,
+          "the destination",
+          "destination",
+          `a ${request.container.expectedBlock} window`
+        )
       );
     }
     // Validate player-side source slot identity and count before opening the
@@ -771,9 +802,24 @@ export async function executeTransfer(
   try {
     const resolvedSource = transaction.resolve(request.source);
     const resolvedDestination = transaction.resolve(request.destination);
-    if (resolvedSource === null) reject("source_slot_unavailable", "the source slot is not addressable");
+    const windowLabel = isContainerWindow ? `an open ${transaction.initial.windowType} window` : "this window";
+    if (resolvedSource === null) {
+      reject(
+        "source_slot_unavailable",
+        describeUnaddressablePlayerSlot(execution.bot, request.source, "the source", "source", windowLabel)
+      );
+    }
     if (resolvedDestination === null) {
-      reject("destination_slot_unavailable", "the destination slot is not addressable");
+      reject(
+        "destination_slot_unavailable",
+        describeUnaddressablePlayerSlot(
+          execution.bot,
+          request.destination,
+          "the destination",
+          "destination",
+          windowLabel
+        )
+      );
     }
     if (resolvedSource === resolvedDestination) reject("invalid_input", "source and destination are the same slot");
     validateTransferDestination(execution, transaction, resolvedDestination);
@@ -1327,8 +1373,21 @@ export async function executeMerge(
   let destination: MinecraftObservedItem | null;
   try {
     const resolvedDestination = transaction.resolve(request.destination);
+    const mergeWindowLabel =
+      opened !== null || transaction.window !== execution.bot.inventory
+        ? `an open ${transaction.initial.windowType} window`
+        : "this window";
     if (resolvedDestination === null) {
-      reject("destination_slot_unavailable", "the destination slot is not addressable");
+      reject(
+        "destination_slot_unavailable",
+        describeUnaddressablePlayerSlot(
+          execution.bot,
+          request.destination,
+          "the merge destination",
+          "destination",
+          mergeWindowLabel
+        )
+      );
     }
     validateTransferDestination(execution, transaction, resolvedDestination);
     const resolvedDestItem = transaction.itemAt(resolvedDestination);
@@ -1354,6 +1413,21 @@ export async function executeMerge(
       return item !== undefined && item !== null && itemMatchesConstraint(item, mergeIdentity);
     });
     if (!hasMatchingSource) {
+      const unaddressableSource = request.sources.find(
+        (sourceRef) => transaction.resolve(sourceRef) === null
+      );
+      if (unaddressableSource !== undefined) {
+        reject(
+          "source_slot_unavailable",
+          describeUnaddressablePlayerSlot(
+            execution.bot,
+            unaddressableSource,
+            "the merge source",
+            "source",
+            mergeWindowLabel
+          )
+        );
+      }
       reject(
         "no_matching_sources",
         `none of the requested source slots hold ${request.item.name} to merge into ${slotRefKey(request.destination)}`
@@ -1485,22 +1559,23 @@ export async function executeRepairItems(
   const validatePlayerSlot = (
     ref: MinecraftWindowSlotRef,
     label: string,
+    minSlot: number,
     maxSlot: number
   ): void => {
     if (ref.namespace !== "player") {
       reject("invalid_input", `${label} must use the "player" namespace`);
     }
-    if (!Number.isInteger(ref.slot) || ref.slot < 9 || ref.slot > maxSlot) {
-      reject("invalid_input", `${label}.slot must be an integer between 9 and ${maxSlot}`);
+    if (!Number.isInteger(ref.slot) || ref.slot < minSlot || ref.slot > maxSlot) {
+      reject("invalid_input", `${label}.slot must be an integer between ${minSlot} and ${maxSlot}`);
     }
   };
-  validatePlayerSlot(request.firstSlot, "firstSlot", 45);
-  validatePlayerSlot(request.secondSlot, "secondSlot", 45);
+  validatePlayerSlot(request.firstSlot, "firstSlot", 5, 45);
+  validatePlayerSlot(request.secondSlot, "secondSlot", 5, 45);
   if (request.firstSlot.slot === request.secondSlot.slot) {
     reject("invalid_input", "firstSlot and secondSlot must be two distinct slots");
   }
   if (request.destination !== undefined) {
-    validatePlayerSlot(request.destination, "destination", 44);
+    validatePlayerSlot(request.destination, "destination", 5, 45);
   }
   if (
     request.timeoutMs !== undefined &&
@@ -1590,6 +1665,23 @@ export async function executeRepairItems(
   const destinationRef: MinecraftWindowSlotRef =
     request.destination ??
     (request.firstSlot.slot <= 44 ? request.firstSlot : request.secondSlot);
+  if (destinationRef.slot >= 5 && destinationRef.slot <= 8) {
+    const validArmorSlot = armorSlotIndexForItem(itemName);
+    const cameFromSameArmorSlot =
+      destinationRef.slot === request.firstSlot.slot ||
+      destinationRef.slot === request.secondSlot.slot;
+    if (validArmorSlot !== destinationRef.slot && !cameFromSameArmorSlot) {
+      const destLabel = PLAYER_EQUIPMENT_DESTINATIONS[destinationRef.slot] ?? "armor";
+      const suggestion =
+        validArmorSlot !== null
+          ? `use player:${validArmorSlot} (${PLAYER_EQUIPMENT_DESTINATIONS[validArmorSlot]}) or an inventory slot (9..44)`
+          : "use a player inventory slot (9..44) or off-hand (45)";
+      reject(
+        "destination_slot_unavailable",
+        `destination player:${destinationRef.slot} (${destLabel} armor slot) cannot hold ${itemName}; ${suggestion}`
+      );
+    }
+  }
   const destIdx = transaction.resolve(destinationRef);
   if (destIdx === null) {
     reject("destination_slot_unavailable", "the destination slot is not addressable");
@@ -1617,6 +1709,23 @@ export async function executeRepairItems(
 
   const returnGridResidue = async (): Promise<void> => {
     if (transaction.cursor() !== null || !transaction.isActive()) return;
+    const directTargets: readonly (readonly [number, number])[] = [
+      [1, firstIdx],
+      [2, secondIdx],
+    ];
+    for (const [gridSlot, originIdx] of directTargets) {
+      const occupant = transaction.itemAt(gridSlot);
+      if (occupant === undefined || occupant === null) continue;
+      if (transaction.itemAt(originIdx) === null) {
+        await transaction.click(gridSlot, 0, 0).catch(() => undefined);
+        if (transaction.cursor() !== null) {
+          await transaction.click(originIdx, 0, 0).catch(() => undefined);
+        }
+        if (transaction.cursor() !== null) {
+          await returnCursor(transaction, execution, gridSlot);
+        }
+      }
+    }
     for (let gridSlot = 1; gridSlot <= 4; gridSlot += 1) {
       const occupant = transaction.itemAt(gridSlot);
       if (occupant !== undefined && occupant !== null) {
@@ -2247,7 +2356,18 @@ export async function executeCraft(
     if (request.destination !== undefined) {
       const destinationRef = request.destination;
       const resolvedDestination = transaction.resolve(destinationRef);
-      if (resolvedDestination === null) reject("destination_slot_unavailable", "the destination slot is not addressable");
+      if (resolvedDestination === null) {
+        reject(
+          "destination_slot_unavailable",
+          describeUnaddressablePlayerSlot(
+            execution.bot,
+            destinationRef,
+            "the craft destination",
+            "destination",
+            table ? "a crafting_table window" : "this window"
+          )
+        );
+      }
       const destinationIndex = resolvedDestination;
       if (
         destinationIndex === resultSlot ||
@@ -2875,7 +2995,16 @@ export async function executeFurnace(
         if (step.source !== undefined) {
           sourceIndex = transaction.resolve(step.source);
           if (sourceIndex === null) {
-            stopAtStep("source_slot_unavailable", "the furnace source slot is not addressable");
+            stopAtStep(
+              "source_slot_unavailable",
+              describeUnaddressablePlayerSlot(
+                execution.bot,
+                step.source,
+                "the furnace source",
+                "source",
+                `a ${request.expectedBlock} window`
+              )
+            );
             break;
           }
         } else {
@@ -3227,7 +3356,16 @@ export async function executeFurnace(
         if (step.destination !== undefined) {
           destinationIndex = transaction.resolve(step.destination);
           if (destinationIndex === null) {
-            stopAtStep("slot_unavailable", `the ${slotKind} destination slot is not addressable`);
+            stopAtStep(
+              "slot_unavailable",
+              describeUnaddressablePlayerSlot(
+                execution.bot,
+                step.destination,
+                `the ${slotKind} destination`,
+                "destination",
+                `a ${request.expectedBlock} window`
+              )
+            );
             break;
           }
         } else {
@@ -3790,6 +3928,628 @@ function anvilAccepts(type: string): boolean {
   return /^minecraft:(?:chipped_|damaged_)?anvil$/.test(type);
 }
 
+function validateContainerPlayerSlot(
+  bot: MinecraftActionBotView,
+  slot: MinecraftWindowSlotRef,
+  code: string,
+  label: string,
+  mode: "source" | "destination",
+  windowLabel = "a container window"
+): void {
+  if (slot.namespace === "player" && (slot.slot < 9 || slot.slot > 44)) {
+    reject(code, describeUnaddressablePlayerSlot(bot, slot, label, mode, windowLabel));
+  }
+}
+
+interface StagedEquipmentEntry {
+  readonly role: string;
+  readonly equipSlot: number;
+  readonly destName: "head" | "torso" | "legs" | "feet" | "off-hand";
+  readonly tempSlot: number;
+  readonly itemBefore: MinecraftObservedItem;
+}
+
+interface WorkstationEquipmentPlan {
+  readonly staged: readonly StagedEquipmentEntry[];
+  readonly remappedRefs: ReadonlyMap<number, MinecraftWindowSlotRef>;
+  readonly equipDestination: {
+    readonly equipSlot: number;
+    readonly destName: "head" | "torso" | "legs" | "feet" | "off-hand";
+    readonly workSlot: number;
+  } | null;
+}
+
+interface WorkstationEquipmentSourceSpec {
+  readonly ref: MinecraftWindowSlotRef;
+  readonly role: string;
+  readonly emptyCode: string;
+  readonly unavailableCode: string;
+  readonly checkEnchantable?: boolean;
+}
+
+async function moveWindow0SlotCleanup(
+  bot: MinecraftActionBotView,
+  execution: MinecraftActionExecution,
+  fromSlot: number,
+  toSlot: number
+): Promise<boolean> {
+  if (bot.currentWindow !== null && bot.currentWindow !== undefined) return false;
+  const inv = isRecord(bot.inventory) ? bot.inventory : null;
+  if (inv === null || !Array.isArray(inv.slots)) return false;
+  if (inv.selectedItem !== null && inv.selectedItem !== undefined) return false;
+  if (inv.slots[fromSlot] === null || inv.slots[fromSlot] === undefined) return false;
+  if (inv.slots[toSlot] !== null) return false;
+  await Promise.resolve(
+    execution.runCleanup(["window_click"], () => bot.clickWindow?.(fromSlot, 0, 0))
+  ).catch(() => undefined);
+  if (inv.selectedItem !== null && inv.selectedItem !== undefined) {
+    await Promise.resolve(
+      execution.runCleanup(["window_click"], () => bot.clickWindow?.(toSlot, 0, 0))
+    ).catch(() => undefined);
+  }
+  if (inv.selectedItem !== null && inv.selectedItem !== undefined && inv.slots[fromSlot] === null) {
+    await Promise.resolve(
+      execution.runCleanup(["window_click"], () => bot.clickWindow?.(fromSlot, 0, 0))
+    ).catch(() => undefined);
+  }
+  return (
+    (inv.selectedItem === null || inv.selectedItem === undefined) &&
+    inv.slots[toSlot] !== null &&
+    inv.slots[toSlot] !== undefined &&
+    inv.slots[fromSlot] === null
+  );
+}
+
+async function stageWorkstationEquipment(options: {
+  readonly execution: MinecraftActionExecution;
+  readonly context: MinecraftWindowContext;
+  readonly stationLabel: string;
+  readonly openTarget: MinecraftContainerTarget;
+  readonly opener?: (block: unknown) => Promise<unknown>;
+  readonly sources: readonly WorkstationEquipmentSourceSpec[];
+  readonly destination?: MinecraftWindowSlotRef;
+  readonly reservedSlots: readonly number[];
+  readonly precheckClosed?: () => void;
+}): Promise<
+  | { readonly kind: "none" }
+  | { readonly kind: "staged"; readonly plan: WorkstationEquipmentPlan }
+  | { readonly kind: "failed"; readonly outcome: MinecraftActionOutcome }
+> {
+  const { execution, context, stationLabel, openTarget, opener, sources, destination, reservedSlots } = options;
+  const bot = execution.bot;
+
+  // Non-equipment out-of-range player slots (0..4 crafting grid or >45) always reject immediately.
+  for (const source of sources) {
+    if (
+      source.ref.namespace === "player" &&
+      (source.ref.slot < 9 || source.ref.slot > 44) &&
+      !isEquipmentPlayerSlot(source.ref)
+    ) {
+      validateContainerPlayerSlot(bot, source.ref, source.unavailableCode, source.role, "source", stationLabel);
+    }
+  }
+  if (
+    destination !== undefined &&
+    destination.namespace === "player" &&
+    (destination.slot < 9 || destination.slot > 44) &&
+    !isEquipmentPlayerSlot(destination)
+  ) {
+    validateContainerPlayerSlot(bot, destination, "destination_slot_unavailable", "the destination", "destination", stationLabel);
+  }
+
+  const equipSources = sources.filter((source) => isEquipmentPlayerSlot(source.ref));
+  const destIsEquip = destination !== undefined && isEquipmentPlayerSlot(destination);
+  if (equipSources.length === 0 && !destIsEquip) {
+    return { kind: "none" };
+  }
+
+  // Reject duplicate equipment source slots (e.g. anvil input === second) before any write.
+  if (
+    sources.length >= 2 &&
+    sources[0]!.ref.namespace === "player" &&
+    sources[1]!.ref.namespace === "player" &&
+    sources[0]!.ref.slot === sources[1]!.ref.slot
+  ) {
+    reject("invalid_input", "the first and second inputs cannot reference the same slot");
+  }
+
+  // Validate reachability, target block, and empty cursor BEFORE touching worn equipment.
+  validateContainerOpenPreflight(bot, openTarget, opener);
+
+  const inv = isRecord(bot.inventory) ? bot.inventory : null;
+  const playerSlots = inv !== null && Array.isArray(inv.slots) ? inv.slots : null;
+  if (playerSlots === null) {
+    reject("inventory_unreadable", "the player inventory cannot be read to stage equipped items");
+  }
+
+  // Validate every equipment source is occupied (and enchantable when requested).
+  const sourceItems = new Map<number, MinecraftObservedItem>();
+  for (const source of equipSources) {
+    const destName = PLAYER_EQUIPMENT_DESTINATIONS[source.ref.slot]!;
+    const held = observedItemOf(playerSlots[source.ref.slot]);
+    if (held === undefined || held === null) {
+      reject(source.emptyCode, `${source.role} (equipped ${destName} player:${source.ref.slot}) is empty`);
+    }
+    if (
+      source.checkEnchantable === true &&
+      ((held.enchants !== null && held.enchants.length > 0) || held.name === "enchanted_book")
+    ) {
+      reject(
+        "item_already_enchanted",
+        `${held.name} already has enchantments; an enchanting table only enchants unenchanted items (use anvil.operate to combine)`
+      );
+    }
+    sourceItems.set(source.ref.slot, held);
+  }
+
+  // Run caller-specific closed-inventory prechecks (e.g. lapis availability) before unequipping.
+  if (bot.currentWindow === null || bot.currentWindow === undefined) {
+    options.precheckClosed?.();
+  }
+
+  // Validate equipment destination compatibility before unequipping anything.
+  const primarySpec = sources[0]!;
+  const primaryItem =
+    primarySpec.ref.namespace === "player"
+      ? (sourceItems.get(primarySpec.ref.slot) ?? observedItemOf(playerSlots[primarySpec.ref.slot]))
+      : undefined;
+  const stagedEquipSlotSet = new Set(equipSources.map((entry) => entry.ref.slot));
+
+  if (destIsEquip && destination !== undefined) {
+    if (primarySpec.ref.namespace === "player" && (primaryItem === undefined || primaryItem === null)) {
+      reject(primarySpec.emptyCode, `${primarySpec.role} is empty`);
+    }
+    if (destination.slot >= 5 && destination.slot <= 8 && primaryItem !== undefined && primaryItem !== null) {
+      const validArmorSlot = armorSlotIndexForItem(primaryItem.name);
+      const cameFromSameSlot =
+        primarySpec.ref.namespace === "player" && primarySpec.ref.slot === destination.slot;
+      if (validArmorSlot !== destination.slot && !cameFromSameSlot) {
+        const destName = PLAYER_EQUIPMENT_DESTINATIONS[destination.slot]!;
+        reject(
+          "destination_slot_unavailable",
+          `${describeUnaddressablePlayerSlot(bot, destination, "the destination", "destination", stationLabel)} (${primaryItem.name} cannot be equipped in ${destName})`
+        );
+      }
+    }
+    if (!stagedEquipSlotSet.has(destination.slot)) {
+      const destOccupant = observedItemOf(playerSlots[destination.slot]);
+      if (destOccupant !== undefined && destOccupant !== null) {
+        reject(
+          "destination_mismatch",
+          `destination ${slotRefKey(destination)} already holds ${destOccupant.name} x${destOccupant.count}; choose an empty slot or unequip it first`
+        );
+      }
+    } else if (
+      primarySpec.ref.namespace !== "player" ||
+      primarySpec.ref.slot !== destination.slot
+    ) {
+      const stagedOccupant = sourceItems.get(destination.slot);
+      if (stagedOccupant !== undefined && stagedOccupant.count > 1) {
+        reject(
+          "destination_mismatch",
+          `destination ${slotRefKey(destination)} holds ${stagedOccupant.name} x${stagedOccupant.count} and leftover items may return there; choose an empty destination slot`
+        );
+      }
+    }
+  }
+
+  // Allocate temporary player storage slots in 9..44.
+  const exclude = new Set<number>(reservedSlots);
+  for (const source of sources) {
+    if (source.ref.namespace === "player" && source.ref.slot >= 9 && source.ref.slot <= 44) {
+      exclude.add(source.ref.slot);
+    }
+  }
+  const destStorageSlot =
+    destination !== undefined &&
+    destination.namespace === "player" &&
+    destination.slot >= 9 &&
+    destination.slot <= 44
+      ? destination.slot
+      : null;
+  if (destStorageSlot !== null) {
+    exclude.add(destStorageSlot);
+  }
+  const remappedRefs = new Map<number, MinecraftWindowSlotRef>();
+  const staged: StagedEquipmentEntry[] = [];
+
+  for (let i = 0; i < equipSources.length; i += 1) {
+    const source = equipSources[i]!;
+    const destName = PLAYER_EQUIPMENT_DESTINATIONS[source.ref.slot]!;
+    const held = sourceItems.get(source.ref.slot)!;
+    // If a single-count primary source is being moved into an empty player:9..44 destination,
+    // stage directly into that destination slot so no second storage slot is needed.
+    let tempSlot: number | undefined;
+    if (
+      i === 0 &&
+      source === primarySpec &&
+      held.count === 1 &&
+      destStorageSlot !== null &&
+      !reservedSlots.includes(destStorageSlot) &&
+      playerSlots[destStorageSlot] === null
+    ) {
+      tempSlot = destStorageSlot;
+    } else {
+      const empty = findEmptyPlayerStorageSlots(bot, 1, exclude);
+      tempSlot = empty?.[0];
+    }
+    if (tempSlot === undefined) {
+      reject(
+        "inventory_full",
+        `cannot temporarily unequip ${held.name} from ${destName} (player:${source.ref.slot}) for ${stationLabel}: player inventory slots 9..44 have no empty slot; free 1 slot in 9..44 first`
+      );
+    }
+    exclude.add(tempSlot);
+    remappedRefs.set(source.ref.slot, { namespace: "player", slot: tempSlot });
+    staged.push({
+      role: source.role,
+      equipSlot: source.ref.slot,
+      destName,
+      tempSlot,
+      itemBefore: held,
+    });
+  }
+
+  let equipDestination: WorkstationEquipmentPlan["equipDestination"] = null;
+  if (destIsEquip && destination !== undefined) {
+    const destName = PLAYER_EQUIPMENT_DESTINATIONS[destination.slot]!;
+    const primaryTemp =
+      primarySpec.ref.namespace === "player" ? remappedRefs.get(primarySpec.ref.slot)?.slot : undefined;
+    let workSlot: number | undefined;
+    if (primaryTemp !== undefined) {
+      workSlot = primaryTemp;
+    } else if (
+      primarySpec.ref.namespace === "player" &&
+      primarySpec.ref.slot >= 9 &&
+      primarySpec.ref.slot <= 44 &&
+      primaryItem !== undefined &&
+      primaryItem !== null &&
+      primaryItem.count === 1
+    ) {
+      workSlot = primarySpec.ref.slot;
+    } else {
+      const empty = findEmptyPlayerStorageSlots(bot, 1, exclude);
+      workSlot = empty?.[0];
+    }
+    if (workSlot === undefined) {
+      reject(
+        "inventory_full",
+        `cannot stage output for ${destName} (player:${destination.slot}) in ${stationLabel}: player inventory slots 9..44 have no empty slot; free 1 slot in 9..44 first`
+      );
+    }
+    equipDestination = { equipSlot: destination.slot, destName, workSlot };
+  }
+
+  // Close any stale open container window before staging in window 0.
+  if (bot.currentWindow !== null && bot.currentWindow !== undefined) {
+    const closed = await closeIfActive(execution, bot.currentWindow);
+    if (!closed && bot.currentWindow !== null && bot.currentWindow !== undefined) {
+      reject("window_already_open", "a window is already open and could not be closed before staging equipped items");
+    }
+  }
+
+  if (staged.length === 0) {
+    return { kind: "staged", plan: { staged, remappedRefs, equipDestination } };
+  }
+
+  // Stage each equipment item into its temporary player:9..44 slot in window 0.
+  execution.markStarted();
+  const win0Tx = requireWindowTransaction(execution, context);
+  const completedEntries: StagedEquipmentEntry[] = [];
+  const diagnostics: string[] = [];
+  let interrupted = false;
+  for (const entry of staged) {
+    const moved = await moveExact(
+      win0Tx,
+      execution,
+      entry.equipSlot,
+      entry.tempSlot,
+      entry.itemBefore.count,
+      entry.itemBefore,
+      entry.equipSlot
+    );
+    diagnostics.push(...moved.diagnostics);
+    if (moved.interrupted || !moved.verified) {
+      interrupted = moved.interrupted;
+      // Best-effort rollback of any entries already staged before this failure.
+      const rollbackEffects: MinecraftObservedEffect[] = [];
+      for (const prev of completedEntries) {
+        const restored = await moveWindow0SlotCleanup(bot, execution, prev.tempSlot, prev.equipSlot);
+        const eqItem = readPlayerSlotFallback(bot, { namespace: "player", slot: prev.equipSlot });
+        const tmpItem = readPlayerSlotFallback(bot, { namespace: "player", slot: prev.tempSlot });
+        rollbackEffects.push(
+          observedSlotEffect({ namespace: "player", slot: prev.equipSlot }, eqItem, execution.now()),
+          observedSlotEffect({ namespace: "player", slot: prev.tempSlot }, tmpItem, execution.now())
+        );
+        diagnostics.push(
+          restored
+            ? `restored ${prev.itemBefore.name} to ${prev.destName} (player:${prev.equipSlot})`
+            : `${prev.itemBefore.name} remains unequipped in player:${prev.tempSlot} (not restored to ${prev.destName} player:${prev.equipSlot})`
+        );
+      }
+      const curEquip = readPlayerSlotFallback(bot, { namespace: "player", slot: entry.equipSlot });
+      const curTemp = readPlayerSlotFallback(bot, { namespace: "player", slot: entry.tempSlot });
+      rollbackEffects.push(
+        observedSlotEffect({ namespace: "player", slot: entry.equipSlot }, curEquip, execution.now()),
+        observedSlotEffect({ namespace: "player", slot: entry.tempSlot }, curTemp, execution.now())
+      );
+      return {
+        kind: "failed",
+        outcome: outcome({
+          status: interrupted ? "unknown" : "failed",
+          sdkOutcome: interrupted ? "unknown" : "returned",
+          observedOutcome: "unknown",
+          stopReason: interrupted ? (execution.abortCause() ?? "aborted") : "equipment_staging_failed",
+          expectedEffects: Object.freeze([]),
+          observedEffects: Object.freeze(rollbackEffects),
+          effectsKnown: curEquip !== undefined && curTemp !== undefined,
+          attribution: "unknown",
+          evidenceRefs: Object.freeze([`window:${win0Tx.initial.sessionId}:stage_equipment`]),
+          window: win0Tx.evidence(false),
+          diagnostics: Object.freeze(diagnostics),
+          summary: `failed to stage ${entry.itemBefore.name} from ${entry.destName} (player:${entry.equipSlot}) into player:${entry.tempSlot} before opening ${stationLabel}`,
+        }),
+      };
+    }
+    completedEntries.push(entry);
+  }
+  return { kind: "staged", plan: { staged, remappedRefs, equipDestination } };
+}
+
+interface EquipmentFinalizeResult {
+  readonly allConfirmed: boolean;
+  readonly reEquippedLabels: readonly string[];
+  readonly unrestoredSummary: string | null;
+  readonly diagnostics: readonly string[];
+  readonly observedEffects: readonly MinecraftObservedEffect[];
+  readonly finalDestinationItem: MinecraftObservedItem | null | undefined;
+}
+
+async function finalizeWorkstationEquipment(
+  execution: MinecraftActionExecution,
+  context: MinecraftWindowContext,
+  plan: WorkstationEquipmentPlan,
+  state: {
+    readonly previewOnly: boolean;
+    readonly workstationSucceeded: boolean;
+    readonly interrupted: boolean;
+    readonly destinationRef?: MinecraftWindowSlotRef;
+  }
+): Promise<EquipmentFinalizeResult> {
+  const bot = execution.bot;
+  const diagnostics: string[] = [];
+  const observedEffects: MinecraftObservedEffect[] = [];
+  const reEquippedLabels: string[] = [];
+  const unrestoredNotes: string[] = [];
+
+  // Build ordered list of window-0 moves (fromSlot -> toSlot) required after workstation close.
+  const moves: {
+    readonly fromSlot: number;
+    readonly toSlot: number;
+    readonly destName: string;
+    readonly fallbackName: string;
+    readonly isPrimaryEquip: boolean;
+  }[] = [];
+
+  if (!state.previewOnly && state.workstationSucceeded) {
+    if (plan.equipDestination !== null) {
+      moves.push({
+        fromSlot: plan.equipDestination.workSlot,
+        toSlot: plan.equipDestination.equipSlot,
+        destName: plan.equipDestination.destName,
+        fallbackName: "item",
+        isPrimaryEquip: true,
+      });
+    }
+    // Restore any other staged source (e.g. unconsumed anvil `second` from off-hand) still in its temp slot.
+    for (const entry of plan.staged) {
+      if (
+        plan.equipDestination !== null &&
+        (entry.equipSlot === plan.equipDestination.equipSlot ||
+          entry.tempSlot === plan.equipDestination.workSlot)
+      ) {
+        continue;
+      }
+      if (
+        state.destinationRef?.namespace === "player" &&
+        state.destinationRef.slot === entry.tempSlot
+      ) {
+        continue;
+      }
+      const rem = readPlayerSlotFallback(bot, { namespace: "player", slot: entry.tempSlot });
+      if (rem !== undefined && rem !== null) {
+        moves.push({
+          fromSlot: entry.tempSlot,
+          toSlot: entry.equipSlot,
+          destName: entry.destName,
+          fallbackName: rem.name,
+          isPrimaryEquip: false,
+        });
+      }
+    }
+  } else {
+    // Preview, failure, refusal, or interruption: restore every staged item back to its equipment slot.
+    for (const entry of plan.staged) {
+      const rem = readPlayerSlotFallback(bot, { namespace: "player", slot: entry.tempSlot });
+      if (rem !== undefined && rem !== null) {
+        moves.push({
+          fromSlot: entry.tempSlot,
+          toSlot: entry.equipSlot,
+          destName: entry.destName,
+          fallbackName: rem.name,
+          isPrimaryEquip: false,
+        });
+      }
+    }
+  }
+
+  let allConfirmed = true;
+  const canUseNormalTx =
+    !state.interrupted &&
+    !execution.signal.aborted &&
+    (bot.currentWindow === null || bot.currentWindow === undefined);
+  let win0Tx: WindowTransaction | null = null;
+  if (moves.length > 0 && canUseNormalTx) {
+    try {
+      win0Tx = requireWindowTransaction(execution, context);
+    } catch {
+      win0Tx = null;
+    }
+  }
+
+  for (const move of moves) {
+    let confirmed = false;
+    const itemInTemp = readPlayerSlotFallback(bot, { namespace: "player", slot: move.fromSlot });
+    const itemInEquipBefore = readPlayerSlotFallback(bot, { namespace: "player", slot: move.toSlot });
+    if (
+      (bot.currentWindow === null || bot.currentWindow === undefined) &&
+      itemInTemp !== undefined &&
+      itemInTemp !== null &&
+      itemInEquipBefore === null
+    ) {
+      if (win0Tx !== null && !execution.signal.aborted) {
+        const res = await moveExact(
+          win0Tx,
+          execution,
+          move.fromSlot,
+          move.toSlot,
+          itemInTemp.count,
+          itemInTemp,
+          move.fromSlot
+        ).catch(() => ({ moved: 0, verified: false, interrupted: true, diagnostics: [] as string[] }));
+        diagnostics.push(...res.diagnostics);
+        confirmed = res.verified && !res.interrupted;
+      }
+      if (!confirmed) {
+        confirmed = await moveWindow0SlotCleanup(bot, execution, move.fromSlot, move.toSlot);
+      }
+    }
+    const afterEquip = readPlayerSlotFallback(bot, { namespace: "player", slot: move.toSlot });
+    const afterTemp = readPlayerSlotFallback(bot, { namespace: "player", slot: move.fromSlot });
+    observedEffects.push(
+      observedSlotEffect({ namespace: "player", slot: move.toSlot }, afterEquip, execution.now())
+    );
+    if (confirmed && afterEquip !== undefined && afterEquip !== null && afterTemp === null) {
+      reEquippedLabels.push(move.destName);
+      diagnostics.push(
+        `temporarily staged via player:${move.fromSlot} and re-equipped ${afterEquip.name} into ${move.destName} (player:${move.toSlot})`
+      );
+    } else {
+      allConfirmed = false;
+      observedEffects.push(
+        observedSlotEffect({ namespace: "player", slot: move.fromSlot }, afterTemp, execution.now())
+      );
+      const label = afterTemp?.name ?? itemInTemp?.name ?? move.fallbackName;
+      const note = `${label} remains unequipped in player:${move.fromSlot} (not re-equipped to ${move.destName} player:${move.toSlot})`;
+      diagnostics.push(note);
+      unrestoredNotes.push(note);
+    }
+  }
+
+  const finalDestinationItem =
+    plan.equipDestination !== null
+      ? readPlayerSlotFallback(bot, { namespace: "player", slot: plan.equipDestination.equipSlot })
+      : undefined;
+
+  return {
+    allConfirmed,
+    reEquippedLabels,
+    unrestoredSummary: unrestoredNotes.length === 0 ? null : unrestoredNotes.join("; "),
+    diagnostics,
+    observedEffects,
+    finalDestinationItem,
+  };
+}
+
+async function openStationWithEquipmentCleanup(
+  execution: MinecraftActionExecution,
+  context: MinecraftWindowContext,
+  plan: WorkstationEquipmentPlan | null,
+  target: MinecraftContainerTarget,
+  acceptsType: (type: string) => boolean,
+  opener?: (block: unknown) => Promise<unknown>
+): Promise<
+  | { readonly ok: true; readonly opened: Awaited<ReturnType<typeof openContainer>> }
+  | { readonly ok: false; readonly outcome: MinecraftActionOutcome }
+> {
+  try {
+    const opened = await openContainer(execution, context, target, acceptsType, opener);
+    return { ok: true, opened };
+  } catch (error) {
+    if (plan === null || plan.staged.length === 0) {
+      throw error;
+    }
+    const interrupted = error instanceof MinecraftActionInterruption;
+    const stopReason = interrupted
+      ? (execution.abortCause() ?? "aborted")
+      : error instanceof MinecraftActionRejection
+        ? error.stopReason
+        : "open_window_failed";
+    const baseMsg =
+      error instanceof Error ? error.message : String(error);
+    const finalized = await finalizeWorkstationEquipment(execution, context, plan, {
+      previewOnly: false,
+      workstationSucceeded: false,
+      interrupted,
+    });
+    const diagnostics = [baseMsg, ...finalized.diagnostics];
+    const restoreNote =
+      finalized.unrestoredSummary !== null
+        ? `; ${finalized.unrestoredSummary}`
+        : finalized.reEquippedLabels.length > 0
+          ? ` (restored ${finalized.reEquippedLabels.join(", ")})`
+          : "";
+    return {
+      ok: false,
+      outcome: outcome({
+        status: interrupted ? "unknown" : "failed",
+        sdkOutcome: interrupted ? "unknown" : "returned",
+        observedOutcome: finalized.allConfirmed && !interrupted ? "not_observed" : "unknown",
+        stopReason,
+        expectedEffects: Object.freeze([]),
+        observedEffects: Object.freeze(finalized.observedEffects),
+        effectsKnown: finalized.allConfirmed,
+        attribution: finalized.allConfirmed ? "not_observed" : "unknown",
+        evidenceRefs: Object.freeze([]),
+        diagnostics: Object.freeze(diagnostics),
+        summary: `${baseMsg}${restoreNote}`,
+      }),
+    };
+  }
+}
+
+async function closeOpenedAndRestoreEquipment(
+  execution: MinecraftActionExecution,
+  context: MinecraftWindowContext,
+  window: object,
+  plan: WorkstationEquipmentPlan | null,
+  stopReason: string,
+  message: string
+): Promise<MinecraftActionOutcome> {
+  const base = await closeOpenedZeroClickFailure(execution, window, stopReason, message);
+  if (plan === null || plan.staged.length === 0) return base;
+  const finalized = await finalizeWorkstationEquipment(execution, context, plan, {
+    previewOnly: false,
+    workstationSucceeded: false,
+    interrupted: false,
+  });
+  const restoreNote =
+    finalized.unrestoredSummary !== null
+      ? `; ${finalized.unrestoredSummary}`
+      : finalized.reEquippedLabels.length > 0
+        ? ` (restored ${finalized.reEquippedLabels.join(", ")})`
+        : "";
+  return outcome({
+    ...base,
+    observedOutcome: finalized.allConfirmed ? "not_observed" : "unknown",
+    observedEffects: Object.freeze(finalized.observedEffects),
+    effectsKnown: finalized.allConfirmed,
+    attribution: finalized.allConfirmed ? "not_observed" : "unknown",
+    diagnostics: Object.freeze([...(base.diagnostics ?? []), ...finalized.diagnostics]),
+    summary: `${base.summary}${restoreNote}`,
+  });
+}
+
 export async function executeAnvil(
   execution: MinecraftActionExecution,
   request: MinecraftAnvilActionRequest,
@@ -3809,68 +4569,181 @@ export async function executeAnvil(
   if (request.rename !== undefined && typeof bot.write !== "function") {
     reject("unsupported", "the transport cannot send the anvil name");
   }
-  const opened = await openContainer(
+  const anvilOpener =
+    typeof bot.openAnvil === "function"
+      ? (block: unknown) => bot.openAnvil?.(block) ?? Promise.reject(new Error("openAnvil unavailable"))
+      : undefined;
+  const anvilTarget: MinecraftContainerTarget = {
+    position: request.position,
+    expectedBlock: request.expectedBlock,
+  };
+  const anvilReserved: number[] = [];
+  if (request.input.namespace === "player" && request.input.slot >= 9 && request.input.slot <= 44) {
+    anvilReserved.push(request.input.slot);
+  }
+  if (request.second?.namespace === "player" && request.second.slot >= 9 && request.second.slot <= 44) {
+    anvilReserved.push(request.second.slot);
+  }
+  const stageResult = await stageWorkstationEquipment({
     execution,
     context,
-    { position: request.position, expectedBlock: request.expectedBlock },
+    stationLabel: `an ${request.expectedBlock} window`,
+    openTarget: anvilTarget,
+    opener: anvilOpener,
+    sources: [
+      {
+        ref: request.input,
+        role: "the anvil input",
+        emptyCode: "input_slot_empty",
+        unavailableCode: "input_slot_unavailable",
+      },
+      ...(request.second === undefined
+        ? []
+        : [
+            {
+              ref: request.second,
+              role: "the second anvil input",
+              emptyCode: "second_slot_empty",
+              unavailableCode: "second_slot_unavailable",
+            },
+          ]),
+    ],
+    destination: previewOnly ? undefined : request.destination,
+    reservedSlots: anvilReserved,
+    precheckClosed: () => {
+      if (request.input.namespace === "player" && request.input.slot >= 9 && request.input.slot <= 44) {
+        const inputHeld = readPlayerSlotFallback(bot, request.input);
+        if (inputHeld === null) {
+          reject("input_slot_empty", "the anvil input is empty");
+        }
+      }
+      if (request.second?.namespace === "player" && request.second.slot >= 9 && request.second.slot <= 44) {
+        const secondHeld = readPlayerSlotFallback(bot, request.second);
+        if (secondHeld === null) {
+          reject("second_slot_empty", "the second anvil input is empty");
+        }
+      }
+      if (
+        !previewOnly &&
+        request.destination?.namespace === "player" &&
+        request.destination.slot >= 9 &&
+        request.destination.slot <= 44
+      ) {
+        const destHeld = readPlayerSlotFallback(bot, request.destination);
+        const sameAsInput =
+          request.input.namespace === "player" && request.input.slot === request.destination.slot;
+        const sameAsSecond =
+          request.second?.namespace === "player" && request.second.slot === request.destination.slot;
+        const secondCount =
+          sameAsSecond ? readPlayerSlotFallback(bot, request.second!)?.count : undefined;
+        const destWillClear = sameAsInput || (sameAsSecond && secondCount === 1);
+        if (destHeld !== undefined && destHeld !== null && !destWillClear) {
+          reject(
+            "destination_mismatch",
+            `the anvil destination slot holds ${destHeld.name} x${destHeld.count}; choose an empty slot or the input slot`
+          );
+        }
+      }
+    },
+  });
+  if (stageResult.kind === "failed") {
+    return stageResult.outcome;
+  }
+  const equipmentPlan = stageResult.kind === "staged" ? stageResult.plan : null;
+  const effectiveInputRef =
+    equipmentPlan !== null && request.input.namespace === "player"
+      ? (equipmentPlan.remappedRefs.get(request.input.slot) ?? request.input)
+      : request.input;
+  const effectiveSecondRef =
+    request.second !== undefined && equipmentPlan !== null && request.second.namespace === "player"
+      ? (equipmentPlan.remappedRefs.get(request.second.slot) ?? request.second)
+      : request.second;
+  const effectiveDestinationRef =
+    previewOnly || request.destination === undefined
+      ? undefined
+      : equipmentPlan?.equipDestination !== null && equipmentPlan?.equipDestination !== undefined
+        ? { namespace: "player" as const, slot: equipmentPlan.equipDestination.workSlot }
+        : request.destination;
+
+  const openRes = await openStationWithEquipmentCleanup(
+    execution,
+    context,
+    equipmentPlan,
+    anvilTarget,
     anvilAccepts,
-    typeof bot.openAnvil === "function"
-      ? (block) => bot.openAnvil?.(block) ?? Promise.reject(new Error("openAnvil unavailable"))
-      : undefined
+    anvilOpener
   );
+  if (!openRes.ok) {
+    return openRes.outcome;
+  }
+  const opened = openRes.opened;
   const transaction = opened.transaction;
   const initial = transaction.observe();
   if (initial.inventoryStart < 3) {
-    return closeOpenedZeroClickFailure(
+    return closeOpenedAndRestoreEquipment(
       execution,
+      context,
       transaction.window,
+      equipmentPlan,
       "unexpected_window",
       "the opened window is not an anvil"
     );
   }
-  const inputIndex = transaction.resolve(request.input);
+  const inputIndex = transaction.resolve(effectiveInputRef);
   if (inputIndex === null) {
-    return closeOpenedZeroClickFailure(
+    return closeOpenedAndRestoreEquipment(
       execution,
+      context,
       transaction.window,
+      equipmentPlan,
       "input_slot_unavailable",
-      "the anvil input slot is not addressable"
+      describeUnaddressablePlayerSlot(bot, effectiveInputRef, "the anvil input", "source", `an ${request.expectedBlock} window`)
     );
   }
   const input = transaction.itemAt(inputIndex);
   if (input === undefined || input === null) {
-    return closeOpenedZeroClickFailure(
+    return closeOpenedAndRestoreEquipment(
       execution,
+      context,
       transaction.window,
+      equipmentPlan,
       "input_slot_empty",
-      "the anvil input is empty"
+      request.input.namespace === "window"
+        ? `the anvil input (window:${request.input.slot}) is empty; pass a player inventory slot (player:9..44) or equipped slot (5..8, 45) so anvil.operate can stage the item`
+        : "the anvil input is empty"
     );
   }
   let secondIndex: number | null = null;
   let second: MinecraftObservedItem | null = null;
-  if (request.second !== undefined) {
-    secondIndex = transaction.resolve(request.second);
+  if (effectiveSecondRef !== undefined) {
+    secondIndex = transaction.resolve(effectiveSecondRef);
     if (secondIndex === null) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "second_slot_unavailable",
-        "the second anvil input slot is not addressable"
+        describeUnaddressablePlayerSlot(bot, effectiveSecondRef, "the second anvil input", "source", `an ${request.expectedBlock} window`)
       );
     }
     if (secondIndex === inputIndex) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "invalid_input",
         "the first and second anvil inputs cannot reference the same slot"
       );
     }
     const secondObserved = transaction.itemAt(secondIndex);
     if (secondObserved === undefined || secondObserved === null) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "second_slot_empty",
         "the second anvil input is empty"
       );
@@ -3878,14 +4751,16 @@ export async function executeAnvil(
     second = secondObserved;
   }
   let destinationIndex: number | null = null;
-  if (!previewOnly && request.destination !== undefined) {
-    destinationIndex = transaction.resolve(request.destination);
+  if (!previewOnly && effectiveDestinationRef !== undefined) {
+    destinationIndex = transaction.resolve(effectiveDestinationRef);
     if (destinationIndex === null) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "destination_slot_unavailable",
-        "the anvil destination is not addressable"
+        describeUnaddressablePlayerSlot(bot, effectiveDestinationRef, "the anvil destination", "destination", `an ${request.expectedBlock} window`)
       );
     }
     const existingDest = transaction.itemAt(destinationIndex);
@@ -3893,9 +4768,11 @@ export async function executeAnvil(
       destinationIndex === inputIndex ||
       (secondIndex !== null && destinationIndex === secondIndex && second !== null && second.count === 1);
     if (existingDest !== undefined && existingDest !== null && !destWillClear) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "destination_mismatch",
         `the anvil destination slot holds ${existingDest.name} x${existingDest.count}; choose an empty slot or the input slot`
       );
@@ -4037,7 +4914,7 @@ export async function executeAnvil(
     destinationIndex === null
       ? null
       : (windowStillOpen ? transaction.itemAt(destinationIndex) : undefined) ??
-        (destinationRef !== undefined ? readPlayerSlotFallback(bot, destinationRef) : undefined);
+        (effectiveDestinationRef !== undefined ? readPlayerSlotFallback(bot, effectiveDestinationRef) : undefined);
   const inputAfter = windowStillOpen ? transaction.itemAt(inputIndex) : undefined;
   const slot0After = windowStillOpen ? transaction.itemAt(0) : null;
   const slot2After = windowStillOpen ? transaction.itemAt(2) : null;
@@ -4052,7 +4929,7 @@ export async function executeAnvil(
     slot0After === null &&
     (secondIndex === null || !windowStillOpen || transaction.itemAt(1) === null) &&
     cursorAfter === null;
-  const completed = previewOnly
+  const workstationCompleted = previewOnly
     ? !interrupted && preCommitStopReason === null && stagedRestored
     : !interrupted &&
       committed &&
@@ -4078,16 +4955,51 @@ export async function executeAnvil(
   } else {
     diagnostics.push("the anvil window was left open because the cursor holds items");
   }
-  const cleanPreCommitRefusal = !interrupted && !committed && preCommitStopReason !== null && stagedRestored;
-  const summary = previewOnly
+  const equipFinalize =
+    equipmentPlan === null
+      ? null
+      : await finalizeWorkstationEquipment(execution, context, equipmentPlan, {
+          previewOnly,
+          workstationSucceeded: workstationCompleted,
+          interrupted,
+          destinationRef,
+        });
+  if (equipFinalize !== null) {
+    diagnostics.push(...equipFinalize.diagnostics);
+  }
+  const completed = workstationCompleted && (equipFinalize === null || equipFinalize.allConfirmed);
+  const finalResultItem =
+    equipmentPlan?.equipDestination !== null && equipmentPlan?.equipDestination !== undefined
+      ? equipFinalize?.finalDestinationItem
+      : resultItem;
+  const cleanPreCommitRefusal =
+    !interrupted &&
+    !committed &&
+    preCommitStopReason !== null &&
+    stagedRestored &&
+    (equipFinalize === null || equipFinalize.allConfirmed);
+  const equipSummarySuffix =
+    equipFinalize === null
+      ? ""
+      : equipFinalize.unrestoredSummary !== null
+        ? `; ${equipFinalize.unrestoredSummary}`
+        : equipFinalize.reEquippedLabels.length > 0
+          ? ` (re-equipped ${equipFinalize.reEquippedLabels.join(", ")})`
+          : "";
+  const baseSummary = previewOnly
     ? preCommitStopReason !== null
       ? `anvil preview failed (${preCommitStopReason}) for ${input.name}`
       : previewResult === null
         ? `anvil preview: no valid result for ${input.name}`
         : `anvil preview: ${formatObservedItemLabel(previewResult)} (cost=${repairCost ?? "unknown"} lvl, xp_lvl=${levelBefore ?? "unknown"})`
-    : completed && resultItem !== undefined && resultItem !== null
+    : workstationCompleted && resultItem !== undefined && resultItem !== null
       ? `anvil ${request.expectedBlock}: ${input.name} -> ${formatObservedItemLabel(resultItem)}${repairCost !== null ? ` (${repairCost} lvl)` : ""}`
       : `anvil ${request.expectedBlock}: ${input.name}${request.rename === undefined ? "" : ` -> ${request.rename}`}${preCommitStopReason !== null ? ` (${preCommitStopReason})` : ""}`;
+  const summary = `${baseSummary}${equipSummarySuffix}`;
+  const destObservedAlready =
+    equipFinalize !== null &&
+    destinationRef !== undefined &&
+    equipFinalize.observedEffects.some((effect) => effect.target === slotRefKey(destinationRef));
   return outcome({
     status: interrupted ? "unknown" : completed ? "completed" : "failed",
     sdkOutcome: interrupted ? "unknown" : "returned",
@@ -4096,7 +5008,9 @@ export async function executeAnvil(
       ? null
       : interrupted
         ? execution.abortCause() ?? "aborted"
-        : preCommitStopReason ?? "anvil_unconfirmed",
+        : workstationCompleted && equipFinalize !== null && !equipFinalize.allConfirmed
+          ? "re_equip_failed"
+          : preCommitStopReason ?? "anvil_unconfirmed",
     expectedEffects: Object.freeze(
       destinationRef === undefined
         ? []
@@ -4109,9 +5023,10 @@ export async function executeAnvil(
           ]
     ),
     observedEffects: Object.freeze([
-      ...(destinationRef === undefined
+      ...(destinationRef === undefined || destObservedAlready
         ? []
-        : [observedSlotEffect(destinationRef, resultItem, execution.now())]),
+        : [observedSlotEffect(destinationRef, finalResultItem, execution.now())]),
+      ...(equipFinalize?.observedEffects ?? []),
       ...(levelBefore !== null && levelAfter !== null
         ? [
             Object.freeze({
@@ -4130,7 +5045,7 @@ export async function executeAnvil(
     window: windowEvidenceAnvil,
     effectAccounting: Object.freeze({
       consumed: Object.freeze(
-        !previewOnly && completed
+        !previewOnly && workstationCompleted
           ? deltas
               .filter(
                 (entry) =>
@@ -4144,7 +5059,7 @@ export async function executeAnvil(
       produced: Object.freeze([]),
       moved: Object.freeze([]),
       transformed: Object.freeze(
-        !previewOnly && completed ? [change(input.name, input.count, input.count)] : []
+        !previewOnly && workstationCompleted ? [change(input.name, input.count, input.count)] : []
       ),
       residual: Object.freeze(
         after.slots
@@ -4200,104 +5115,227 @@ export async function executeEnchant(
   if (typeof bot.openEnchantmentTable !== "function") {
     reject("unsupported", "the transport cannot open an enchanting table");
   }
-  const opened = await openContainer(
+  const selectedOption = (request.option ?? 0) as 0 | 1 | 2;
+  const lapisNeeded = (selectedOption + 1) as 1 | 2 | 3;
+  if (!previewOnly) {
+    validateContainerPlayerSlot(
+      bot,
+      request.lapis!,
+      "slot_unavailable",
+      "the lapis",
+      "source",
+      "an enchanting_table window"
+    );
+  }
+  const enchantOpener = (block: unknown) =>
+    bot.openEnchantmentTable?.(block) ??
+    Promise.reject(new Error("openEnchantmentTable unavailable"));
+  const enchantTarget: MinecraftContainerTarget = {
+    position: request.position,
+    expectedBlock: request.expectedBlock,
+  };
+  const enchantReserved: number[] = [];
+  if (!previewOnly && request.lapis?.namespace === "player" && request.lapis.slot >= 9 && request.lapis.slot <= 44) {
+    enchantReserved.push(request.lapis.slot);
+  }
+  const stageResult = await stageWorkstationEquipment({
     execution,
     context,
-    { position: request.position, expectedBlock: request.expectedBlock },
+    stationLabel: "an enchanting_table window",
+    openTarget: enchantTarget,
+    opener: enchantOpener,
+    sources: [
+      {
+        ref: request.item,
+        role: "the enchanting item",
+        emptyCode: "item_slot_empty",
+        unavailableCode: "slot_unavailable",
+        checkEnchantable: true,
+      },
+    ],
+    destination: previewOnly ? undefined : request.destination,
+    reservedSlots: enchantReserved,
+    precheckClosed: !previewOnly
+      ? () => {
+          if (request.lapis?.namespace === "player") {
+            const lapisHeld = readPlayerSlotFallback(bot, request.lapis);
+            if (lapisHeld === null) {
+              reject("lapis_slot_empty", "the lapis slot is empty");
+            }
+            if (lapisHeld !== undefined) {
+              if (lapisHeld.name !== "lapis_lazuli") {
+                reject("invalid_lapis", `expected lapis_lazuli, got ${lapisHeld.name}`);
+              }
+              if (lapisHeld.count < lapisNeeded) {
+                reject(
+                  "insufficient_lapis",
+                  `option ${selectedOption} needs ${lapisNeeded} lapis_lazuli, slot holds ${lapisHeld.count}`
+                );
+              }
+            }
+          }
+          if (
+            request.destination?.namespace === "player" &&
+            request.destination.slot >= 9 &&
+            request.destination.slot <= 44
+          ) {
+            const destHeld = readPlayerSlotFallback(bot, request.destination);
+            const sameAsItem =
+              request.item.namespace === "player" && request.item.slot === request.destination.slot;
+            const sameAsLapis =
+              request.lapis?.namespace === "player" && request.lapis.slot === request.destination.slot;
+            const lapisCount =
+              sameAsLapis ? readPlayerSlotFallback(bot, request.lapis!)?.count : undefined;
+            const itemCount =
+              sameAsItem ? readPlayerSlotFallback(bot, request.item)?.count : undefined;
+            const destWillClear =
+              (sameAsItem && itemCount === 1) || (sameAsLapis && lapisCount === lapisNeeded);
+            if (destHeld !== undefined && destHeld !== null && !destWillClear) {
+              reject(
+                "destination_mismatch",
+                `the enchant destination slot holds ${destHeld.name} x${destHeld.count}; choose an empty slot or the item's own slot when count is 1`
+              );
+            }
+          }
+        }
+      : undefined,
+  });
+  if (stageResult.kind === "failed") {
+    return stageResult.outcome;
+  }
+  const equipmentPlan = stageResult.kind === "staged" ? stageResult.plan : null;
+  const effectiveItemRef =
+    equipmentPlan !== null && request.item.namespace === "player"
+      ? (equipmentPlan.remappedRefs.get(request.item.slot) ?? request.item)
+      : request.item;
+  const effectiveDestinationRef =
+    previewOnly || request.destination === undefined
+      ? undefined
+      : equipmentPlan?.equipDestination !== null && equipmentPlan?.equipDestination !== undefined
+        ? { namespace: "player" as const, slot: equipmentPlan.equipDestination.workSlot }
+        : request.destination;
+
+  const openRes = await openStationWithEquipmentCleanup(
+    execution,
+    context,
+    equipmentPlan,
+    enchantTarget,
     enchantmentAccepts,
-    (block) =>
-      bot.openEnchantmentTable?.(block) ??
-      Promise.reject(new Error("openEnchantmentTable unavailable"))
+    enchantOpener
   );
+  if (!openRes.ok) {
+    return openRes.outcome;
+  }
+  const opened = openRes.opened;
   const transaction = opened.transaction;
   const initial = transaction.observe();
   if (initial.inventoryStart < 2) {
-    return closeOpenedZeroClickFailure(
+    return closeOpenedAndRestoreEquipment(
       execution,
+      context,
       transaction.window,
+      equipmentPlan,
       "unexpected_window",
       "the opened window is not an enchanting table"
     );
   }
-  const itemIndex = transaction.resolve(request.item);
+  const itemIndex = transaction.resolve(effectiveItemRef);
   if (itemIndex === null) {
-    return closeOpenedZeroClickFailure(
+    return closeOpenedAndRestoreEquipment(
       execution,
+      context,
       transaction.window,
+      equipmentPlan,
       "slot_unavailable",
-      "the enchanting item slot is not addressable"
+      describeUnaddressablePlayerSlot(bot, effectiveItemRef, "the enchanting item", "source", "an enchanting_table window")
     );
   }
   const item = transaction.itemAt(itemIndex);
   if (item === undefined || item === null) {
-    return closeOpenedZeroClickFailure(
+    return closeOpenedAndRestoreEquipment(
       execution,
+      context,
       transaction.window,
+      equipmentPlan,
       "item_slot_empty",
-      "the enchanting target is empty"
+      request.item.namespace === "window"
+        ? `the enchanting target (window:${request.item.slot}) is empty; pass a player inventory slot (player:9..44) or equipped slot (5..8, 45) so enchant.operate can stage the item`
+        : "the enchanting target is empty"
     );
   }
   if ((item.enchants !== null && item.enchants.length > 0) || item.name === "enchanted_book") {
-    return closeOpenedZeroClickFailure(
+    return closeOpenedAndRestoreEquipment(
       execution,
+      context,
       transaction.window,
+      equipmentPlan,
       "item_already_enchanted",
       `${item.name} already has enchantments; an enchanting table only enchants unenchanted items (use anvil.operate to combine)`
     );
   }
-  const selectedOption = (request.option ?? 0) as 0 | 1 | 2;
-  const lapisNeeded = (selectedOption + 1) as 1 | 2 | 3;
   let lapisIndex: number | null = null;
   let lapis: MinecraftObservedItem | null = null;
   let destinationIndex: number | null = null;
   if (!previewOnly) {
     lapisIndex = transaction.resolve(request.lapis!);
-    destinationIndex = transaction.resolve(request.destination!);
+    destinationIndex = transaction.resolve(effectiveDestinationRef!);
     if (lapisIndex === null) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "slot_unavailable",
-        "the lapis slot is not addressable"
+        describeUnaddressablePlayerSlot(bot, request.lapis!, "the lapis", "source", "an enchanting_table window")
       );
     }
     if (lapisIndex === itemIndex) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "invalid_input",
         "item and lapis cannot reference the same slot"
       );
     }
     if (destinationIndex === null) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "destination_slot_unavailable",
-        "the enchant destination is not addressable"
+        describeUnaddressablePlayerSlot(bot, effectiveDestinationRef!, "the enchant destination", "destination", "an enchanting_table window")
       );
     }
     const lapisObserved = transaction.itemAt(lapisIndex);
     if (lapisObserved === undefined || lapisObserved === null) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "lapis_slot_empty",
         "the lapis slot is empty"
       );
     }
     if (lapisObserved.name !== "lapis_lazuli") {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "invalid_lapis",
         `expected lapis_lazuli, got ${lapisObserved.name}`
       );
     }
     if (lapisObserved.count < lapisNeeded) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "insufficient_lapis",
         `option ${selectedOption} needs ${lapisNeeded} lapis_lazuli, slot holds ${lapisObserved.count}`
       );
@@ -4309,9 +5347,11 @@ export async function executeEnchant(
       (destinationIndex === itemIndex && item.count === 1) ||
       (destinationIndex === lapisIndex && lapis.count === lapisNeeded);
     if (existingDest !== undefined && existingDest !== null && !destWillClear) {
-      return closeOpenedZeroClickFailure(
+      return closeOpenedAndRestoreEquipment(
         execution,
+        context,
         transaction.window,
+        equipmentPlan,
         "destination_mismatch",
         `the enchant destination slot holds ${existingDest.name} x${existingDest.count}; choose an empty slot or the item's own slot when count is 1`
       );
@@ -4494,7 +5534,7 @@ export async function executeEnchant(
   const slot1After = transaction.itemAt(1);
   const cursorAfter = transaction.cursor();
   const stagedRestored = slot0After === null && slot1After === null && cursorAfter === null;
-  const completed = previewOnly
+  const workstationCompleted = previewOnly
     ? !interrupted && preCommitStopReason === null && stagedRestored
     : !interrupted &&
       committed &&
@@ -4513,18 +5553,53 @@ export async function executeEnchant(
   } else {
     diagnostics.push("the enchanting window was left open because the cursor holds items");
   }
-  const cleanPreCommitRefusal = !interrupted && !committed && preCommitStopReason !== null && stagedRestored;
+  const equipFinalize =
+    equipmentPlan === null
+      ? null
+      : await finalizeWorkstationEquipment(execution, context, equipmentPlan, {
+          previewOnly,
+          workstationSucceeded: workstationCompleted,
+          interrupted,
+          destinationRef,
+        });
+  if (equipFinalize !== null) {
+    diagnostics.push(...equipFinalize.diagnostics);
+  }
+  const completed = workstationCompleted && (equipFinalize === null || equipFinalize.allConfirmed);
+  const finalDestinationItem =
+    equipmentPlan?.equipDestination !== null && equipmentPlan?.equipDestination !== undefined
+      ? equipFinalize?.finalDestinationItem
+      : destination;
+  const cleanPreCommitRefusal =
+    !interrupted &&
+    !committed &&
+    preCommitStopReason !== null &&
+    stagedRestored &&
+    (equipFinalize === null || equipFinalize.allConfirmed);
   const resultLabel =
     destination !== undefined && destination !== null
       ? formatObservedItemLabel(destination)
       : item.name;
-  const summary = previewOnly
+  const equipSummarySuffix =
+    equipFinalize === null
+      ? ""
+      : equipFinalize.unrestoredSummary !== null
+        ? `; ${equipFinalize.unrestoredSummary}`
+        : equipFinalize.reEquippedLabels.length > 0
+          ? ` (re-equipped ${equipFinalize.reEquippedLabels.join(", ")})`
+          : "";
+  const baseSummary = previewOnly
     ? preCommitStopReason !== null
       ? `enchant preview failed (${preCommitStopReason}) for ${item.name}`
       : `enchant preview for ${item.name} (xp_lvl=${levelBefore ?? "unknown"}): ${optionsSummary || "options unavailable"}`
-    : completed
+    : workstationCompleted
       ? `enchant option ${selectedOption} -> ${resultLabel}`
       : `enchant option ${selectedOption} on ${item.name}${preCommitStopReason !== null ? ` (${preCommitStopReason})` : ""}${optionsSummary ? `; ${optionsSummary}` : ""}`;
+  const summary = `${baseSummary}${equipSummarySuffix}`;
+  const destObservedAlready =
+    equipFinalize !== null &&
+    destinationRef !== undefined &&
+    equipFinalize.observedEffects.some((effect) => effect.target === slotRefKey(destinationRef));
   return outcome({
     status: interrupted ? "unknown" : completed ? "completed" : "failed",
     sdkOutcome: interrupted ? "unknown" : "returned",
@@ -4533,7 +5608,9 @@ export async function executeEnchant(
       ? null
       : interrupted
         ? execution.abortCause() ?? "aborted"
-        : preCommitStopReason ?? "enchant_unconfirmed",
+        : workstationCompleted && equipFinalize !== null && !equipFinalize.allConfirmed
+          ? "re_equip_failed"
+          : preCommitStopReason ?? "enchant_unconfirmed",
     expectedEffects: Object.freeze(
       destinationRef === undefined
         ? []
@@ -4545,9 +5622,10 @@ export async function executeEnchant(
           ]
     ),
     observedEffects: Object.freeze([
-      ...(destinationRef === undefined
+      ...(destinationRef === undefined || destObservedAlready
         ? []
-        : [observedSlotEffect(destinationRef, destination, execution.now())]),
+        : [observedSlotEffect(destinationRef, finalDestinationItem, execution.now())]),
+      ...(equipFinalize?.observedEffects ?? []),
       ...(levelBefore !== null && levelAfter !== null
         ? [
             Object.freeze({
@@ -4566,12 +5644,12 @@ export async function executeEnchant(
     window: windowEvidenceEnchant,
     effectAccounting: Object.freeze({
       consumed: Object.freeze(
-        !previewOnly && completed ? [change("lapis_lazuli", lapisNeeded, 0)] : []
+        !previewOnly && workstationCompleted ? [change("lapis_lazuli", lapisNeeded, 0)] : []
       ),
       produced: Object.freeze([]),
       moved: Object.freeze([]),
       transformed: Object.freeze(
-        !previewOnly && completed && destination !== undefined && destination !== null
+        !previewOnly && workstationCompleted && destination !== undefined && destination !== null
           ? [
               Object.freeze({
                 item: destination.name,
@@ -4791,7 +5869,16 @@ export async function executeBrewing(
       if (explicit !== undefined) {
         const resolved = transaction.resolve(explicit);
         if (resolved === null) {
-          stopAtStep("source_slot_unavailable", "the brewing source slot is not addressable");
+          stopAtStep(
+            "source_slot_unavailable",
+            describeUnaddressablePlayerSlot(
+              execution.bot,
+              explicit,
+              "the brewing source",
+              "source",
+              "a brewing_stand window"
+            )
+          );
         }
         return resolved;
       }
@@ -4830,7 +5917,16 @@ export async function executeBrewing(
       if (explicit !== undefined) {
         destinationIndex = transaction.resolve(explicit);
         if (destinationIndex === null) {
-          stopAtStep("slot_unavailable", `the ${slotLabel} destination slot is not addressable`);
+          stopAtStep(
+            "slot_unavailable",
+            describeUnaddressablePlayerSlot(
+              execution.bot,
+              explicit,
+              `the ${slotLabel} destination`,
+              "destination",
+              "a brewing_stand window"
+            )
+          );
           return null;
         }
       } else {

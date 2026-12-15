@@ -1,7 +1,7 @@
 {
   "ref": {
     "id": "ludens.minecraft.java.contract.enchant.operate.input",
-    "version": "2"
+    "version": "3"
   },
   "input": {
     "type": "object",
@@ -48,7 +48,8 @@
             "minimum": 0,
             "maximum": 200
           }
-        }
+        },
+        "description": "player slot 9..44, or equipped armor 5..8 / off-hand 45 (temporarily staged via 1 empty slot 9..44 and re-equipped on preview or same-slot destination)"
       },
       "lapis": {
         "type": "object",
@@ -66,7 +67,8 @@
             "minimum": 0,
             "maximum": 200
           }
-        }
+        },
+        "description": "player slot 9..44 holding lapis_lazuli (required unless previewOnly=true)"
       },
       "option": {
         "type": "number",
@@ -90,7 +92,8 @@
             "minimum": 0,
             "maximum": 200
           }
-        }
+        },
+        "description": "player slot 9..44, matching armor slot 5..8, or 45 off-hand (required unless previewOnly=true)"
       },
       "expectedEnchantment": {
         "type": "string",

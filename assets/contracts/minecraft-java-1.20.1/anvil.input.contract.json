@@ -1,7 +1,7 @@
 {
   "ref": {
     "id": "ludens.minecraft.java.contract.anvil.operate.input",
-    "version": "2"
+    "version": "3"
   },
   "input": {
     "type": "object",
@@ -50,7 +50,8 @@
             "minimum": 0,
             "maximum": 200
           }
-        }
+        },
+        "description": "player slot 9..44, or equipped armor 5..8 / off-hand 45 (temporarily staged via 1 empty slot 9..44 and re-equipped on preview or same-slot destination)"
       },
       "second": {
         "type": "object",
@@ -68,7 +69,8 @@
             "minimum": 0,
             "maximum": 200
           }
-        }
+        },
+        "description": "optional second input in player slot 9..44, or equipped 5..8 / 45 (staged via 1 empty slot 9..44)"
       },
       "rename": {
         "type": "string",
@@ -90,7 +92,8 @@
             "minimum": 0,
             "maximum": 200
           }
-        }
+        },
+        "description": "player slot 9..44, matching armor slot 5..8, or 45 off-hand (required unless previewOnly=true)"
       },
       "expectedResult": {
         "type": "object",

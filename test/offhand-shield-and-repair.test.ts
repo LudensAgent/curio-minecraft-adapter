@@ -569,12 +569,41 @@ test("item.repair template validates inputs fail-closed and combines two damaged
       false,
     ],
     [
-      "destination slot 45 rejected",
+      "worn armor firstSlot 6 and destination 6 accepted",
+      {
+        item: "iron_chestplate",
+        firstSlot: { namespace: "player", slot: 6 },
+        secondSlot: { namespace: "player", slot: 10 },
+        destination: { namespace: "player", slot: 6 },
+      },
+      true,
+    ],
+    [
+      "off-hand destination slot 45 accepted",
+      {
+        item: "shield",
+        firstSlot: { namespace: "player", slot: 45 },
+        secondSlot: { namespace: "player", slot: 10 },
+        destination: { namespace: "player", slot: 45 },
+      },
+      true,
+    ],
+    [
+      "crafting grid slot 4 rejected",
+      {
+        item: "stone_pickaxe",
+        firstSlot: { namespace: "player", slot: 4 },
+        secondSlot: { namespace: "player", slot: 10 },
+      },
+      false,
+    ],
+    [
+      "out-of-range destination slot 46 rejected",
       {
         item: "stone_pickaxe",
         firstSlot: { namespace: "player", slot: 9 },
         secondSlot: { namespace: "player", slot: 10 },
-        destination: { namespace: "player", slot: 45 },
+        destination: { namespace: "player", slot: 46 },
       },
       false,
     ],
@@ -603,6 +632,93 @@ test("item.repair template validates inputs fail-closed and combines two damaged
   assert.equal(env.slots[1], null);
   assert.equal(env.slots[2], null);
   assert.match(res.summary, /11\/131 \+ 16\/131 -> 33\/131/);
+});
+
+test("item.repair natively repairs worn armor (5..8) and off-hand (45) even with full 9..44 storage, validates armor destinations, and rolls back to worn slot", async () => {
+  const fullFiller: Record<number, ReturnType<typeof makeFakeSlot>> = {};
+  for (let slot = 9; slot <= 44; slot += 1) {
+    fullFiller[slot] = makeFakeSlot(slot, "cobblestone", { count: 64 });
+  }
+
+  // 1. Worn iron_chestplate (slot 6) + carried iron_chestplate (slot 20) with full 9..44 bag
+  const envArmor = makeInventoryBot({
+    slots: {
+      ...fullFiller,
+      6: makeFakeSlot(6, "iron_chestplate", { durabilityUsed: 200, maxDurability: 240 }),
+      20: makeFakeSlot(20, "iron_chestplate", { durabilityUsed: 180, maxDurability: 240 }),
+    },
+    simulate2x2Repair: true,
+  });
+  const resArmor = await makeRuntime(envArmor.bot).port.repair!({
+    item: "iron_chestplate",
+    firstSlot: { namespace: "player", slot: 6 },
+    secondSlot: { namespace: "player", slot: 20 },
+  });
+  assert.equal(resArmor.status, "completed", resArmor.summary);
+  assert.equal(envArmor.slots[6]?.name, "iron_chestplate");
+  assert.equal(envArmor.slots[6]?.durabilityUsed, 240 - 112); // 40 + 60 + floor(240*0.05)=12 => 112 rem
+  assert.equal(envArmor.slots[20], null);
+  assert.equal(envArmor.slots[1], null);
+  assert.equal(envArmor.slots[2], null);
+
+  // 2. Off-hand shield (slot 45) + carried shield (slot 20) with explicit destination 45
+  const envOffhand = makeInventoryBot({
+    slots: {
+      45: makeFakeSlot(45, "shield", { durabilityUsed: 300, maxDurability: 336 }),
+      20: makeFakeSlot(20, "shield", { durabilityUsed: 280, maxDurability: 336 }),
+    },
+    simulate2x2Repair: true,
+  });
+  const resOffhand = await makeRuntime(envOffhand.bot).port.repair!({
+    item: "shield",
+    firstSlot: { namespace: "player", slot: 45 },
+    secondSlot: { namespace: "player", slot: 20 },
+    destination: { namespace: "player", slot: 45 },
+  });
+  assert.equal(resOffhand.status, "completed", resOffhand.summary);
+  assert.equal(envOffhand.slots[45]?.name, "shield");
+  assert.equal(envOffhand.slots[45]?.durabilityUsed, 336 - 108); // 36 + 56 + floor(336*0.05)=16 => 108 rem
+  assert.equal(envOffhand.slots[20], null);
+
+  // 3. Incompatible armor destination rejected with zero clicks
+  const envBadDest = makeInventoryBot({
+    slots: {
+      9: makeFakeSlot(9, "stone_pickaxe", { durabilityUsed: 100, maxDurability: 131 }),
+      10: makeFakeSlot(10, "stone_pickaxe", { durabilityUsed: 100, maxDurability: 131 }),
+    },
+    simulate2x2Repair: true,
+  });
+  const resBadDest = await makeRuntime(envBadDest.bot).port.repair!({
+    item: "stone_pickaxe",
+    firstSlot: { namespace: "player", slot: 9 },
+    secondSlot: { namespace: "player", slot: 10 },
+    destination: { namespace: "player", slot: 6 },
+  });
+  assert.equal(resBadDest.status, "rejected", resBadDest.summary);
+  assert.equal(resBadDest.stopReason, "destination_slot_unavailable");
+  assert.match(resBadDest.summary, /torso armor slot.*cannot hold stone_pickaxe/);
+  assert.equal(envBadDest.clickCalls.length, 0);
+
+  // 4. Missing output rolls back grid slots 1->6 and 2->20 even when 9..44 is completely full
+  const envRollback = makeInventoryBot({
+    slots: {
+      ...fullFiller,
+      6: makeFakeSlot(6, "iron_chestplate", { durabilityUsed: 200, maxDurability: 240 }),
+      20: makeFakeSlot(20, "iron_chestplate", { durabilityUsed: 180, maxDurability: 240 }),
+    },
+    simulate2x2Repair: false,
+  });
+  const resRollback = await makeRuntime(envRollback.bot).port.repair!({
+    item: "iron_chestplate",
+    firstSlot: { namespace: "player", slot: 6 },
+    secondSlot: { namespace: "player", slot: 20 },
+  });
+  assert.equal(resRollback.status, "failed", resRollback.summary);
+  assert.equal(resRollback.stopReason, "repair_result_missing");
+  assert.equal(envRollback.slots[6]?.name, "iron_chestplate");
+  assert.equal(envRollback.slots[20]?.name, "iron_chestplate");
+  assert.equal(envRollback.slots[1], null);
+  assert.equal(envRollback.slots[2], null);
 });
 
 test("item.repair enforces enchantment guard, damageability, grid/cursor/container checks, and missing-result rollback", async () => {

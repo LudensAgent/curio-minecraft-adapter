@@ -1,14 +1,14 @@
 {
   "ref": {
     "id": "ludens.minecraft.java.contract.item.repair.input",
-    "version": "1"
+    "version": "2"
   },
   "input": {
     "type": "object",
     "fields": {
       "item": {
         "type": "string",
-        "description": "exact damageable Minecraft item name present in both slots (e.g. stone_pickaxe, iron_pickaxe, shield)"
+        "description": "exact damageable Minecraft item name present in both slots (e.g. stone_pickaxe, iron_chestplate, shield)"
       },
       "firstSlot": {
         "type": "object",
@@ -22,11 +22,11 @@
           "slot": {
             "type": "number",
             "integer": true,
-            "minimum": 9,
+            "minimum": 5,
             "maximum": 45
           }
         },
-        "description": "first player inventory slot containing the damaged item"
+        "description": "first player slot (5..8 armor, 9..44 inventory/hotbar, 45 off-hand) holding the damaged item"
       },
       "secondSlot": {
         "type": "object",
@@ -40,11 +40,11 @@
           "slot": {
             "type": "number",
             "integer": true,
-            "minimum": 9,
+            "minimum": 5,
             "maximum": 45
           }
         },
-        "description": "second distinct player inventory slot containing the same item"
+        "description": "second distinct player slot (5..8 armor, 9..44 inventory/hotbar, 45 off-hand) holding the same item"
       },
       "destination": {
         "type": "object",
@@ -58,11 +58,11 @@
           "slot": {
             "type": "number",
             "integer": true,
-            "minimum": 9,
-            "maximum": 44
+            "minimum": 5,
+            "maximum": 45
           }
         },
-        "description": "optional empty (or equal to firstSlot/secondSlot) player inventory slot for the repaired item"
+        "description": "optional player slot (9..44, matching armor slot 5..8, or 45 off-hand; defaults to firstSlot if <=44 else secondSlot)"
       },
       "allowStripEnchantments": {
         "type": "boolean",

@@ -4529,3 +4529,58 @@ test("furnace wait_output fast-fails stalled smelting with factual slot/telemetr
     assert.doesNotMatch(result.summary, /a different item in window:2 blocks smelting/);
   });
 });
+
+test("equipment slot diagnostics and armor cursor-recovery hint surface exact slot, item, and recovery action", async (t) => {
+  await t.test("cursor_occupied suggests matching empty armor slot (player:6) when holding armor with full 9..44", async (sub) => {
+    const { adapter, bot } = await setup({
+      items: Array.from({ length: 36 }, (_, offset) => item("oak_planks", 64, 9 + offset, 100)),
+    });
+    sub.after(() => adapter.shutdown());
+    bot.inventory.selectedItem = item("iron_chestplate", 1, -1, 307);
+
+    const rejected = await adapter.actions.transfer({
+      source: { namespace: "player", slot: 9 },
+      destination: { namespace: "player", slot: 10 },
+      count: 1,
+    });
+    assert.equal(rejected.status, "rejected", rejected.summary);
+    assert.equal(rejected.stopReason, "cursor_occupied");
+    assert.match(rejected.summary, /no empty player slots \(9\.\.44\)/);
+    assert.match(rejected.summary, /matching torso armor slot \(player:6\) is empty/);
+    assert.ok(
+      rejected.summary.includes('window.click({ slot: { namespace: "player", slot: 6 }, button: 0, mode: 0 })'),
+      rejected.summary
+    );
+  });
+
+  await t.test("window.click and container item.transfer emit actionable unequip diagnostics for worn armor", async (sub) => {
+    const { adapter, bot } = await setup({
+      items: [item("iron_chestplate", 1, 6, 307)],
+      blocks: [block("chest", CHEST)],
+    });
+    sub.after(() => adapter.shutdown());
+
+    const preOpen = await adapter.actions.transfer({
+      container: { position: CHEST, expectedBlock: "chest" },
+      source: { namespace: "player", slot: 6 },
+      destination: { namespace: "window", slot: 0 },
+      count: 1,
+    });
+    assert.equal(preOpen.status, "rejected", preOpen.summary);
+    assert.equal(preOpen.stopReason, "source_slot_unavailable");
+    assert.match(preOpen.summary, /player slot 6 \(equipped torso, holds iron_chestplate\)/);
+    assert.ok(preOpen.summary.includes('item.equip({ item: "empty", destination: "torso" })'), preOpen.summary);
+    assert.match(preOpen.summary, /empty slots: 9, 10, 11/);
+
+    await bot.openBlock(block("chest", CHEST));
+    const clicked = await adapter.actions.windowClick({
+      slot: { namespace: "player", slot: 6 },
+      button: 0,
+      mode: 0,
+    });
+    assert.equal(clicked.status, "rejected", clicked.summary);
+    assert.equal(clicked.stopReason, "slot_unavailable");
+    assert.match(clicked.summary, /player slot 6 \(equipped torso, holds iron_chestplate\)/);
+    assert.ok(clicked.summary.includes('item.equip({ item: "empty", destination: "torso" })'), clicked.summary);
+  });
+});
