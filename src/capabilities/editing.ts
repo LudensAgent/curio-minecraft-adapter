@@ -51,6 +51,7 @@ import { isProtectedEditBlock } from "../navigation/edit-assist.ts";
 import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
 import {
+  formatCropAgeBreakdown,
   isBlockVisuallyObserved,
   isCaveVineBlock,
   isOpaqueOcclusionBlock,
@@ -4520,7 +4521,7 @@ export async function gather(
         });
       const matureCandidates: MinecraftBlockPosition[] = [];
       let immatureCount = 0;
-      let maxImmatureAge = -1;
+      const immatureAgeCounts = new Map<number, number>();
       if (maxAge !== undefined || requireBerries) {
         for (let i = 0; i < observedCandidates.length; i += MAX_BLOCK_READS) {
           const { facts } = deps.body.readBlocks(observedCandidates.slice(i, i + MAX_BLOCK_READS));
@@ -4535,7 +4536,9 @@ export async function gather(
               if (age === maxAge) matureCandidates.push(fact.position);
               else if (age < maxAge) {
                 immatureCount += 1;
-                if (age > maxImmatureAge) maxImmatureAge = age;
+                if (Number.isInteger(age) && age >= 0) {
+                  immatureAgeCounts.set(age, (immatureAgeCounts.get(age) ?? 0) + 1);
+                }
               }
             }
           }
@@ -4625,7 +4628,9 @@ export async function gather(
           }
         }
         const immatureAgeNote =
-          maxAge !== undefined && maxImmatureAge >= 0 ? `, max age ${maxImmatureAge}/${maxAge}` : "";
+          maxAge !== undefined && immatureAgeCounts.size > 0
+            ? `, ages: ${formatCropAgeBreakdown(immatureAgeCounts, maxAge)}`
+            : "";
         const immatureDropFact = IMMATURE_CROP_DROP_FACT.get(bareBlock);
         const immatureDropSuffix = immatureDropFact === undefined ? "" : `; ${immatureDropFact}`;
         if (minedCells.length === 0 && lastBlockerMessage === null && immatureCount > 0) {

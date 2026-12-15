@@ -209,7 +209,7 @@ export function readCaveVineBerriesState(
   return null;
 }
 
-const CROP_MAX_AGE: Readonly<Record<string, number>> = Object.freeze({
+export const CROP_MAX_AGE: Readonly<Record<string, number>> = Object.freeze({
   wheat: 7,
   carrots: 7,
   potatoes: 7,
@@ -221,7 +221,7 @@ const CROP_MAX_AGE: Readonly<Record<string, number>> = Object.freeze({
   cocoa: 2,
 });
 
-function nonNegativeIntProperty(
+export function readNonNegativeIntProperty(
   properties: Readonly<Record<string, unknown>> | null | undefined,
   key: string
 ): number | null {
@@ -238,6 +238,27 @@ function nonNegativeIntProperty(
 }
 
 /**
+ * Formats observed crop age counts in descending age order, e.g.
+ * `6/7 x1, 5/7 x3, 1/7 x4`.
+ */
+export function formatCropAgeBreakdown(
+  ageCounts: ReadonlyMap<number, number>,
+  maxAge: number,
+  options?: { readonly markMature?: boolean }
+): string {
+  const markMature = options?.markMature === true;
+  return [...ageCounts.entries()]
+    .filter(([age, count]) => Number.isInteger(age) && age >= 0 && count > 0)
+    .sort((left, right) => right[0] - left[0])
+    .map(([age, count]) =>
+      markMature && age >= maxAge
+        ? `${age}/${maxAge}(mature) x${count}`
+        : `${age}/${maxAge} x${count}`
+    )
+    .join(", ");
+}
+
+/**
  * Formats a concise block label with known state. Missing or unrecognized
  * properties leave the label unchanged.
  */
@@ -247,19 +268,19 @@ export function formatBlockLabelWithState(
 ): string {
   const maxAge = CROP_MAX_AGE[name];
   if (maxAge !== undefined) {
-    const age = nonNegativeIntProperty(properties, "age");
+    const age = readNonNegativeIntProperty(properties, "age");
     if (age !== null && age <= maxAge) {
       return `${name}(age=${age}/${maxAge}${age >= maxAge ? ",mature" : ""})`;
     }
   }
   if (name === "farmland") {
-    const moisture = nonNegativeIntProperty(properties, "moisture");
+    const moisture = readNonNegativeIntProperty(properties, "moisture");
     if (moisture !== null && moisture <= 7) {
       return `farmland(moisture=${moisture}/7${moisture === 0 ? ",dry" : ""})`;
     }
   }
   if (name === "water" || name === "lava") {
-    const level = nonNegativeIntProperty(properties, "level");
+    const level = readNonNegativeIntProperty(properties, "level");
     if (level !== null && level <= 15) {
       if (level === 0) return `${name}(source)`;
       if (level <= 7) return `${name}(flowing,level=${level})`;
@@ -275,13 +296,13 @@ export function formatBlockLabelWithState(
     if (open !== null) return `${name}(${open ? "open" : "closed"})`;
   }
   if (name === "composter") {
-    const level = nonNegativeIntProperty(properties, "level");
+    const level = readNonNegativeIntProperty(properties, "level");
     if (level !== null && level <= 8) {
       return `composter(level=${level}/8${level === 8 ? ",ready" : ""})`;
     }
   }
   if (name.endsWith("_sapling")) {
-    const stage = nonNegativeIntProperty(properties, "stage");
+    const stage = readNonNegativeIntProperty(properties, "stage");
     if (stage !== null && stage <= 1) {
       return `${name}(stage=${stage})`;
     }
@@ -473,7 +494,7 @@ export function partialFlowingLavaHeight(
 ): number | null {
   if (name !== "lava" && name !== "flowing_lava") return null;
   if (blockAbove === "lava" || blockAbove === "flowing_lava") return null;
-  const level = nonNegativeIntProperty(properties, "level");
+  const level = readNonNegativeIntProperty(properties, "level");
   if (level === null || level < 1 || level > 7) return null;
   return (8 - level) / 9;
 }
@@ -512,7 +533,7 @@ function targetVisualTopY(
   if (name !== "lava" && name !== "flowing_lava") return 1;
   const above = readName(target.x, target.y + 1, target.z);
   if (above === "lava" || above === "flowing_lava") return 1;
-  const level = nonNegativeIntProperty(readProperties?.(target.x, target.y, target.z), "level");
+  const level = readNonNegativeIntProperty(readProperties?.(target.x, target.y, target.z), "level");
   if (level === null || level >= 8) return 1;
   return (8 - level) / 9;
 }

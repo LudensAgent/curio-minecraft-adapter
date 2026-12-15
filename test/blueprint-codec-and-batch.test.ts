@@ -633,9 +633,9 @@ test("block.gather can target only mature crops", async (t) => {
         assert.equal(result.stopReason, "no_observed_target");
         assert.equal(
           result.summary,
-          "no mature wheat within 3 blocks (2 immature wheat block(s) observed within radius, max age 3/7, skipped by matureOnly=true; immature wheat (age < 7) drops only wheat_seeds and 0 wheat when broken)"
+          "no mature wheat within 3 blocks (2 immature wheat block(s) observed within radius, ages: 3/7 x1, 0/7 x1, skipped by matureOnly=true; immature wheat (age < 7) drops only wheat_seeds and 0 wheat when broken)"
         );
-        assert.doesNotMatch(result.summary, /direct line of sight|clear occlusion/);
+        assert.doesNotMatch(result.summary, /direct line of sight|clear occlusion|max age/);
       }
       if (scenario.name === "wheat" && scenario.matureOnly === false) {
         assert.match(
@@ -646,6 +646,68 @@ test("block.gather can target only mature crops", async (t) => {
       } else if (scenario.name === "wheat" && scenario.mined.length > 0) {
         assert.doesNotMatch(result.summary, /was immature|were immature/);
       }
+    });
+  }
+});
+
+test("block.gather matureOnly reports exact immature crop age distribution instead of max-age-only summary", async (t) => {
+  const cases = [
+    {
+      label: "mixed wheat field with 1 near-ripe stalk and 6 young stalks",
+      blockName: "wheat",
+      ages: [6, 5, 1, 1, 1, 0, 0],
+      requestCount: 16,
+      expectedStatus: "blocked" as const,
+      expectedMined: 0,
+      expectedPattern: /7 immature wheat block\(s\) observed within radius, ages: 6\/7 x1, 5\/7 x1, 1\/7 x3, 0\/7 x2, skipped by matureOnly=true/,
+    },
+    {
+      label: "partial harvest reports remaining immature distribution",
+      blockName: "wheat",
+      ages: [7, 6, 1, 1, 0],
+      requestCount: 8,
+      expectedStatus: "partial" as const,
+      expectedMined: 1,
+      expectedPattern: /4 immature wheat block\(s\) observed within radius, ages: 6\/7 x1, 1\/7 x2, 0\/7 x1 were skipped by matureOnly=true/,
+    },
+    {
+      label: "nether_wart uses max age 3 in distribution",
+      blockName: "nether_wart",
+      ages: [2, 1, 1, 0],
+      requestCount: 8,
+      expectedStatus: "blocked" as const,
+      expectedMined: 0,
+      expectedPattern: /4 immature nether_wart block\(s\) observed within radius, ages: 2\/3 x1, 1\/3 x2, 0\/3 x1, skipped by matureOnly=true/,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const cropBlocks = row.ages.map((age, index) =>
+        block(row.blockName, { x: 1 + (index % 3), y: 64, z: Math.floor(index / 3) }, {
+          boundingBox: "empty",
+          props: { age },
+        })
+      );
+      const airBlocks = [0, 1, 2, 3].flatMap((x) =>
+        [0, 1, 2].flatMap((z) => [65, 66].map((y) => block("air", { x, y, z })))
+      );
+      const transport = createActionTransport({ blocks: [...airBlocks, ...cropBlocks] });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      const result = await createMinecraftCapabilities({ body: adapter }).gather({
+        block: row.blockName,
+        count: row.requestCount,
+        matureOnly: true,
+        collectDrops: false,
+        maxRadius: 4,
+        authorization: { edit: true },
+      });
+      assert.equal(result.status, row.expectedStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.minedCells.length, row.expectedMined, `${row.label}: ${result.summary}`);
+      assert.match(result.summary, row.expectedPattern, `${row.label}: ${result.summary}`);
+      assert.doesNotMatch(result.summary, /max age/, `${row.label}: ${result.summary}`);
     });
   }
 });

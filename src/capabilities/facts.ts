@@ -42,11 +42,14 @@ import {
 } from "./common.ts";
 import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
 import {
+  CROP_MAX_AGE,
   findFirstLineOfSightBlocker,
   formatBlockLabelWithState,
+  formatCropAgeBreakdown,
   isBlockVisuallyObserved,
   isOpaqueOcclusionBlock,
   MAX_BLOCK_READS,
+  readNonNegativeIntProperty,
   type MinecraftBlockReadFact,
 } from "../perception/blocks.ts";
 import type { MinecraftCapabilityDependencies } from "./types.ts";
@@ -2112,6 +2115,10 @@ function isInspectNotableBlock(rawName: string): boolean {
   const name = rawName.toLowerCase().replace(/^minecraft:/, "");
   return (
     INSPECT_NOTABLE_BLOCKS.test(name) ||
+    CROP_MAX_AGE[name] !== undefined ||
+    name === "farmland" ||
+    name === "pitcher_crop" ||
+    name === "torchflower_crop" ||
     STATION_BLOCKS.has(name) ||
     isContainerAnchorBlock(name) ||
     isPlaceFixtureBlock(name)
@@ -2376,7 +2383,18 @@ export function inspectBox(
     let occludedCount = 0;
     const occludedCoords: MinecraftBlockPosition[] = [];
     let notLoadedCount = 0;
-    const solidCoordsByBlock = new Map<string, { notable: boolean; coords: MinecraftBlockPosition[] }>();
+    const solidCoordsByBlock = new Map<
+      string,
+      {
+        notable: boolean;
+        coords: MinecraftBlockPosition[];
+        cropGroup?: {
+          readonly maxAge: number;
+          readonly ageCounts: Map<number, number>;
+          unknownCount: number;
+        };
+      }
+    >();
     const stairCells: MinecraftBlockPosition[] = [];
 
     for (const pos of positions) {
@@ -2410,13 +2428,38 @@ export function inspectBox(
         maxEmptyY = Math.max(maxEmptyY, pos.y);
       } else {
         if (fact.block.endsWith("_stairs")) stairCells.push(pos);
-        const blockLabel = formatBlockLabelWithState(fact.block, fact.properties);
-        let group = solidCoordsByBlock.get(blockLabel);
-        if (group === undefined) {
-          group = { notable: isInspectNotableBlock(fact.block), coords: [] };
-          solidCoordsByBlock.set(blockLabel, group);
+        const bareName = fact.block.toLowerCase().replace(/^minecraft:/, "");
+        const cropMaxAge = CROP_MAX_AGE[bareName];
+        if (cropMaxAge !== undefined) {
+          let group = solidCoordsByBlock.get(fact.block);
+          if (group === undefined) {
+            group = {
+              notable: true,
+              coords: [],
+              cropGroup: {
+                maxAge: cropMaxAge,
+                ageCounts: new Map(),
+                unknownCount: 0,
+              },
+            };
+            solidCoordsByBlock.set(fact.block, group);
+          }
+          group.coords.push(pos);
+          const age = readNonNegativeIntProperty(fact.properties, "age");
+          if (age !== null && age <= cropMaxAge) {
+            group.cropGroup!.ageCounts.set(age, (group.cropGroup!.ageCounts.get(age) ?? 0) + 1);
+          } else {
+            group.cropGroup!.unknownCount += 1;
+          }
+        } else {
+          const blockLabel = formatBlockLabelWithState(fact.block, fact.properties);
+          let group = solidCoordsByBlock.get(blockLabel);
+          if (group === undefined) {
+            group = { notable: isInspectNotableBlock(fact.block), coords: [] };
+            solidCoordsByBlock.set(blockLabel, group);
+          }
+          group.coords.push(pos);
         }
-        group.coords.push(pos);
       }
       if (!includeEmpty && empty) {
         continue;
@@ -2462,7 +2505,19 @@ export function inspectBox(
           left[0].localeCompare(right[0])
       )
       .filter(([, group], index) => group.notable || index < 6)
-      .map(([name, { coords }]) => {
+      .map(([name, { coords, cropGroup }]) => {
+        let displayName = name;
+        if (cropGroup !== undefined) {
+          const { maxAge, ageCounts, unknownCount } = cropGroup;
+          if (ageCounts.size === 1 && unknownCount === 0) {
+            const [[onlyAge]] = [...ageCounts.entries()];
+            displayName = `${name}(age=${onlyAge}/${maxAge}${onlyAge! >= maxAge ? ",mature" : ""})`;
+          } else if (ageCounts.size > 0) {
+            const breakdown = formatCropAgeBreakdown(ageCounts, maxAge, { markMature: true });
+            const unknownNote = unknownCount > 0 ? `, unknown x${unknownCount}` : "";
+            displayName = `${name}(ages: ${breakdown}${unknownNote})`;
+          }
+        }
         const sampledCoords =
           coords.length <= maxCoordsPerBlock
             ? coords
@@ -2483,11 +2538,11 @@ export function inspectBox(
           coords.length > maxCoordsPerBlock
             ? `,+${coords.length - maxCoordsPerBlock}`
             : "";
-        if (coords.length < 4) return `${name}x${coords.length}@${shown}${more}`;
+        if (coords.length < 4) return `${displayName}x${coords.length}@${shown}${more}`;
         const { maxY, text } = summarizeBlockSpan(coords);
         // A cell on the ceiling has no in-box observation immediately above it.
         const clipped = maxY === request.max.y ? ",top_clipped" : "";
-        return `${name}x${coords.length}[${text}${clipped}]@${shown}${more}`;
+        return `${displayName}x${coords.length}[${text}${clipped}]@${shown}${more}`;
       })
       .join("; ");
     const stairs = stairCells.map((position) => ({ position, distance: distanceToCell(position) }))

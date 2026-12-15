@@ -554,6 +554,95 @@ test("world.inspect_box enforces zero-xray 3D DDA visibility, extracts key block
   await adapter.shutdown();
 });
 
+test("world.inspect_box aggregates age-staged crops into one notable age-distribution group and retains farmland ahead of bulk terrain", async (t) => {
+  const cases = [
+    {
+      label: "mixed-age wheat field plus hydrated farmland stays visible despite 6+ bulk and fixture groups",
+      wheatAges: [6, 5, 5, 1, 1, 1, 0] as readonly (number | undefined)[],
+      moisture: 7,
+      expectedFragments: [
+        "wheat(ages: 6/7 x1, 5/7 x2, 1/7 x3, 0/7 x1)x7",
+        "farmland(moisture=7/7)x7",
+      ],
+      absentFragments: ["wheat(age=6/7)x1", "wheat(age=1/7)x3"],
+    },
+    {
+      label: "mixed mature and immature wheat marks mature bucket explicitly",
+      wheatAges: [7, 7, 6, 1] as readonly (number | undefined)[],
+      moisture: 7,
+      expectedFragments: [
+        "wheat(ages: 7/7(mature) x2, 6/7 x1, 1/7 x1)x4",
+        "farmland(moisture=7/7)x4",
+      ],
+      absentFragments: ["wheat(age=7/7,mature)x2"],
+    },
+    {
+      label: "uniform-age wheat keeps single-state label format",
+      wheatAges: [3, 3, 3] as readonly (number | undefined)[],
+      moisture: 0,
+      expectedFragments: [
+        "wheat(age=3/7)x3",
+        "farmland(moisture=0/7,dry)x3",
+      ],
+      absentFragments: ["wheat(ages:"],
+    },
+    {
+      label: "mixed known and unknown wheat ages appends unknown bucket",
+      wheatAges: [6, undefined] as readonly (number | undefined)[],
+      moisture: 7,
+      expectedFragments: [
+        "wheat(ages: 6/7 x1, unknown x1)x2",
+        "farmland(moisture=7/7)x2",
+      ],
+      absentFragments: ["wheat(age=6/7)x1"],
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (sub) => {
+      const blocks = [
+        // Open air around elevated observer at (0.5, 65, 0.5) and above the entire inspected plot.
+        ...[0, 1, 2, 3, 4, 5, 6, 7].flatMap((x) =>
+          [-3, -2, -1, 0, 1, 2].flatMap((z) =>
+            [63, 64, 65, 66].map((y) => block("air", { x, y, z }, { boundingBox: "empty", diggable: false }))
+          )
+        ),
+        // Populate 6+ bulk and notable terrain groups at y=62 so non-notable groups would be evicted past index 6.
+        ...(["grass_block", "dirt", "stone", "cobblestone", "oak_planks", "water"] as const).flatMap((name, idx) =>
+          [-2, -1, 0, 1, 2].map((dz) =>
+            block(name, { x: 2 + idx, y: 62, z: dz }, name === "water" ? { boundingBox: "empty", props: { level: 0 } } : {})
+          )
+        ),
+        block("wall_torch", { x: 4, y: 63, z: -3 }, { boundingBox: "empty", props: { facing: "east" } }),
+        ...row.wheatAges.flatMap((age, idx) => {
+          const x = 2 + (idx % 4);
+          const z = -1 + Math.floor(idx / 4);
+          return [
+            block("farmland", { x, y: 63, z }, { props: { moisture: row.moisture } }),
+            block("wheat", { x, y: 64, z }, { boundingBox: "empty", props: age === undefined ? {} : { age } }),
+          ];
+        }),
+      ];
+      const transport = createActionTransport({ blocks, position: { x: 0.5, y: 65, z: 0.5 } });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      sub.after(() => adapter.shutdown());
+      const result = createMinecraftCapabilities({ body: adapter }).inspectBox({
+        min: { x: 2, y: 62, z: -3 },
+        max: { x: 7, y: 65, z: 2 },
+        includeProperties: true,
+      });
+      assert.equal(result.status, "completed", `${row.label}: ${result.summary}`);
+      for (const fragment of row.expectedFragments) {
+        assert.ok(result.summary.includes(fragment), `${row.label}: missing "${fragment}" in "${result.summary}"`);
+      }
+      for (const absent of row.absentFragments) {
+        assert.ok(!result.summary.includes(absent), `${row.label}: unexpected "${absent}" in "${result.summary}"`);
+      }
+    });
+  }
+});
+
 test("block.place_torch auto-selects a visible non-ceiling support when support/face are omitted", async () => {
   const blocks = [
     block("stone", { x: 0, y: 63, z: 0 }),
