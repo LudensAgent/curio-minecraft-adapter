@@ -1152,6 +1152,7 @@ interface RunState {
   entryHeldDigTool: string | null;
   mainInventoryToolMoved: boolean;
   changedCells: number;
+  insertedCells: number;
   changedSections: number;
   lastSighting: MinecraftNavigationSighting | null;
   lastFrontier: MinecraftRouteFrontierResult["frontier"] | null;
@@ -2226,11 +2227,14 @@ export function createMinecraftNavigation(
           .join("; ");
         state.diagnostics.push(`spatial ingestion rejected (${report.rejected}): ${detail}`);
       }
+      const insertedCells = report.insertedCells ?? report.changedCells;
       state.changedCells += report.changedCells;
+      state.insertedCells += insertedCells;
       state.changedSections += report.changedSections;
       return Object.freeze({
         accepted: report.accepted,
         changedCells: report.changedCells,
+        insertedCells,
         changedSections: report.changedSections,
         gaps: report.gaps,
         ok: report.ok,
@@ -5060,6 +5064,7 @@ export function createMinecraftNavigation(
             ? 0
             : round2(feet.y - state.startPose.y),
         changedCells: state.changedCells,
+        insertedCells: state.insertedCells,
         changedSections: state.changedSections,
         frontierProbes: state.used.frontierProbes,
       }),
@@ -5077,7 +5082,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.changedCells}; segments=${state.segments.length}${doorway === undefined ? "" : `; nearbyDoorway=${doorway}`}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${detail}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.insertedCells}; segments=${state.segments.length}${doorway === undefined ? "" : `; nearbyDoorway=${doorway}`}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${detail}`,
     });
   }
 
@@ -5283,6 +5288,7 @@ export function createMinecraftNavigation(
       entryHeldDigTool: null,
       mainInventoryToolMoved: false,
       changedCells: 0,
+      insertedCells: 0,
       changedSections: 0,
       lastSighting: null,
       lastFrontier: null,

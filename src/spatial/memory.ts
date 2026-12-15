@@ -442,6 +442,7 @@ function emptyVisionReport(
     rejections: Object.freeze([Object.freeze({ code, detail, count: 1 })]),
     changedSections: 0,
     changedCells: 0,
+    insertedCells: 0,
     gaps: 0,
     ok: false,
     surfacesAccepted: 0,
@@ -514,6 +515,7 @@ function emptyReport(
     rejections: Object.freeze([Object.freeze({ code, detail, count: 1 })]),
     changedSections: 0,
     changedCells: 0,
+    insertedCells: 0,
     gaps: 0,
     ok: false,
   });
@@ -1836,6 +1838,24 @@ export function createMinecraftSpatialMemory(
     };
   }
 
+  function summarizeChangeReport(change: ChangeReport | null): {
+    readonly changedSections: number;
+    readonly changedCells: number;
+    readonly insertedCells: number;
+  } {
+    let changedSections = 0;
+    let changedCells = 0;
+    let insertedCells = 0;
+    for (const section of change?.sections ?? []) {
+      if (section.invalidated) changedSections += 1;
+      for (const cell of section.cells) {
+        if (cell.kind !== "refreshed") changedCells += 1;
+        if (cell.kind === "inserted") insertedCells += 1;
+      }
+    }
+    return { changedSections, changedCells, insertedCells };
+  }
+
   function ingestReport(
     attempted: number,
     rejections: RejectionCollector,
@@ -1844,9 +1864,7 @@ export function createMinecraftSpatialMemory(
     gaps: number,
     accepted: number
   ): MinecraftSpatialIngestReport {
-    const changedSections = change?.sections.length ?? 0;
-    let changedCells = 0;
-    for (const section of change?.sections ?? []) changedCells += section.cells.length;
+    const { changedSections, changedCells, insertedCells } = summarizeChangeReport(change);
     const rejectionList = rejections.list();
     const rejected = rejections.total;
     ingestionRejections += rejected;
@@ -1858,6 +1876,7 @@ export function createMinecraftSpatialMemory(
       rejections: rejectionList,
       changedSections,
       changedCells,
+      insertedCells,
       gaps,
       ok: rejected === 0,
     });
@@ -3185,11 +3204,7 @@ export function createMinecraftSpatialMemory(
     readonly surfaceOverflow: number;
     readonly airOverflow: number;
   }): MinecraftSpatialVisionIngestReport {
-    const changedSections = input.change?.sections.length ?? 0;
-    let changedCells = 0;
-    for (const section of input.change?.sections ?? []) {
-      changedCells += section.cells.length;
-    }
+    const { changedSections, changedCells, insertedCells } = summarizeChangeReport(input.change);
     const rejected = input.rejections.total;
     ingestionRejections += rejected;
     return Object.freeze({
@@ -3200,6 +3215,7 @@ export function createMinecraftSpatialMemory(
       rejections: input.rejections.list(),
       changedSections,
       changedCells,
+      insertedCells,
       gaps: input.gaps,
       ok: rejected === 0,
       surfacesAccepted: input.surfacesAccepted,

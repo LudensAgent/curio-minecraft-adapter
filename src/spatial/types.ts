@@ -115,10 +115,12 @@ export interface MinecraftSpatialIngestReport {
   /** Observations rejected before or by the backend. */
   readonly rejected: number;
   readonly rejections: readonly MinecraftSpatialIngestRejection[];
-  /** Sections whose revision advanced in this call. */
+  /** Sections whose revision advanced in this call (excludes refresh-only sections). */
   readonly changedSections: number;
-  /** Cells the backend reported as inserted/changed/staled. */
+  /** Cells the backend reported as inserted/changed/restored/staled (excludes same-state refreshes). */
   readonly changedCells: number;
+  /** Cells observed for the first time in this call (`kind === "inserted"`). */
+  readonly insertedCells?: number;
   /** Requested-but-unobserved cells reported as diagnostics only. */
   readonly gaps: number;
   /** True when no observation was rejected; gaps are diagnostics, not rejections. */

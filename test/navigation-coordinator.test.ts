@@ -19,6 +19,7 @@ import {
   ADAPTER_WORLD_IDENTITY,
   EPOCH,
   GENERATION,
+  WORLD_ID,
   createSpatialHarness,
 } from "./fixtures/spatial-fixtures.ts";
 
@@ -4841,6 +4842,148 @@ test("travel_to settles stale onGround=true over open air on descending stairs b
         `${tc.label}: expected sleeps in [${tc.minSleeps}, ${tc.maxSleeps}], got ${sleeps}; summary=${res.summary}; trace=${JSON.stringify(res.trace)}`
       );
     } finally {
+      await harness.dispose();
+    }
+  }
+});
+
+test("explore_toward reports only newly inserted cells in newCells instead of refreshed or mutated corridor cells", async () => {
+  const cases = [
+    {
+      label: "already-observed corridor (refreshed only)",
+      preObserveMaxX: 12,
+      restartStale: false,
+      mutateFloorAtX: null as number | null,
+      expectInsertedZero: true,
+      expectChangedZero: true,
+    },
+    {
+      label: "restarted already-observed corridor with one changed block (zero newly discovered cells)",
+      preObserveMaxX: 12,
+      restartStale: true,
+      mutateFloorAtX: 2 as number | null,
+      expectInsertedZero: true,
+      expectChangedZero: false,
+    },
+    {
+      label: "partially unobserved corridor ahead (genuinely new cells inserted)",
+      preObserveMaxX: 2,
+      restartStale: false,
+      mutateFloorAtX: null as number | null,
+      expectInsertedZero: false,
+      expectChangedZero: false,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const harness = await createNavigationHarness();
+    let reopened: ReturnType<typeof createMinecraftSpatialMemory> | null = null;
+    try {
+      await harness.observe(
+        flatWorldObservations({
+          minX: -4,
+          maxX: tc.preObserveMaxX,
+          minZ: -4,
+          maxZ: 4,
+          floorY: 63,
+          airTop: 67,
+        })
+      );
+      let spatial = harness.memory;
+      let epoch = EPOCH;
+      if (tc.restartStale) {
+        await harness.memory.checkpoint();
+        await harness.memory.close();
+        epoch = EPOCH + 1;
+        reopened = createMinecraftSpatialMemory({
+          databasePath: harness.databasePath,
+          staleRestoredEvidence: true,
+          sourceEpoch: epoch,
+          sessionId: "reopened-explore-new-cells",
+          world: {
+            worldId: WORLD_ID,
+            generation: GENERATION,
+            adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+          },
+        });
+        await reopened.initialize();
+        spatial = reopened;
+      }
+
+      const baseBody = createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        solid: (_x, y) => y === 63,
+        identity: { sourceEpoch: epoch },
+      });
+      let captures = 0;
+      const body = {
+        ...baseBody,
+        captureSnapshot(request?: Parameters<typeof baseBody.captureSnapshot>[0]) {
+          captures += 1;
+          const observedAt = NAVIGATION_NOW + 5_000 + captures * 100;
+          const snap = baseBody.captureSnapshot(request);
+          const pos = snap.observations.find((o) => o.key === "self.position")?.value;
+          const feet = pos && pos.type === "json" ? (pos.value as { x: number; y: number; z: number }) : { x: 0, y: 64, z: 0 };
+          const fx = Math.floor(feet.x);
+          const fz = Math.floor(feet.z);
+          const extra = [];
+          for (let dx = -1; dx <= 6; dx += 1) {
+            const bx = fx + dx;
+            const floorBlock = tc.mutateFloorAtX !== null && bx === tc.mutateFloorAtX ? "cobblestone" : "stone";
+            extra.push(
+              blockStateObservation({ x: bx, y: 63, z: fz }, floorBlock, {}, { observedAt }),
+              blockStateObservation({ x: bx, y: 64, z: fz }, "air", {}, { observedAt }),
+              blockStateObservation({ x: bx, y: 65, z: fz }, "air", {}, { observedAt })
+            );
+          }
+          const updated = snap.observations.map((obs) => Object.freeze({ ...obs, observedAt }));
+          return Object.freeze({
+            ...snap,
+            sourceEpoch: epoch,
+            capturedAt: observedAt,
+            observations: Object.freeze([...updated, ...extra]),
+          });
+        },
+      };
+      const nav = createMinecraftNavigation({
+        body,
+        spatial,
+        now: () => NAVIGATION_NOW + 5_000,
+      });
+      const result = await nav.exploreToward({
+        delegationId: `explore-new-cells-${tc.label}`,
+        direction: "E",
+        distance: 5,
+        maxLateral: 4,
+        allowedModes: ["walk"],
+      });
+      assert.ok(
+        result.progress.along >= 4,
+        `${tc.label}: expected progress, got ${result.summary}; diagnostics=${JSON.stringify(result.diagnostics)}`
+      );
+      if (tc.expectInsertedZero) {
+        assert.equal(result.progress.insertedCells, 0, `${tc.label}: ${result.summary}`);
+        assert.match(result.summary, /\bnewCells=0\b/, `${tc.label}: ${result.summary}`);
+      } else {
+        assert.ok(
+          (result.progress.insertedCells ?? 0) > 0,
+          `${tc.label}: expected insertedCells > 0, got ${JSON.stringify(result.progress)}`
+        );
+        assert.ok(
+          result.summary.includes(`newCells=${result.progress.insertedCells}`),
+          `${tc.label}: ${result.summary}`
+        );
+      }
+      if (tc.expectChangedZero) {
+        assert.equal(result.progress.changedCells, 0, `${tc.label}: ${result.summary}`);
+      } else {
+        assert.ok(
+          result.progress.changedCells > 0,
+          `${tc.label}: expected changedCells > 0, got ${JSON.stringify(result.progress)}`
+        );
+      }
+    } finally {
+      if (reopened !== null) await reopened.close();
       await harness.dispose();
     }
   }

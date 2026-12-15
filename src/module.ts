@@ -3627,7 +3627,7 @@ class Host implements MinecraftAdapterHost {
           observations.push(
             Object.freeze({
               id: `minecraft:spatial_memory:${dim}`,
-              summary: `Spatial memory (${dim}): ${parts.join(", ")} (${freshnessNote}query landmarks/mobs/voxels via resource__query source="spatial" or spatial.query mode="anchors"|"deepest"|"farthest"|"coverage" (2D blank gaps by bounds))`,
+              summary: `Spatial memory (${dim}): ${parts.join(", ")} (${freshnessNote}query landmarks/mobs/voxels via resource__query source="spatial" or spatial.query mode="anchors"|"deepest"|"farthest"|"coverage" (2D blank map; omit bounds for symmetric box around center/self))`,
               observedAt: this.clock(),
               source: MINECRAFT_ADAPTER_ID,
             })

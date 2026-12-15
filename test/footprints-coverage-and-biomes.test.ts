@@ -298,6 +298,7 @@ test("module spatial_memory summary surfaces coverage gaps and observed biomes f
     assert.ok(obs, "spatial_memory observation emitted");
     assert.match(obs.summary, /less-visited bearings from \(0,64,0\): NE\/E\/SE\/S\/SW\/W\/NW <4m/, obs.summary);
     assert.match(obs.summary, /observed biomes: nether_wastes \(2\), crimson_forest \(1 @\(0,64,-120\)\)/, obs.summary);
+    assert.match(obs.summary, /omit bounds for symmetric box around center\/self/, obs.summary);
     assert.doesNotMatch(obs.summary, /underground visited/, "the_nether must not emit overworld underground summary");
   } finally {
     await host.shutdown();

@@ -920,3 +920,42 @@ test("a same-epoch context change rotates the observer session", async () => {
     await dispose();
   }
 });
+
+test("vision ingest distinguishes first insert, same-state refresh, and state change counts", async () => {
+  const { memory, dispose } = await harness();
+  try {
+    const cases = [
+      {
+        label: "initial insert",
+        batch: batch({ surfaces: [surface(3, 64, 0, "stone", 1_500)] }),
+        expected: { accepted: 1, insertedCells: 1, changedCells: 1, changedSections: 1 },
+      },
+      {
+        label: "same-state refresh excludes refreshed cells and sections",
+        batch: batch({ surfaces: [surface(3, 64, 0, "stone", 2_500)] }),
+        expected: { accepted: 1, insertedCells: 0, changedCells: 0, changedSections: 0 },
+      },
+      {
+        label: "state mutation increments changedCells without insertedCells",
+        batch: batch({ surfaces: [surface(3, 64, 0, "cobblestone", 3_500)] }),
+        expected: { accepted: 1, insertedCells: 0, changedCells: 1, changedSections: 1 },
+      },
+    ];
+    for (const tc of cases) {
+      const report = await ingestVisionBatch(memory, tc.batch);
+      assert.equal(report.ok, true, `${tc.label}: ${JSON.stringify(report)}`);
+      assert.deepEqual(
+        {
+          accepted: report.accepted,
+          insertedCells: report.insertedCells,
+          changedCells: report.changedCells,
+          changedSections: report.changedSections,
+        },
+        tc.expected,
+        tc.label
+      );
+    }
+  } finally {
+    await dispose();
+  }
+});

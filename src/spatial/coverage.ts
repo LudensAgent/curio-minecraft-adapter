@@ -13,6 +13,7 @@ import type { MinecraftFootprintFact } from "./footprints.ts";
 const CHUNK_SIZE = 16;
 const MAX_GRID_CELLS = 16;
 const MAX_SUMMARY_BOX_CHUNKS = 16_384;
+const MAX_SUMMARY_GAPS = 4;
 const MIN_WRAPPING_GAP_SPLIT_CHUNKS = 64;
 const MIN_WRAPPING_GAP_SPLIT_SPAN = 4;
 
@@ -575,14 +576,19 @@ export function formatObservedCoverageSummary(
     `observed ${observedChunks}/${totalChunks} chunks (${coveragePct}%)`;
   const quadrantSection =
     quadrants !== undefined && quadrantSplit !== undefined
-      ? `; quadrants (split X=${quadrantSplit.x}, Z=${quadrantSplit.z}): ` +
+      ? `; box quadrants (box-center X=${quadrantSplit.x}, Z=${quadrantSplit.z}): ` +
         quadrants.map((q) => `${q.label} ${q.coveragePct}%`).join(", ")
       : "";
+  const mapSection =
+    `\n2D map (cell=${gridCellBlocks}m, X=${bounds.minX}..${bounds.maxX}, ${legend}):\n` +
+    gridRows.join("\n");
+  const shownGaps = largestGaps.slice(0, MAX_SUMMARY_GAPS);
+  const hiddenGaps = largestGaps.length - shownGaps.length;
   const gapSection =
     largestGaps.length === 0
-      ? "; no unobserved chunks in bounds"
-      : "; largest unobserved gaps: " +
-        largestGaps
+      ? "\nno unobserved chunks in bounds"
+      : "\nlargest unobserved gaps: " +
+        shownGaps
           .map((gap, index) => {
             const rel =
               gap.distance !== undefined && gap.bearing !== undefined
@@ -595,9 +601,9 @@ export function formatObservedCoverageSummary(
             const extra = [rel, visited].filter((part) => part.length > 0).join(", ");
             return `#${index + 1} center=(${gap.center.x},${gap.center.z}) [x=${gap.bounds.minX}..${gap.bounds.maxX}, z=${gap.bounds.minZ}..${gap.bounds.maxZ}] ${gap.chunks} chunks${extra.length > 0 ? ` (${extra})` : ""}`;
           })
-          .join("; ");
-  const mapHeader = `\n2D map (cell=${gridCellBlocks}m, X=${bounds.minX}..${bounds.maxX}, ${legend}):`;
-  return `${header}${quadrantSection}${gapSection}${mapHeader}\n${gridRows.join("\n")}`;
+          .join("; ") +
+        (hiddenGaps > 0 ? `; +${hiddenGaps} more in coverage.largestGaps` : "");
+  return `${header}${quadrantSection}${mapSection}${gapSection}`;
 }
 
 export interface ObservedBoxCoverageSummary {

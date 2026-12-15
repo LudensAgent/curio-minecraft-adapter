@@ -3702,7 +3702,7 @@ export function createCapabilityTemplates(
         minCount: "optional minimum observed block count per anchor, integer 1–4096 (anchors mode)",
         maxDistance: "optional maximum 3D distance 1–512 blocks from center (or current feet)",
         limit: "optional maximum anchors, points, or blank gaps 1–32 (default 16 for anchors, 5 for deepest/farthest/coverage; coverage caps at 16)",
-        center: "optional {x,y,z} reference center for anchors, deepest, and coverage modes (defaults to current feet)",
+        center: "optional {x,y,z} reference center for anchors, deepest, and coverage modes (defaults to current feet; omitting bounds builds a symmetric box around center/feet)",
         maxHorizontalDistance: "optional horizontal radius 1–512 blocks for deepest mode (default 64) or coverage half-span when bounds is omitted (default 256)",
         maxY: "optional upper Y filter [-64, 320] for deepest mode",
         direction: "required for farthest mode: N/NE/E/SE/S/SW/W/NW",
@@ -3710,7 +3710,7 @@ export function createCapabilityTemplates(
         coneHalfAngleDeg: "optional cone half-angle 5–90 degrees for farthest mode (default 35)",
         yBand: "optional { min?, max? } vertical band [-64, 320] for farthest mode",
         excludeFluids: "optional boolean (default true) for deepest/farthest modes",
-        bounds: "optional { minX, maxX, minZ, maxZ } horizontal box for coverage mode (max 1024 blocks per axis; e.g. 0..431)",
+        bounds: "optional { minX, maxX, minZ, maxZ } horizontal box for coverage mode (max 1024 blocks per axis; omit to center symmetrically around center/feet)",
         cellSize: "optional integer 16–256 blocks per 2D grid cell for coverage mode (default 64)",
       },
       evidence: [

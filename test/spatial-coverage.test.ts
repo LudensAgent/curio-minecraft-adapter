@@ -91,6 +91,10 @@ test("queryObservedCoverage reports exact 432x432 coverage, interior gap center,
   assert.match(summary, /largest unobserved gaps: #1/);
   assert.match(summary, /nearest visited @\(42,41,44\)/);
   assert.match(summary, /2D map \(cell=64m/);
+  assert.ok(
+    summary.indexOf("2D map") < summary.indexOf("largest unobserved gaps"),
+    `expected 2D map before gap list: ${summary}`
+  );
 });
 
 test("queryObservedCoverage guarantees L-shaped blank center lies inside an unobserved chunk and widens oversized grids", () => {
@@ -410,8 +414,39 @@ test("queryObservedCoverage splits wrapping blank rings by quadrant and reports 
   );
 
   const summary = formatObservedCoverageSummary(res, "the_nether");
-  assert.match(summary, /quadrants \(split X=0, Z=0\): NW 0%, NE 25%, SW 0%, SE 0%/);
+  assert.match(summary, /box quadrants \(box-center X=0, Z=0\): NW 0%, NE 25%, SW 0%, SE 0%/);
   assert.doesNotMatch(summary, /540 chunks/);
+  assert.ok(
+    summary.indexOf("2D map") < summary.indexOf("largest unobserved gaps"),
+    `expected 2D map ahead of gap list: ${summary}`
+  );
+
+  // When limit returns >4 gaps, structured largestGaps keeps all items while the
+  // inline summary stays compact (2D map + top 4 gaps + overflow count).
+  const multiObserved = new Set<string>();
+  for (let cx = 0; cx < 16; cx += 1) {
+    for (let cz = 0; cz < 16; cz += 1) {
+      if (cx % 2 === 0 || cz % 2 === 0) multiObserved.add(`${cx},${cz}`);
+    }
+  }
+  const manyGaps = queryObservedCoverage({
+    dimension: "the_nether",
+    bounds: { minX: 0, maxX: 255, minZ: 0, maxZ: 255 },
+    hasObservedChunk: (cx, cz) => multiObserved.has(`${cx},${cz}`),
+    referencePosition: { x: 8, y: 40, z: 8 },
+    cellSize: 64,
+    limit: 8,
+  });
+  assert.equal(manyGaps.largestGaps.length, 8);
+  const manySummary = formatObservedCoverageSummary(manyGaps, "the_nether");
+  assert.ok(
+    manySummary.indexOf("2D map") < manySummary.indexOf("largest unobserved gaps"),
+    manySummary
+  );
+  assert.match(manySummary, /#4 /);
+  assert.doesNotMatch(manySummary, /#5 /);
+  assert.match(manySummary, /\+4 more in coverage\.largestGaps/);
+  assert.ok(manySummary.length < 1_000, `expected compact summary, got ${manySummary.length} chars`);
 
   // A 100% blank large box (0 observed inside bbox) must NOT be artificially split.
   const allBlank = queryObservedCoverage({

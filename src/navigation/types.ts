@@ -335,6 +335,7 @@ export interface MinecraftNavigationSighting {
 export interface MinecraftNavigationIngestSummary {
   readonly accepted: number;
   readonly changedCells: number;
+  readonly insertedCells?: number;
   readonly changedSections: number;
   readonly gaps: number;
   readonly ok: boolean;
@@ -453,6 +454,7 @@ export interface MinecraftExploreProgressReport {
   readonly horizontalNet: number;
   readonly verticalDelta: number;
   readonly changedCells: number;
+  readonly insertedCells?: number;
   readonly changedSections: number;
   /** Frontier evidence attempts: boundary re-reads plus fallback probes. */
   readonly frontierProbes: number;

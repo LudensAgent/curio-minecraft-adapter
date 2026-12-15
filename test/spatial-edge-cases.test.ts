@@ -688,3 +688,93 @@ test("absent partitions and version-less dependencies are validated conservative
     await harness.dispose();
   }
 });
+
+test("ingestSnapshot distinguishes inserted, refreshed, changed, and restored cells in report counts", async () => {
+  const first = await createSpatialHarness();
+  const databasePath = first.databasePath;
+  let second: ReturnType<typeof createMinecraftSpatialMemory> | null = null;
+  try {
+    await first.memory.initialize();
+    const cases = [
+      {
+        label: "initial insert",
+        observations: [
+          blockObservation({ x: 0, y: 64, z: 0 }, "stone", { observedAt: BASE_TIME + 1_000 }),
+          blockObservation({ x: 1, y: 64, z: 0 }, "netherrack", { observedAt: BASE_TIME + 1_000 }),
+        ],
+        expected: { accepted: 2, insertedCells: 2, changedCells: 2, changedSections: 1 },
+      },
+      {
+        label: "same-state fresh refresh excludes refreshed cells and sections",
+        observations: [
+          blockObservation({ x: 0, y: 64, z: 0 }, "stone", { observedAt: BASE_TIME + 2_000 }),
+          blockObservation({ x: 1, y: 64, z: 0 }, "netherrack", { observedAt: BASE_TIME + 2_000 }),
+        ],
+        expected: { accepted: 2, insertedCells: 0, changedCells: 0, changedSections: 0 },
+      },
+      {
+        label: "state mutation counts changedCells without incrementing insertedCells",
+        observations: [
+          blockObservation({ x: 0, y: 64, z: 0 }, "cobblestone", { observedAt: BASE_TIME + 3_000 }),
+          blockObservation({ x: 1, y: 64, z: 0 }, "netherrack", { observedAt: BASE_TIME + 3_000 }),
+        ],
+        expected: { accepted: 2, insertedCells: 0, changedCells: 1, changedSections: 1 },
+      },
+    ];
+    for (const tc of cases) {
+      const report = await first.memory.ingestSnapshot(snapshotOf(tc.observations));
+      assert.equal(report.ok, true, `${tc.label}: ${JSON.stringify(report)}`);
+      assert.deepEqual(
+        {
+          accepted: report.accepted,
+          insertedCells: report.insertedCells,
+          changedCells: report.changedCells,
+          changedSections: report.changedSections,
+        },
+        tc.expected,
+        tc.label
+      );
+    }
+
+    await first.memory.checkpoint();
+    await first.memory.close();
+
+    second = createMinecraftSpatialMemory({
+      databasePath,
+      staleRestoredEvidence: true,
+      sourceEpoch: EPOCH + 1,
+      sessionId: SESSION_ID,
+      world: {
+        worldId: WORLD_ID,
+        generation: GENERATION,
+        adapterWorldIdentity: ADAPTER_WORLD_IDENTITY,
+      },
+    });
+    await second.initialize();
+    const restored = await second.ingestSnapshot(
+      snapshotOf(
+        [
+          blockObservation({ x: 0, y: 64, z: 0 }, "cobblestone", { observedAt: BASE_TIME + 10_000 }),
+          blockObservation({ x: 1, y: 64, z: 0 }, "netherrack", { observedAt: BASE_TIME + 10_000 }),
+        ],
+        { sourceEpoch: EPOCH + 1, capturedAt: BASE_TIME + 10_000 }
+      )
+    );
+    assert.equal(restored.ok, true, JSON.stringify(restored));
+    assert.deepEqual(
+      {
+        accepted: restored.accepted,
+        insertedCells: restored.insertedCells,
+        changedCells: restored.changedCells,
+        changedSections: restored.changedSections,
+      },
+      { accepted: 2, insertedCells: 0, changedCells: 0, changedSections: 0 },
+      "post-restart same-state re-observation does not inflate insertedCells or changedCells"
+    );
+    await second.close();
+    second = null;
+  } finally {
+    if (second !== null) await second.close();
+    await first.dispose();
+  }
+});
