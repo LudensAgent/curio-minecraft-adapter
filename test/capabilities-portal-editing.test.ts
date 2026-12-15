@@ -2724,3 +2724,152 @@ test("excavate classifies descending_stair behind stairs_up, front-loads undercu
     }
   });
 });
+
+test("excavate protects suspended elevated walkways over open drops and classifies them in localProfile", async (t) => {
+  const suspendedBridgeWorld = (x: number, y: number, z: number): string => {
+    if (x === -7 && z === -72) return y <= 34 ? "cobblestone" : "air";
+    if (x === -7 && z <= -73 && z >= -80) {
+      if (y === 35) return "cobblestone";
+      if (y === 31) return "lava";
+      return y < 31 ? "netherrack" : "cave_air";
+    }
+    if (y <= 31) return "lava";
+    return "cave_air";
+  };
+  const rockThenBridgeWorld = (x: number, y: number, z: number): string => {
+    if (x === -7 && z === -73) return y <= 37 ? "netherrack" : "air";
+    return suspendedBridgeWorld(x, y, z);
+  };
+  const groundedWalkwayWorld = (x: number, y: number, z: number): string => {
+    if (y <= 63) return "stone";
+    if (x === 0 && z <= -1 && z >= -3 && y === 64) return "cobblestone";
+    return "air";
+  };
+  const solidWallWithShallowGapWorld = (x: number, y: number, z: number): string => {
+    if (x === -7 && z === -72) return y <= 34 ? "netherrack" : "air";
+    if (x === -7 && z === -73) {
+      if (y === 34) return "cave_air";
+      if (y === 33) return "netherrack";
+      return y <= 37 ? "netherrack" : "air";
+    }
+    return y <= 37 ? "netherrack" : "air";
+  };
+
+  const cases = [
+    {
+      name: "tunnel without floorBlock at suspended bridge reports drop and walkway without suggesting floorBlock",
+      position: { x: -6.5, y: 35, z: -71.5 },
+      blockAt: suspendedBridgeWorld,
+      floorBlock: undefined,
+      length: 6,
+      expectedStatus: "blocked" as const,
+      expectedStop: "support_missing",
+      expectedSteps: 0,
+      expectedMined: 0,
+      expectedPlaced: 0,
+      expectedAhead: "elevated_walkway",
+      expectMatch: [/drop=3 to lava at \(-7,31,-73\)/, /elevated walkway/i, /ahead=N\(elevated_walkway\)/],
+      expectNoMatch: [/pass floorBlock|block\.place/i],
+    },
+    {
+      name: "tunnel with floorBlock at suspended bridge stops before dismantling any bridge block",
+      position: { x: -6.5, y: 35, z: -71.5 },
+      blockAt: suspendedBridgeWorld,
+      floorBlock: { item: "cobblestone" },
+      length: 10,
+      expectedStatus: "blocked" as const,
+      expectedStop: "open_cavern_ahead",
+      expectedSteps: 0,
+      expectedMined: 0,
+      expectedPlaced: 0,
+      expectedAhead: "elevated_walkway",
+      expectMatch: [/drop=3 to lava at \(-7,31,-73\)/, /elevated walkway/i, /ahead=N\(elevated_walkway\)/],
+      expectNoMatch: [/undercut_notice:/],
+    },
+    {
+      name: "tunnel mining solid rock then reaching suspended bridge stops partial without dismantling bridge",
+      position: { x: -6.5, y: 35, z: -71.5 },
+      blockAt: rockThenBridgeWorld,
+      floorBlock: { item: "cobblestone" },
+      length: 6,
+      expectedStatus: "partial" as const,
+      expectedStop: "open_cavern_ahead",
+      expectedSteps: 1,
+      expectedMined: 2,
+      expectedPlaced: 0,
+      expectedAhead: "elevated_walkway",
+      expectMatch: [/drop=3 to lava at \(-7,31,-74\)/, /elevated walkway/i, /ahead=N\(elevated_walkway\)/],
+      expectNoMatch: [],
+      intactCell: { x: -7, y: 35, z: -74 },
+    },
+    {
+      name: "tunnel on solid ground mining a horizontal elevated walkway completes and emits undercut_notice",
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blockAt: groundedWalkwayWorld,
+      floorBlock: undefined,
+      length: 1,
+      expectedStatus: "completed" as const,
+      expectedStop: null,
+      expectedSteps: 1,
+      expectedMined: 1,
+      expectedPlaced: 0,
+      expectedAhead: "solid",
+      expectMatch: [/undercut_notice:/, /elevated walkway/i],
+      expectNoMatch: [],
+    },
+    {
+      name: "negative: normal solid rock wall over 1-block gap still completes with floorBlock",
+      position: { x: -6.5, y: 35, z: -71.5 },
+      blockAt: solidWallWithShallowGapWorld,
+      floorBlock: { item: "cobblestone" },
+      length: 1,
+      expectedStatus: "completed" as const,
+      expectedStop: null,
+      expectedSteps: 1,
+      expectedMined: 2,
+      expectedPlaced: 1,
+      expectedAhead: "solid",
+      expectMatch: [/ahead=N\(solid\)/],
+      expectNoMatch: [/undercut_notice:|elevated walkway/i],
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.name, async () => {
+      const body = createCapabilityBody({
+        position: { ...tc.position },
+        heldItem: { name: "iron_pickaxe", count: 1 },
+        slots: [
+          { name: "iron_pickaxe", count: 1, slot: 36 },
+          { name: "cobblestone", count: 32, slot: 37 },
+        ],
+        blockAt: tc.blockAt,
+      });
+      const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+      body.actions.walkWaypoints = async ({ waypoints }) => {
+        for (const point of waypoints) body.setPosition(point);
+        return { ...movementReceipt, actionType: "walk_waypoints" };
+      };
+      const result = await capabilities(body).excavate({
+        direction: "N",
+        mode: "tunnel",
+        length: tc.length,
+        authorization: { edit: true, maxActions: 32 },
+        tool: { item: "iron_pickaxe", inventorySlot: 36 },
+        ...(tc.floorBlock === undefined ? {} : { floorBlock: tc.floorBlock }),
+      });
+      assert.equal(result.status, tc.expectedStatus, result.summary);
+      assert.equal(result.stopReason, tc.expectedStop, result.summary);
+      assert.equal(result.stepsCompleted, tc.expectedSteps, result.summary);
+      assert.equal(result.cells.length, tc.expectedMined, result.summary);
+      const placedCalls = body.calls.filter((call) => call.startsWith("place:"));
+      assert.equal(placedCalls.length, tc.expectedPlaced, result.summary);
+      assert.equal(result.localProfile?.ahead.classification, tc.expectedAhead, result.summary);
+      for (const re of tc.expectMatch) assert.match(result.summary, re, result.summary);
+      for (const re of tc.expectNoMatch) assert.doesNotMatch(result.summary, re, result.summary);
+      if ("intactCell" in tc && tc.intactCell !== undefined) {
+        assert.equal(body.readBlocks([tc.intactCell]).facts[0]?.block, "cobblestone");
+      }
+    });
+  }
+});

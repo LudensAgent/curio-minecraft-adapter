@@ -4150,15 +4150,38 @@ export function createMinecraftNavigation(
     const evidence = prechecked == null ? observeStandingTarget(intent.target.position, intent.target.kind, feet) : null;
     const diag = prechecked ?? evidence?.diagnose(reportUnobserved, false, cellAlignedFeet) ?? null;
     if (diag === null) return null;
-    if (
-      suppressNearCenterBlocker &&
-      (INVALID_STANDING_TARGET.test(diag) ||
-        diag.startsWith("TARGET_FEET_WALL_OVERLAP:"))
-    ) {
+    const isInvalidCenterDiag =
+      INVALID_STANDING_TARGET.test(diag) ||
+      diag.startsWith("TARGET_FEET_WALL_OVERLAP:");
+    if (suppressNearCenterBlocker && isInvalidCenterDiag) {
       return null;
     }
+    let provenNearBlocker: string | null = null;
+    if (
+      near !== null &&
+      prechecked == null &&
+      isInvalidCenterDiag &&
+      (near.radius > 2.5 || near.metric === "horizontal")
+    ) {
+      const volume = resolveStandableNearTarget(intent, feet, true, true);
+      if (volume !== null && "standable" in volume) {
+        return null;
+      }
+      if (
+        volume !== null &&
+        "incomplete" in volume &&
+        state.lastSearch?.boundaries.some(
+          (boundary) => boundary.status === "BLOCKED" && SOLID_OBSTRUCTION.test(boundary.reason)
+        )
+      ) {
+        return null;
+      }
+      if (volume !== null && "blocker" in volume) {
+        provenNearBlocker = volume.blocker;
+      }
+    }
     if (INVALID_STANDING_TARGET.test(diag) && (intent.arrival.allowFrontier !== true || state.segments.length === 0)) {
-      let blocker = prechecked;
+      let blocker: string | null | undefined = prechecked ?? provenNearBlocker;
       if (blocker == null && near === null && evidence?.resolveSurface() === undefined) {
         blocker = evidence?.diagnose(false, true);
       } else if (blocker == null && near !== null && near.metric !== "horizontal" && near.radius <= 2.5) {
@@ -4184,15 +4207,33 @@ export function createMinecraftNavigation(
     intent: FrozenTravelIntent,
     feet: MinecraftNavigationVec3,
     precheck: boolean
-  ): { anchor: MinecraftNavigationVec3; unique: boolean } | { resolved: MinecraftNavigationVec3 } | { blocker: string } | null {
+  ): { anchor: MinecraftNavigationVec3; unique: boolean } | { resolved: MinecraftNavigationVec3 } | { blocker: string } | null;
+  function resolveStandableNearTarget(
+    intent: FrozenTravelIntent,
+    feet: MinecraftNavigationVec3,
+    precheck: true,
+    stalledProbe: true
+  ): { blocker: string } | { standable: true } | { incomplete: true } | null;
+  function resolveStandableNearTarget(
+    intent: FrozenTravelIntent,
+    feet: MinecraftNavigationVec3,
+    precheck: boolean,
+    stalledProbe = false
+  ):
+    | { anchor: MinecraftNavigationVec3; unique: boolean }
+    | { resolved: MinecraftNavigationVec3 }
+    | { blocker: string }
+    | { standable: true }
+    | { incomplete: true }
+    | null {
     const { target, arrival } = intent;
     if (arrival.kind !== "near" || target.kind === "reach-block") return null;
     const metric = arrival.metric ?? "3d";
     // A horizontal metric ignores Y, so only the 2.5 radius volume is bounded
     // enough to prove complete. A 3D radius up to 4 can be proven fully.
     const precheckRadiusLimit = metric === "horizontal" ? 2.5 : MAX_PROVEN_NEAR_RADIUS;
-    if (precheck && arrival.radius > precheckRadiusLimit) return null;
-    const wideFastFailOnly = precheck && arrival.radius > 2.5;
+    if (precheck && !stalledProbe && arrival.radius > precheckRadiusLimit) return null;
+    const wideFastFailOnly = precheck && !stalledProbe && arrival.radius > 2.5;
     if (wideFastFailOnly) {
       // Before reading the wider volume, require the target column itself to
       // be proven invalid. A valid center never needs this fast-fail.
@@ -4230,8 +4271,11 @@ export function createMinecraftNavigation(
     const evidence = observeStandingTarget(target.position, target.kind, feet, candidates);
     if (evidence === null || !evidence.hasTargetObservations) return null;
     const resolved = evidence.resolveSurface(arrival);
-    if (resolved !== undefined) return wideFastFailOnly ? null : { resolved };
-    if (precheck) {
+    if (resolved !== undefined) {
+      if (stalledProbe) return { standable: true };
+      return wideFastFailOnly ? null : { resolved };
+    }
+    if (precheck && !stalledProbe) {
       if (target.kind === "feet" &&
           (arrival.radius < FEET_CELL_ALIGNMENT_RADIUS ||
             !Number.isInteger(reference.x) || !Number.isInteger(reference.z)) &&
@@ -4247,7 +4291,12 @@ export function createMinecraftNavigation(
     const nominalIndex = candidates.findIndex(
       candidate => candidate.x === nominal.x && candidate.y === nominal.y && candidate.z === nominal.z
     );
-    if ((nominalIndex >= 0 && standings[nominalIndex] === true) || (precheck && standings.includes(null))) return null;
+    if (stalledProbe) {
+      if (standings.includes(true)) return { standable: true };
+      if (standings.includes(null) || !completeVolume) return { incomplete: true };
+    } else if ((nominalIndex >= 0 && standings[nominalIndex] === true) || (precheck && standings.includes(null))) {
+      return null;
+    }
     const best = standings.indexOf(true);
     if (best >= 0) {
       // The wider volume is a fast-fail probe only: leave an attainable

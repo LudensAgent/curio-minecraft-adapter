@@ -854,6 +854,8 @@ function createSearchMapView(
     string,
     { readonly generation: number; readonly section: SpatialSectionRef }
   >();
+  const readPackedSections = new Set<number>();
+  const readStrSections = new Set<string>();
   const internalAbort = new AbortController();
   let budgetExhausted = false;
   let mutatedDuringSearch = false;
@@ -872,11 +874,6 @@ function createSearchMapView(
     queueMicrotask(clearSliceCaches);
   };
 
-  const unsubscribe = source.subscribeChanges(() => {
-    mutatedDuringSearch = true;
-    clearSliceCaches();
-  });
-
   const packSectionKey = (dim: string, cx: number, cz: number, sy: number): number => {
     if (dim !== primaryDim) return -1;
     const dcx = cx - baseCx + 16_384;
@@ -886,9 +883,46 @@ function createSearchMapView(
     return (dcx * 32_768 + dcz) * 4_096 + dsy;
   };
 
+  const recordReadSection = (dim: string, cx: number, cz: number, sy: number): void => {
+    const packed = packSectionKey(dim, cx, cz, sy);
+    if (packed >= 0) readPackedSections.add(packed);
+    else readStrSections.add(`${dim}|${cx},${cz},${sy}`);
+  };
+
+  const recordReadBlock = (dim: string, x: number, y: number, z: number): void => {
+    const cx = (x | 0) === x ? x >> 4 : blockToSection(x, y, z).cx;
+    const cz = (z | 0) === z ? z >> 4 : blockToSection(x, y, z).cz;
+    const sy = (y | 0) === y ? y >> 4 : blockToSection(x, y, z).sy;
+    recordReadSection(dim, cx, cz, sy);
+  };
+
+  const hasReadSection = (dim: string, cx: number, cz: number, sy: number): boolean => {
+    const packed = packSectionKey(dim, cx, cz, sy);
+    return packed >= 0
+      ? readPackedSections.has(packed)
+      : readStrSections.has(`${dim}|${cx},${cz},${sy}`);
+  };
+
+  const unsubscribe = source.subscribeChanges((report) => {
+    clearSliceCaches();
+    // Same-state refreshes (`invalidated === false`) and mutations in sections
+    // this search never read do not corrupt the tracked prefix; match
+    // `searchLandRouteAsync`'s dependency invalidation semantics.
+    if (
+      report.sections.some(
+        (section) =>
+          section.invalidated &&
+          hasReadSection(section.key.dim, section.key.cx, section.key.cz, section.key.sy)
+      )
+    ) {
+      mutatedDuringSearch = true;
+    }
+  });
+
   const cachedResidencyGeneration: SpatialMap["residencyGeneration"] = (dim, cx, cz, sy) => {
     const packed = packSectionKey(dim, cx, cz, sy);
     if (packed >= 0) {
+      readPackedSections.add(packed);
       const hit = intGenerationCache.get(packed);
       if (hit !== undefined) return hit;
       scheduleSliceClear();
@@ -896,6 +930,7 @@ function createSearchMapView(
       intGenerationCache.set(packed, generation);
       return generation;
     }
+    readStrSections.add(`${dim}|${cx},${cz},${sy}`);
     return source.residencyGeneration(dim, cx, cz, sy);
   };
 
@@ -912,6 +947,7 @@ function createSearchMapView(
     const sy = (y | 0) === y ? y >> 4 : blockToSection(x, y, z).sy;
     const packed = packSectionKey(dim, cx, cz, sy);
     if (packed >= 0) {
+      readPackedSections.add(packed);
       const cached = intSectionCache.get(packed);
       if (cached !== undefined) return cached;
       scheduleSliceClear();
@@ -920,6 +956,7 @@ function createSearchMapView(
       return section;
     }
     const secKey = `${dim}|${cx},${cz},${sy}`;
+    readStrSections.add(secKey);
     const generation = source.residencyGeneration(dim, cx, cz, sy);
     const cached = strSectionCache.get(secKey);
     if (cached !== undefined && cached.generation === generation) {
@@ -935,9 +972,18 @@ function createSearchMapView(
     worldId: source.worldId,
     sectionRef: cachedSectionRef,
     residencyGeneration: cachedResidencyGeneration,
-    cellAt: source.cellAt.bind(source),
-    historyAt: source.historyAt.bind(source),
-    sectionAt: source.sectionAt.bind(source),
+    cellAt: ((dim, x, y, z) => {
+      recordReadBlock(dim, x, y, z);
+      return source.cellAt(dim, x, y, z);
+    }) as SpatialMap["cellAt"],
+    historyAt: ((dim, x, y, z) => {
+      recordReadBlock(dim, x, y, z);
+      return source.historyAt(dim, x, y, z);
+    }) as SpatialMap["historyAt"],
+    sectionAt: ((dim, x, y, z) => {
+      recordReadBlock(dim, x, y, z);
+      return source.sectionAt(dim, x, y, z);
+    }) as SpatialMap["sectionAt"],
     subscribeChanges: source.subscribeChanges.bind(source),
   });
 
@@ -1660,6 +1706,7 @@ export async function searchRouteCandidate(
   let uniqueBudgetExhausted = false;
   let concurrentInvalidated = false;
   let lastValidPrefix: RawTrackedPrefix | undefined;
+  let preservedRetryPrefix: RawTrackedPrefix | undefined;
   const onLattice = (start: MinecraftRouteVec3) => ({
     x: Math.floor(target.x) + (start.x - Math.floor(start.x)),
     y: target.y,
@@ -2822,59 +2869,164 @@ export async function searchRouteCandidate(
     }
 
     if (!snapScannedForPrecheck || corridorPrepared) snapped = snapTarget(primaryStart);
-    result = await run(primary, snapped);
-    while (!uniqueBudgetExhausted && !concurrentInvalidated && canContinue() &&
-      result.status !== "FOUND" && result.unavailableSections.length > 0 &&
-      (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads) &&
-      await prepare(result.unavailableSections) && canContinue()
-    ) {
-      snapped = snapTarget(primaryStart);
-      result = await run(primary, snapped);
-    }
-    if ((calibration !== undefined || (arrival.kind === "near" && snapped !== undefined)) &&
-      (result.status === "NO_PATH_IN_MEMORY" || result.status === "UNSUPPORTED" ||
-        (calibration !== undefined && (rawFirst || calibration.kind === "drop") &&
-          (result.status === "INSUFFICIENT_EVIDENCE" || result.status === "BUDGET_EXHAUSTED"))) &&
-      !(rawFirst && corridor !== undefined && request.goalMetric === "horizontal" &&
-        (result.prefix?.transitions.length ?? 0) > 0) &&
-      !uniqueBudgetExhausted && !concurrentInvalidated && canContinue() &&
-      (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads)
-    ) {
-      const maxNodes = (budget.maxNodes ?? DEFAULT_LAND_SEARCH_MAX_NODES) - result.stats.nodesReached;
-      const maxEdges = (budget.maxEdges ?? DEFAULT_LAND_SEARCH_MAX_EDGES) - result.stats.edgesEvaluated;
-      const maxSearchMs = (budget.maxSearchMs ?? 1500) - result.stats.durationMs;
-      if (maxNodes > 0 && maxEdges > 0 && maxSearchMs > 0) {
-        const spent = result.stats;
-        const alternateTarget = calibration === undefined ? undefined : snapTarget(alternative?.to ?? bodyFeet);
-        const fallback = await run(alternative, alternateTarget, { maxNodes, maxEdges, maxSearchMs });
-        const hasUsablePrefix = (candidate: typeof result): boolean =>
-          candidate.prefix !== undefined && !candidate.prefix.atStart && candidate.prefix.transitions.length > 0;
-        const primaryHasPrefix = hasUsablePrefix(result);
-        const fallbackHasPrefix = hasUsablePrefix(fallback);
-        // Preserve a stronger calibrated prefix instead of discarding it when
-        // the uncalibrated fallback hits a narrow stair wall or ceiling earlier.
-        const keepPrimary =
-          fallback.status !== "FOUND" &&
-          primaryHasPrefix &&
-          (!fallbackHasPrefix ||
-            result.prefix!.distanceToTarget < fallback.prefix!.distanceToTarget - GATE_EPS);
-        const winner = keepPrimary ? result : fallback;
-        result = {
-          ...winner,
-          stats: {
-            ...winner.stats,
-            nodesReached: spent.nodesReached + fallback.stats.nodesReached,
-            nodesExpanded: spent.nodesExpanded + fallback.stats.nodesExpanded,
-            edgesEvaluated: spent.edgesEvaluated + fallback.stats.edgesEvaluated,
-            sectionsRead: spent.sectionsRead + fallback.stats.sectionsRead,
-            staleReads: spent.staleReads + fallback.stats.staleReads,
-            corridorSkipped: spent.corridorSkipped + fallback.stats.corridorSkipped,
-            durationMs: spent.durationMs + fallback.stats.durationMs,
-            yieldCount: spent.yieldCount + fallback.stats.yieldCount,
-            maxSyncSliceMs: Math.max(spent.maxSyncSliceMs, fallback.stats.maxSyncSliceMs),
-          },
-        };
+    type RetryPrefixSnapshot = {
+      readonly prefix: RawTrackedPrefix;
+      readonly sections: ReadonlyMap<
+        string,
+        {
+          readonly dim: string;
+          readonly cx: number;
+          readonly cz: number;
+          readonly sy: number;
+          readonly generation: number;
+        }
+      >;
+    };
+    let bestRetryPrefix: RetryPrefixSnapshot | null = null;
+    const nextRetryPrefix = (
+      currentBest: RetryPrefixSnapshot | null,
+      candidateResult: Awaited<ReturnType<typeof run>>,
+      tracked: RawTrackedPrefix | undefined
+    ): RetryPrefixSnapshot | null => {
+      if (candidateResult.status === "CANCELLED" || candidateResult.status === "INVALIDATED") {
+        return null;
       }
+      const candidate = candidateResult.prefix ?? tracked;
+      if (candidate === undefined || candidate.atStart || candidate.transitions.length === 0) {
+        return currentBest;
+      }
+      if (
+        currentBest !== null &&
+        candidate.distanceToTarget >= currentBest.prefix.distanceToTarget - GATE_EPS
+      ) {
+        return currentBest;
+      }
+      const sections = new Map<
+        string,
+        { readonly dim: string; readonly cx: number; readonly cz: number; readonly sy: number; readonly generation: number }
+      >();
+      const recordSection = (bx: number, by: number, bz: number): void => {
+        const { cx, cz, sy } = blockToSection(bx, by, bz);
+        const key = `${dim}|${cx},${cz},${sy}`;
+        if (!sections.has(key)) {
+          sections.set(key, {
+            dim,
+            cx,
+            cz,
+            sy,
+            generation: runtime.map.residencyGeneration(dim, cx, cz, sy),
+          });
+        }
+      };
+      const topDy = Math.ceil(body.height) + 1;
+      for (const point of candidate.points) {
+        const minX = Math.floor(point.x - bodyHalfWidth);
+        const maxX = Math.floor(point.x + bodyHalfWidth);
+        const minZ = Math.floor(point.z - bodyHalfWidth);
+        const maxZ = Math.floor(point.z + bodyHalfWidth);
+        const by = Math.floor(point.y);
+        for (let bx = minX; bx <= maxX; bx += 1) {
+          for (let bz = minZ; bz <= maxZ; bz += 1) {
+            for (let dy = -1; dy <= topDy; dy += 1) {
+              recordSection(bx, by + dy, bz);
+            }
+          }
+        }
+      }
+      for (const transition of candidate.transitions) {
+        const minY = Math.min(Math.floor(transition.from.y), Math.floor(transition.to.y)) - 1;
+        const maxY = Math.max(Math.floor(transition.from.y), Math.floor(transition.to.y)) + topDy;
+        const bx = Math.floor(transition.to.x);
+        const bz = Math.floor(transition.to.z);
+        for (let by = minY; by <= maxY; by += 1) {
+          recordSection(bx, by, bz);
+        }
+      }
+      return { prefix: candidate, sections };
+    };
+    const unsubscribeRetryPrefix = runtime.map.subscribeChanges((report) => {
+      if (bestRetryPrefix === null) return;
+      for (const section of report.sections) {
+        if (!section.invalidated) continue;
+        const key = `${section.key.dim}|${section.key.cx},${section.key.cz},${section.key.sy}`;
+        if (bestRetryPrefix.sections.has(key)) {
+          bestRetryPrefix = null;
+          return;
+        }
+      }
+    });
+    try {
+      result = await run(primary, snapped);
+      bestRetryPrefix = nextRetryPrefix(bestRetryPrefix, result, lastValidPrefix);
+      while (!uniqueBudgetExhausted && !concurrentInvalidated && canContinue() &&
+        result.status !== "FOUND" && result.unavailableSections.length > 0 &&
+        (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads) &&
+        await prepare(result.unavailableSections) && canContinue()
+      ) {
+        snapped = snapTarget(primaryStart);
+        result = await run(primary, snapped);
+        bestRetryPrefix = nextRetryPrefix(bestRetryPrefix, result, lastValidPrefix);
+      }
+      if ((calibration !== undefined || (arrival.kind === "near" && snapped !== undefined)) &&
+        (result.status === "NO_PATH_IN_MEMORY" || result.status === "UNSUPPORTED" ||
+          (calibration !== undefined && (rawFirst || calibration.kind === "drop") &&
+            (result.status === "INSUFFICIENT_EVIDENCE" || result.status === "BUDGET_EXHAUSTED"))) &&
+        !(rawFirst && corridor !== undefined && request.goalMetric === "horizontal" &&
+          (result.prefix?.transitions.length ?? 0) > 0) &&
+        !uniqueBudgetExhausted && !concurrentInvalidated && canContinue() &&
+        (maxSurfaceReads === undefined || uniqueCells.size < maxSurfaceReads)
+      ) {
+        const maxNodes = (budget.maxNodes ?? DEFAULT_LAND_SEARCH_MAX_NODES) - result.stats.nodesReached;
+        const maxEdges = (budget.maxEdges ?? DEFAULT_LAND_SEARCH_MAX_EDGES) - result.stats.edgesEvaluated;
+        const maxSearchMs = (budget.maxSearchMs ?? 1500) - result.stats.durationMs;
+        if (maxNodes > 0 && maxEdges > 0 && maxSearchMs > 0) {
+          const spent = result.stats;
+          const alternateTarget = calibration === undefined ? undefined : snapTarget(alternative?.to ?? bodyFeet);
+          const fallback = await run(alternative, alternateTarget, { maxNodes, maxEdges, maxSearchMs });
+          bestRetryPrefix = nextRetryPrefix(bestRetryPrefix, fallback, lastValidPrefix);
+          const hasUsablePrefix = (candidate: typeof result): boolean =>
+            candidate.prefix !== undefined && !candidate.prefix.atStart && candidate.prefix.transitions.length > 0;
+          const primaryHasPrefix = hasUsablePrefix(result);
+          const fallbackHasPrefix = hasUsablePrefix(fallback);
+          // Preserve a stronger calibrated prefix instead of discarding it when
+          // the uncalibrated fallback hits a narrow stair wall or ceiling earlier.
+          const keepPrimary =
+            fallback.status !== "FOUND" &&
+            primaryHasPrefix &&
+            (!fallbackHasPrefix ||
+              result.prefix!.distanceToTarget < fallback.prefix!.distanceToTarget - GATE_EPS);
+          const winner = keepPrimary ? result : fallback;
+          result = {
+            ...winner,
+            stats: {
+              ...winner.stats,
+              nodesReached: spent.nodesReached + fallback.stats.nodesReached,
+              nodesExpanded: spent.nodesExpanded + fallback.stats.nodesExpanded,
+              edgesEvaluated: spent.edgesEvaluated + fallback.stats.edgesEvaluated,
+              sectionsRead: spent.sectionsRead + fallback.stats.sectionsRead,
+              staleReads: spent.staleReads + fallback.stats.staleReads,
+              corridorSkipped: spent.corridorSkipped + fallback.stats.corridorSkipped,
+              durationMs: spent.durationMs + fallback.stats.durationMs,
+              yieldCount: spent.yieldCount + fallback.stats.yieldCount,
+              maxSyncSliceMs: Math.max(spent.maxSyncSliceMs, fallback.stats.maxSyncSliceMs),
+            },
+          };
+        }
+      }
+      if (
+        !concurrentInvalidated &&
+        !request.signal?.aborted &&
+        bestRetryPrefix !== null &&
+        [...bestRetryPrefix.sections.values()].every(
+          (entry) =>
+            runtime.map.residencyGeneration(entry.dim, entry.cx, entry.cz, entry.sy) ===
+            entry.generation
+        )
+      ) {
+        preservedRetryPrefix = bestRetryPrefix.prefix;
+      }
+    } finally {
+      unsubscribeRetryPrefix();
     }
   } finally {
     if (allLeaseTokens.length > 0) {
@@ -2905,11 +3057,19 @@ export async function searchRouteCandidate(
     concurrentInvalidated || uniqueBudgetExhausted
       ? [result.from]
       : result.points;
-  let gatedPrefix =
-    concurrentInvalidated
-      ? undefined
-      : (result.prefix ??
-        (gatedStatus === "BUDGET_EXHAUSTED" ? lastValidPrefix : undefined));
+  const currentPrefix =
+    result.prefix ??
+    (gatedStatus === "BUDGET_EXHAUSTED" ? lastValidPrefix : undefined);
+  let gatedPrefix = concurrentInvalidated
+    ? undefined
+    : (gatedStatus === "BUDGET_EXHAUSTED" || gatedStatus === "INSUFFICIENT_EVIDENCE") &&
+        preservedRetryPrefix !== undefined &&
+        (currentPrefix === undefined ||
+          currentPrefix.atStart ||
+          currentPrefix.transitions.length === 0 ||
+          preservedRetryPrefix.distanceToTarget < currentPrefix.distanceToTarget - GATE_EPS)
+      ? preservedRetryPrefix
+      : currentPrefix;
   const gatedBoundaries: RawRouteBoundary[] = [...result.boundaries];
   if (movementBoundary !== undefined && gatedStatus === "UNSUPPORTED") {
     gatedBoundaries.unshift(movementBoundary);

@@ -194,7 +194,9 @@ function buildExcavateLocalProfile(
   type Probe = {
     readonly body: MinecraftBlockPosition;
     readonly head: MinecraftBlockPosition;
+    readonly upperHead: MinecraftBlockPosition;
     readonly floor: MinecraftBlockPosition;
+    readonly nextFlatBody: MinecraftBlockPosition;
     readonly nextBody: MinecraftBlockPosition;
     readonly nextHead: MinecraftBlockPosition;
     readonly lowerFloor: MinecraftBlockPosition;
@@ -206,7 +208,9 @@ function buildExcavateLocalProfile(
   const probeFor = (dx: number, dz: number): Probe => ({
     body: { x: origin.x + dx, y: origin.y, z: origin.z + dz },
     head: { x: origin.x + dx, y: origin.y + 1, z: origin.z + dz },
+    upperHead: { x: origin.x + dx, y: origin.y + 2, z: origin.z + dz },
     floor: { x: origin.x + dx, y: origin.y - 1, z: origin.z + dz },
+    nextFlatBody: { x: origin.x + dx * 2, y: origin.y, z: origin.z + dz * 2 },
     nextBody: { x: origin.x + dx * 2, y: origin.y + 1, z: origin.z + dz * 2 },
     nextHead: { x: origin.x + dx * 2, y: origin.y + 2, z: origin.z + dz * 2 },
     lowerFloor: { x: origin.x + dx, y: origin.y - 2, z: origin.z + dz },
@@ -237,18 +241,22 @@ function buildExcavateLocalProfile(
       fact,
     ])
   );
-  // Second bounded read (<=20 cells, always <=MAX_BLOCK_READS=32): only probe
-  // descending-stair contour cells for directions whose body/head/floor are open air.
-  const descendingCells = new Map<string, MinecraftBlockPosition>();
+  // Second bounded read (<=20 cells, always <=MAX_BLOCK_READS=32): probe either
+  // descending-stair contour cells (when body/head/floor are open air) or
+  // suspended elevated-walkway cells (when body is solid over open air with
+  // passable headroom above). A direction satisfies at most one branch.
+  const secondaryCells = new Map<string, MinecraftBlockPosition>();
   for (const { probe } of probes) {
     const body = factsByKey.get(`${probe.body.x},${probe.body.y},${probe.body.z}`);
     const head = factsByKey.get(`${probe.head.x},${probe.head.y},${probe.head.z}`);
     const floor = factsByKey.get(`${probe.floor.x},${probe.floor.y},${probe.floor.z}`);
+    const floorIsAir =
+      floor !== undefined && floor.status === "observed" && floor.block !== null &&
+      AIR_BLOCKS.has(stripBlockNamespace(floor.block));
     if (
       body !== undefined && body.status === "observed" && body.block !== null && isPassableBlock(body) &&
       head !== undefined && head.status === "observed" && head.block !== null && isPassableBlock(head) &&
-      floor !== undefined && floor.status === "observed" && floor.block !== null &&
-      AIR_BLOCKS.has(stripBlockNamespace(floor.block))
+      floorIsAir
     ) {
       for (const cell of [
         probe.lowerFloor,
@@ -259,13 +267,25 @@ function buildExcavateLocalProfile(
       ]) {
         const cellKey = `${cell.x},${cell.y},${cell.z}`;
         if (!factsByKey.has(cellKey)) {
-          descendingCells.set(cellKey, cell);
+          secondaryCells.set(cellKey, cell);
+        }
+      }
+    } else if (
+      body !== undefined && body.status === "observed" && body.block !== null &&
+      !isPassableBlock(body) && isSupportBlock(body) &&
+      head !== undefined && head.status === "observed" && isPassableBlock(head) &&
+      floorIsAir
+    ) {
+      for (const cell of [probe.upperHead, probe.nextFlatBody]) {
+        const cellKey = `${cell.x},${cell.y},${cell.z}`;
+        if (!factsByKey.has(cellKey)) {
+          secondaryCells.set(cellKey, cell);
         }
       }
     }
   }
-  if (descendingCells.size > 0) {
-    for (const fact of readBlocks([...descendingCells.values()]).facts) {
+  if (secondaryCells.size > 0) {
+    for (const fact of readBlocks([...secondaryCells.values()]).facts) {
       factsByKey.set(`${fact.position.x},${fact.position.y},${fact.position.z}`, fact);
     }
   }
@@ -283,7 +303,20 @@ function buildExcavateLocalProfile(
         head !== undefined && head.status === "observed" && isPassableBlock(head) &&
         nextBody !== undefined && nextBody.status === "observed" && isSupportBlock(nextBody) &&
         nextHead !== undefined && nextHead.status === "observed" && isPassableBlock(nextHead);
-      return stairContour ? "ascending_stair" : "solid";
+      if (stairContour) return "ascending_stair";
+      const floor = factsByKey.get(`${probe.floor.x},${probe.floor.y},${probe.floor.z}`);
+      const upperHead = factsByKey.get(`${probe.upperHead.x},${probe.upperHead.y},${probe.upperHead.z}`);
+      const nextFlatBody = factsByKey.get(`${probe.nextFlatBody.x},${probe.nextFlatBody.y},${probe.nextFlatBody.z}`);
+      const elevatedWalkwayContour =
+        isSupportBlock(body) &&
+        floor !== undefined && floor.status === "observed" && floor.block !== null &&
+        AIR_BLOCKS.has(stripBlockNamespace(floor.block)) &&
+        head !== undefined && head.status === "observed" && isPassableBlock(head) &&
+        upperHead !== undefined && upperHead.status === "observed" && isPassableBlock(upperHead) &&
+        nextFlatBody !== undefined && nextFlatBody.status === "observed" && isSupportBlock(nextFlatBody) &&
+        nextBody !== undefined && nextBody.status === "observed" && isPassableBlock(nextBody) &&
+        nextHead !== undefined && nextHead.status === "observed" && isPassableBlock(nextHead);
+      return elevatedWalkwayContour ? "elevated_walkway" : "solid";
     }
     if (head === undefined || head.status !== "observed" || head.block === null) return "unloaded";
     if (!isPassableBlock(head)) return "solid";
@@ -691,7 +724,10 @@ export async function excavate(
   const toolRolloverNotes: string[] = [];
   let displacedTool: (Record<string, unknown> & { name: string }) | undefined;
   let mainInventoryToolMoved = false;
-  let undercutStairTread: MinecraftBlockPosition | null = null;
+  let undercutStairTread: {
+    readonly position: MinecraftBlockPosition;
+    readonly kind: "stair" | "walkway";
+  } | null = null;
   let sealedStairPassage: MinecraftBlockPosition | null = null;
   const visitedExcavateCells = new Set<string>();
   let overTierWearCount = 0;
@@ -741,15 +777,18 @@ export async function excavate(
       undercutStairTread !== null &&
       cells.some(
         (c) =>
-          c.x === undercutStairTread!.x &&
-          c.y === undercutStairTread!.y &&
-          c.z === undercutStairTread!.z
+          c.x === undercutStairTread!.position.x &&
+          c.y === undercutStairTread!.position.y &&
+          c.z === undercutStairTread!.position.z
       )
     ) {
+      const pos = undercutStairTread.position;
       fullSummary =
-        `${fullSummary}; undercut_notice: mined stair tread support at ` +
-        `(${undercutStairTread.x},${undercutStairTread.y},${undercutStairTread.z}) ` +
-        `beneath an open ascending passage`;
+        undercutStairTread.kind === "stair"
+          ? `${fullSummary}; undercut_notice: mined stair tread support at ` +
+            `(${pos.x},${pos.y},${pos.z}) beneath an open ascending passage`
+          : `${fullSummary}; undercut_notice: mined elevated walkway support at ` +
+            `(${pos.x},${pos.y},${pos.z}) beneath an open level passage`;
     }
     if (sealedStairPassage !== null) {
       fullSummary =
@@ -1887,10 +1926,32 @@ export async function excavate(
           const canPlaceFloor = activeFloorBlock !== undefined && replaceableFloor;
           const openTunnelColumn = request.mode === "tunnel" &&
             isPassableBlock(ceilingFact) && columnFacts.every(isPassableBlock);
+          let suspendedWalkwayStep = false;
+          if (
+            request.mode === "tunnel" &&
+            !openTunnelColumn &&
+            AIR_BLOCKS.has(supFact.block ?? "") &&
+            isSupportBlock(targetFact) &&
+            columnFacts.length >= 2 &&
+            isPassableBlock(columnFacts[0]!) &&
+            isPassableBlock(ceilingFact)
+          ) {
+            const nextX = Math.floor(startCell.x + unit.x * (step + 1));
+            const nextZ = Math.floor(startCell.z + unit.z * (step + 1));
+            const [nextFoot, nextHead, nextCeiling] = deps.body.readBlocks([
+              { x: nextX, y: cell.y, z: nextZ },
+              { x: nextX, y: cell.y + 1, z: nextZ },
+              { x: nextX, y: cell.y + 2, z: nextZ },
+            ]).facts;
+            suspendedWalkwayStep =
+              nextFoot !== undefined && nextFoot.status === "observed" && isSupportBlock(nextFoot) &&
+              nextHead !== undefined && nextHead.status === "observed" && isPassableBlock(nextHead) &&
+              nextCeiling !== undefined && nextCeiling.status === "observed" && isPassableBlock(nextCeiling);
+          }
           let dropNote = "";
           if (
             AIR_BLOCKS.has(supFact.block ?? "") &&
-            (openTunnelColumn || (!canPlaceFloor && AIR_BLOCKS.has(targetFact.block ?? "")))
+            (openTunnelColumn || suspendedWalkwayStep || (!canPlaceFloor && AIR_BLOCKS.has(targetFact.block ?? "")))
           ) {
             const probe = Array.from({ length: 16 }, (_, index) => ({
               ...support, y: support.y - index - 1,
@@ -1899,15 +1960,16 @@ export async function excavate(
             const boundary = deps.body.readBlocks(probe).facts.find(
               (fact) => fact.status !== "observed" || !AIR_BLOCKS.has(fact.block ?? "")
             );
+            const openOrWalkway = openTunnelColumn || suspendedWalkwayStep;
             if (boundary === undefined) {
               dropNote = "; open space below: drop>16 (deep cavity)";
-              isOpenCavernStep = openTunnelColumn;
+              isOpenCavernStep = openOrWalkway;
             } else {
               const drop = support.y - boundary.position.y;
               if (boundary.status === "observed" && boundary.block !== null) {
                 dropNote = `; open space below: drop=${drop} to ${boundary.block} at (${support.x},${boundary.position.y},${support.z})`;
-                isOpenCavernStep = openTunnelColumn && drop >= MIN_TUNNEL_OPEN_CAVERN_DROP;
-              } else if (openTunnelColumn && drop - 1 >= MIN_TUNNEL_OPEN_CAVERN_DROP) {
+                isOpenCavernStep = openOrWalkway && drop >= MIN_TUNNEL_OPEN_CAVERN_DROP;
+              } else if (openOrWalkway && drop - 1 >= MIN_TUNNEL_OPEN_CAVERN_DROP) {
                 dropNote = `; open space below: drop>=${drop} (floor unobserved)`;
                 isOpenCavernStep = true;
               }
@@ -1915,11 +1977,13 @@ export async function excavate(
           }
           if (!canPlaceFloor) {
             await flushSpatial();
-            const hint = isOpenCavernStep
-              ? ` (tunnel exited into open space, where floorBlock patches up to ${MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS} consecutive open-air steps)`
-              : request.floorBlock === undefined && replaceableFloor
-                ? ` (place a solid block at (${support.x},${support.y},${support.z}) with block.place or pass floorBlock: { item } to authorize placing floor support)`
-                : "";
+            const hint = suspendedWalkwayStep && isOpenCavernStep
+              ? ` (existing elevated walkway/bridge surface at (${cell.x},${cell.y},${cell.z}) with open headroom at y=${cell.y + 1}..${cell.y + 2} over open space; tunnel mode does not dismantle suspended walkways)`
+              : isOpenCavernStep
+                ? ` (tunnel exited into open space, where floorBlock patches up to ${MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS} consecutive open-air steps)`
+                : request.floorBlock === undefined && replaceableFloor
+                  ? ` (place a solid block at (${support.x},${support.y},${support.z}) with block.place or pass floorBlock: { item } to authorize placing floor support)`
+                  : "";
             return finish(
               stopStatus,
               "support_missing",
@@ -1927,6 +1991,17 @@ export async function excavate(
               {
                 startCell, planned: length, lastBlock,
               },
+              snap
+            );
+          }
+          if (suspendedWalkwayStep && isOpenCavernStep) {
+            await flushSpatial();
+            return finish(
+              stopStatus,
+              "open_cavern_ahead",
+              `excavate stopped at step ${step}/${length}: existing elevated walkway/bridge surface ahead at (${cell.x},${cell.y},${cell.z}) with open headroom at y=${cell.y + 1}..${cell.y + 2} over open space (${cells.length} block(s) mined, ${floorBlocksPlaced} floor block(s) placed; position=(${feet.x.toFixed(1)},${feet.y.toFixed(1)},${feet.z.toFixed(1)}))${dropNote}` +
+                ` (tunnel mode does not dismantle/rebuild suspended walkways over open space; use block.mine/block.place explicitly to edit the bridge or move.* to traverse on top)`,
+              { startCell, planned: length, lastBlock },
               snap
             );
           }
@@ -2040,25 +2115,41 @@ export async function excavate(
         if (miningTread) {
           const nextX = Math.floor(startCell.x + unit.x * (step + 1));
           const nextZ = Math.floor(startCell.z + unit.z * (step + 1));
-          const [up1, up2, nextTread, nextAir1, nextAir2] = deps.body.readBlocks([
+          const [up1, up2, nextFlatTread, nextTread, nextAir1, nextAir2] = deps.body.readBlocks([
             { x: cell.x, y: treadY + 1, z: cell.z },
             { x: cell.x, y: treadY + 2, z: cell.z },
+            { x: nextX, y: treadY, z: nextZ },
             { x: nextX, y: treadY + 1, z: nextZ },
             { x: nextX, y: treadY + 2, z: nextZ },
             { x: nextX, y: treadY + 3, z: nextZ },
           ]).facts;
           const isObservedAir = (fact: MinecraftBlockReadFact | undefined): boolean =>
             fact?.status === "observed" && fact.block !== null && AIR_BLOCKS.has(fact.block);
-          if (
-            isObservedAir(up1) &&
-            isObservedAir(up2) &&
-            nextTread !== undefined &&
-            nextTread.status === "observed" &&
-            isSupportBlock(nextTread) &&
-            isObservedAir(nextAir1) &&
-            isObservedAir(nextAir2)
-          ) {
-            undercutStairTread = Object.freeze({ x: cell.x, y: treadY, z: cell.z });
+          if (isObservedAir(up1) && isObservedAir(up2)) {
+            if (
+              nextTread !== undefined &&
+              nextTread.status === "observed" &&
+              isSupportBlock(nextTread) &&
+              isObservedAir(nextAir1) &&
+              isObservedAir(nextAir2)
+            ) {
+              undercutStairTread = Object.freeze({
+                position: Object.freeze({ x: cell.x, y: treadY, z: cell.z }),
+                kind: "stair",
+              });
+            } else if (
+              request.mode === "tunnel" &&
+              nextFlatTread !== undefined &&
+              nextFlatTread.status === "observed" &&
+              isSupportBlock(nextFlatTread) &&
+              isObservedAir(nextTread) &&
+              isObservedAir(nextAir1)
+            ) {
+              undercutStairTread = Object.freeze({
+                position: Object.freeze({ x: cell.x, y: treadY, z: cell.z }),
+                kind: "walkway",
+              });
+            }
           }
         }
       }

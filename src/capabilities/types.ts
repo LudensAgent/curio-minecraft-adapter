@@ -630,6 +630,7 @@ export interface MinecraftExposedBlockFact {
 export type MinecraftExcavateLocalClassification =
   | "ascending_stair"
   | "descending_stair"
+  | "elevated_walkway"
   | "solid"
   | "open_air"
   | "drop_or_cavern"

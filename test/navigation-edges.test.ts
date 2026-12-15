@@ -6981,3 +6981,137 @@ test("E-EXP-02: an observed void edge classifies as no_path_geometry with cliff 
     assert.equal(result.stopReason, "unknown_boundary", result.summary);
   });
 });
+
+test("near arrival radius>2.5 with blocked center suppresses TARGET_HEADROOM_BLOCKED when volume is standable or occluded behind a wall", async (t) => {
+  const wallBoundary = Object.freeze({
+    status: "BLOCKED" as const,
+    from: { x: -5.52, y: 33, z: 9.5 },
+    to: { x: -6.52, y: 33, z: 9.5 },
+    reason: "collision with cobblestone at (-7, 34, 9)",
+  });
+  const cases = [
+    {
+      label: "3d near radius=3 with standable neighbor (-8,33,4) reports solid_wall without TARGET_HEADROOM_BLOCKED",
+      arrival: { kind: "near" as const, radius: 3, metric: "3d" as const },
+      occludeNeighbors: false,
+      revealSolidAfterSearch: false,
+      allSolidVolume: false,
+      expectedStatus: "BUDGET_EXHAUSTED" as const,
+      expectedBlocker: "solid_wall" as const,
+      expectMatch: /BLOCKED: collision with cobblestone at \(-7, 34, 9\)/,
+      expectNoMatch: /TARGET_HEADROOM_BLOCKED:/,
+    },
+    {
+      label: "horizontal near radius=3 with standable neighbor (-8,33,4) reports solid_wall without TARGET_HEADROOM_BLOCKED",
+      arrival: { kind: "near" as const, radius: 3, metric: "horizontal" as const },
+      occludeNeighbors: false,
+      revealSolidAfterSearch: false,
+      allSolidVolume: false,
+      expectedStatus: "BUDGET_EXHAUSTED" as const,
+      expectedBlocker: "solid_wall" as const,
+      expectMatch: /BLOCKED: collision with cobblestone at \(-7, 34, 9\)/,
+      expectNoMatch: /TARGET_HEADROOM_BLOCKED:/,
+    },
+    {
+      label: "3d near radius=3 with neighbors occluded behind mid-route wall reports solid_wall without TARGET_HEADROOM_BLOCKED",
+      arrival: { kind: "near" as const, radius: 3, metric: "3d" as const },
+      occludeNeighbors: true,
+      revealSolidAfterSearch: false,
+      allSolidVolume: false,
+      expectedStatus: "BUDGET_EXHAUSTED" as const,
+      expectedBlocker: "solid_wall" as const,
+      expectMatch: /BLOCKED: collision with cobblestone at \(-7, 34, 9\)/,
+      expectNoMatch: /TARGET_HEADROOM_BLOCKED:/,
+    },
+    {
+      label: "negative: 3d near radius=3 where entire observed volume is solid still rejects with invalid_target",
+      arrival: { kind: "near" as const, radius: 3, metric: "3d" as const },
+      occludeNeighbors: false,
+      revealSolidAfterSearch: false,
+      allSolidVolume: true,
+      expectedStatus: "NO_PATH" as const,
+      expectedBlocker: "invalid_target" as const,
+      expectMatch: /TARGET_OCCUPIED:.*no standable cell within arrival radius 3/,
+      expectNoMatch: null,
+    },
+    {
+      label: "negative: 3d near radius=3 revealed solid after stalled search rejects via checkStalledTravelTarget",
+      arrival: { kind: "near" as const, radius: 3, metric: "3d" as const },
+      occludeNeighbors: false,
+      revealSolidAfterSearch: true,
+      allSolidVolume: true,
+      expectedStatus: "NO_PATH" as const,
+      expectedBlocker: "invalid_target" as const,
+      expectMatch: /TARGET_OCCUPIED:.*no standable cell within arrival radius 3/,
+      expectNoMatch: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      let searchCalls = 0;
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(() => {
+        searchCalls += 1;
+        return Object.freeze({
+          ...searchStatus(row.revealSolidAfterSearch ? "NO_PATH_IN_MEMORY" : "BUDGET_EXHAUSTED"),
+          budget: row.revealSolidAfterSearch ? null : "edges",
+          reason: row.revealSolidAfterSearch
+            ? "no route found in memory"
+            : "search stopped within its original cancellation or work budget",
+          boundaries: Object.freeze([wallBoundary]),
+        });
+      });
+      const baseBody = createFakeBody({
+        position: { x: row.revealSolidAfterSearch ? -5.5 : -5.52, y: 33, z: 9.5 },
+        solid: (x, y, z) => {
+          if (row.allSolidVolume) {
+            return Math.hypot(x - -7, y - 33, z - 4) <= 4.5 || y === 32;
+          }
+          if (x === -7 && y >= 34 && y <= 37 && z === 4) return true; // blocked center ceiling/headroom
+          if (x === -8 && y === 32 && z === 4) return true; // standable neighbor floor
+          if (x === -7 && y === 34 && z === 9) return true; // mid-route doorway blocker
+          return y === 32 && x >= -6;
+        },
+      });
+      const body =
+        row.occludeNeighbors || row.revealSolidAfterSearch
+          ? {
+              ...baseBody,
+              captureSnapshot(request?: Parameters<typeof baseBody.captureSnapshot>[0]) {
+                const snap = baseBody.captureSnapshot(request);
+                if (row.revealSolidAfterSearch && searchCalls > 0) {
+                  return snap;
+                }
+                return {
+                  ...snap,
+                  observations: snap.observations.filter(
+                    (obs) =>
+                      !(
+                        obs.subject.kind === "block" &&
+                        obs.subject.position.z <= 6 &&
+                        !(obs.subject.position.x === -7 && obs.subject.position.z === 4)
+                      )
+                  ),
+                };
+              },
+            }
+          : baseBody;
+      const res = await navigationFor(body, spatial).travelTo({
+        delegationId: `near-r3-${row.label.slice(0, 12)}`,
+        target: { kind: "feet", position: { x: -7, y: 33, z: 4 } },
+        arrival: row.arrival,
+        budget: { maxSearchRuns: row.revealSolidAfterSearch ? 1 : 4 },
+      });
+      assert.equal(res.status, row.expectedStatus, res.summary);
+      assert.equal(res.blockerKind, row.expectedBlocker, res.summary);
+      assert.match(res.summary, row.expectMatch, res.summary);
+      if (row.revealSolidAfterSearch) {
+        assert.ok(searchCalls >= 1, "expected precheck to defer to search before stalled-target rejection");
+      }
+      if (row.expectNoMatch !== null) {
+        assert.doesNotMatch(res.summary, row.expectNoMatch, res.summary);
+      }
+    });
+  }
+});
