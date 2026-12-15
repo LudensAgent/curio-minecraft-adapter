@@ -2008,6 +2008,9 @@ test("Host periodically refreshes self.status_summary while idle so daylight tim
     bot.time = { timeOfDay: 11_400, isDay: true, age: 100 };
     bot.emit("spawn");
     await init;
+    // Allow one idle timer tick with zero observation listeners so the reschedule guard is exercised
+    // and idle refresh still works once a subscriber attaches.
+    await new Promise((resolve) => setTimeout(resolve, 40));
 
     const statusSummaries: string[] = [];
     const unsubscribe = host.subscribeObservations?.((batch) => {
@@ -2036,6 +2039,66 @@ test("Host periodically refreshes self.status_summary while idle so daylight tim
 
     const countBeforeShutdown = statusSummaries.length;
     unsubscribe();
+    await lease.gameAdapterPort.shutdown?.();
+    await leaseManager.close();
+    lease = null;
+    leaseManager = null;
+
+    // Reschedule remaining time after an in-window snapshot instead of skipping a full extra interval.
+    const remainingTransport = createActionTransport({ dimension: "overworld" });
+    const intervalMs = 600;
+    const remainingModule = createMinecraftAdapterModule({
+      createBot: remainingTransport.createBot,
+      spatialCheckpointIntervalMs: 0,
+      idleStatusRefreshIntervalMs: intervalMs,
+    });
+    const remainingHost = (await remainingModule.createHost(
+      await moduleHostInput(directory, remainingTransport)
+    )) as MinecraftAdapterHost;
+    leaseManager = createLeaseManager(remainingHost);
+    lease = leaseManager.acquire({ portId: "port-remaining", scopeId: "scope-remaining" });
+    const remainingInit = lease.gameAdapterPort.initialize?.() ?? Promise.resolve();
+    await waitFor(() => remainingTransport.bots.length === 1, "remaining idle refresh bot");
+    const remainingBot = remainingTransport.bots[0]! as typeof remainingTransport.bots[number] & {
+      time?: { timeOfDay: number; isDay: boolean; age: number };
+      health?: number;
+    };
+    remainingBot.time = { timeOfDay: 11_400, isDay: true, age: 100 };
+    remainingBot.emit("spawn");
+    await remainingInit;
+    const remainingSummaries: string[] = [];
+    const unsubRemaining = remainingHost.subscribeObservations?.((batch) => {
+      for (const obs of batch.observations) {
+        if (
+          obs.kind === "assertion" &&
+          obs.property.name === "self.status_summary" &&
+          obs.value.type === "string"
+        ) {
+          remainingSummaries.push(obs.value.value);
+        }
+      }
+    });
+    assert.ok(unsubRemaining);
+    // Trigger a single non-urgent mid-window light snapshot (~200ms after startup; does not touch
+    // the 500ms full-scan floor) so a fixed setInterval(600) skips at 600ms and waits until ~1200ms.
+    remainingBot.time = { timeOfDay: 12_300, isDay: true, age: 1_000 };
+    remainingBot.emit("chat", "ally", "ping");
+    await waitFor(
+      () => remainingSummaries.some((s) => s.includes("time=dusk(~12300/24000)")),
+      "mid-window chat light snapshot"
+    );
+    const afterMidWindowMs = Date.now();
+    remainingBot.time = { timeOfDay: 13_200, isDay: false, age: 1_900 };
+    await waitFor(
+      () => remainingSummaries.some((s) => s.includes("time=night(~13200/24000)")),
+      "idle refresh after mid-window snapshot"
+    );
+    const idleLagMs = Date.now() - afterMidWindowMs;
+    assert.ok(
+      idleLagMs < Math.round(intervalMs * 1.35),
+      `expected idle refresh within ~1x interval (${intervalMs}ms) after mid-window publish, took ${idleLagMs}ms`
+    );
+    unsubRemaining();
     await lease.gameAdapterPort.shutdown?.();
     await leaseManager.close();
     lease = null;

@@ -2924,7 +2924,7 @@ test("snapshot exposes conditional-neutral hostility and the carved-pumpkin head
   }
 });
 
-test("self.status_summary surfaces dusk countdown, respawn distance, and carried mobile spawn items", async () => {
+test("self.status_summary surfaces night countdown, transition facts, respawn distance, and carried mobile spawn items", async () => {
   const mkSlots = (itemName?: string) => {
     const slots: Array<unknown> = Array.from({ length: 46 }, () => null);
     if (itemName !== undefined) slots[9] = slotItem(itemName, 1);
@@ -2933,7 +2933,7 @@ test("self.status_summary surfaces dusk countdown, respawn distance, and carried
 
   for (const [label, opts, expected, forbidden] of [
     [
-      "late day shows dusk countdown (<1min) and distant world_spawn without bed",
+      "late clear day (~2min to surface darkness) shows night_in=~2min, bed_sleep=no, surface_dark=no, and distant world_spawn",
       {
         dimension: "overworld",
         position: { x: 0, y: 64, z: -180 },
@@ -2943,14 +2943,16 @@ test("self.status_summary surfaces dusk countdown, respawn distance, and carried
       },
       [
         "time=day(~11400/24000)",
-        "dusk_in=<1min",
+        "night_in=~2min",
+        "bed_sleep=no(opens 12542)",
+        "surface_dark=no(at 13188)",
         "world_spawn=(0,64,0) ~180m away (personal respawn unconfirmed)",
         "bed_carried=no",
       ],
-      ["respawn=("],
+      ["dusk_in=", "night_in=<1min", "respawn=("],
     ],
     [
-      "mid-afternoon (~2min to dusk) with confirmed personal respawn and carried bed",
+      "mid-afternoon (9800) stays quiet without night countdown while keeping respawn and carried bed",
       {
         dimension: "overworld",
         position: { x: 0, y: 64, z: -60 },
@@ -2961,14 +2963,153 @@ test("self.status_summary surfaces dusk countdown, respawn distance, and carried
       },
       [
         "time=day(~9800/24000)",
-        "dusk_in=~2min",
         "respawn=(0,64,-10) ~51m away",
         "bed_carried=yes",
       ],
-      ["world_spawn="],
+      ["dusk_in=", "night_in=", "bed_sleep=", "surface_dark=", "world_spawn="],
     ],
     [
-      "morning near home stays quiet with no dusk or respawn noise",
+      "clear dusk pre-sleep (12300) explicitly reports bed_sleep=no(opens 12542) and surface_dark=no(at 13188)",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 12_300,
+        slots: mkSlots(),
+      },
+      [
+        "time=dusk(~12300/24000)",
+        "night_in=<1min",
+        "bed_sleep=no(opens 12542)",
+        "surface_dark=no(at 13188)",
+      ],
+      ["dusk_in=", "bed_sleep=yes", "surface_dark=yes"],
+    ],
+    [
+      "clear dusk sleep-open (12542) reports bed_sleep=yes while surface_dark stays no until 13188",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 12_542,
+        slots: mkSlots(),
+      },
+      [
+        "time=dusk(~12500/24000)",
+        "night_in=<1min",
+        "bed_sleep=yes",
+        "surface_dark=no(at 13188)",
+      ],
+      ["bed_sleep=no", "surface_dark=yes"],
+    ],
+    [
+      "clear early night pre-spawn (13050) reports bed_sleep=yes and surface_dark=no(at 13188)",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 13_050,
+        slots: mkSlots(),
+      },
+      [
+        "time=night(~13000/24000)",
+        "bed_sleep=yes",
+        "surface_dark=no(at 13188)",
+      ],
+      ["night_in=", "dusk_in=", "surface_dark=yes"],
+    ],
+    [
+      "clear full night (13200) stays concise without transition tags",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 13_200,
+        slots: mkSlots(),
+      },
+      ["time=night(~13200/24000)"],
+      ["night_in=", "dusk_in=", "bed_sleep=", "surface_dark="],
+    ],
+    [
+      "late rain day (11800) shows night_in=<1min with rain bed/surface thresholds",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 11_800,
+        isRaining: true,
+        thunderState: 0,
+        slots: mkSlots(),
+      },
+      [
+        "time=day(~11800/24000)",
+        "night_in=<1min",
+        "bed_sleep=no(opens 12010)",
+        "surface_dark=no(at 12969)",
+        "weather=rain",
+      ],
+      ["dusk_in=", "opens 12542", "at 13188"],
+    ],
+    [
+      "rain dusk pre-sleep (12005) uses 12010 bed threshold and 12969 surface-dark threshold",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 12_005,
+        isRaining: true,
+        thunderState: 0,
+        slots: mkSlots(),
+      },
+      [
+        "time=dusk(~12000/24000)",
+        "night_in=<1min",
+        "bed_sleep=no(opens 12010)",
+        "surface_dark=no(at 12969)",
+        "weather=rain",
+      ],
+      ["opens 12542", "at 13188"],
+    ],
+    [
+      "rain dusk at 12969 reports bed_sleep=yes and surface_dark=yes without countdown",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 12_969,
+        isRaining: true,
+        thunderState: 0,
+        slots: mkSlots(),
+      },
+      [
+        "time=dusk(~12900/24000)",
+        "bed_sleep=yes",
+        "surface_dark=yes",
+        "weather=rain",
+      ],
+      ["night_in=", "bed_sleep=no", "surface_dark=no"],
+    ],
+    [
+      "daytime thunderstorm reports bed_sleep=yes and surface_dark=yes without countdown",
+      {
+        dimension: "overworld",
+        position: { x: 10, y: 64, z: 0 },
+        spawnPoint: { x: 0, y: 64, z: 0 },
+        timeOfDay: 6_000,
+        isRaining: true,
+        thunderState: 1,
+        slots: mkSlots(),
+      },
+      [
+        "time=day(~6000/24000)",
+        "bed_sleep=yes",
+        "surface_dark=yes",
+        "weather=thunder",
+      ],
+      ["night_in=", "dusk_in=", "bed_sleep=no", "surface_dark=no"],
+    ],
+    [
+      "morning near home stays quiet with no night countdown or respawn noise",
       {
         dimension: "overworld",
         position: { x: 10, y: 64, z: 0 },
@@ -2977,7 +3118,7 @@ test("self.status_summary surfaces dusk countdown, respawn distance, and carried
         slots: mkSlots(),
       },
       ["time=day(~2000/24000)"],
-      ["dusk_in=", "world_spawn=", "respawn=", "bed_carried="],
+      ["dusk_in=", "night_in=", "bed_sleep=", "surface_dark=", "world_spawn=", "respawn=", "bed_carried="],
     ],
     [
       "nether never claims overworld world_spawn and reports respawn_anchor when carried",
@@ -2989,7 +3130,7 @@ test("self.status_summary surfaces dusk countdown, respawn distance, and carried
         slots: mkSlots("respawn_anchor"),
       },
       ["respawn_anchor_carried=yes"],
-      ["world_spawn=", "dusk_in=", "bed_carried="],
+      ["world_spawn=", "dusk_in=", "night_in=", "bed_sleep=", "surface_dark=", "bed_carried="],
     ],
   ] as const) {
     const snapshot = captureMinecraftSnapshot({
@@ -2999,6 +3140,8 @@ test("self.status_summary surfaces dusk countdown, respawn distance, and carried
         entity: { position: opts.position },
         spawnPoint: opts.spawnPoint,
         time: { timeOfDay: opts.timeOfDay },
+        ...("isRaining" in opts ? { isRaining: opts.isRaining } : {}),
+        ...("thunderState" in opts ? { thunderState: opts.thunderState } : {}),
         inventory: { slots: opts.slots },
       },
       capturedAt: NOW,
@@ -3024,6 +3167,41 @@ test("self.status_summary surfaces dusk countdown, respawn distance, and carried
       assert.ok(!status.value.includes(token), `${label}: unexpected "${token}" in "${status.value}"`);
     }
   }
+
+  // Daylight/time facts must appear near the front of self.status_summary (before carried_food and armor).
+  const orderedSlots: Array<unknown> = Array.from({ length: 46 }, () => null);
+  orderedSlots[5] = slotItem("iron_helmet", 1);
+  orderedSlots[9] = slotItem("bread", 3);
+  const orderedSnapshot = captureMinecraftSnapshot({
+    bot: {
+      health: 20,
+      food: 20,
+      foodSaturation: 5,
+      experience: { level: 7 },
+      entity: { position: { x: 0, y: 64, z: 0 } },
+      time: { timeOfDay: 11_400 },
+      inventory: { slots: orderedSlots },
+      registry: { foodsByName: { bread: { foodPoints: 5, saturation: 6 } } },
+    },
+    capturedAt: NOW,
+    captureId: "daylight-front-placement",
+    snapshotSeq: 1,
+    sourceId: "minecraft-mineflayer",
+    sourceEpoch: 1,
+    environmentRevision: REVISION,
+    worldIdentity: SERVER,
+    onlineState: "online",
+    dimension: "overworld",
+    observedGameVersion: "1.20.1",
+    configuredGameVersion: "1.20.1",
+    selfEntityId: 1,
+  });
+  const orderedStatus = byKey(orderedSnapshot).get("self.status_summary")?.value;
+  assert.equal(orderedStatus?.type, "string");
+  const timeIdx = orderedStatus.value.indexOf("time=day(~11400/24000)");
+  const foodIdx = orderedStatus.value.indexOf("carried_food=");
+  const armorIdx = orderedStatus.value.indexOf("armor=");
+  assert.ok(timeIdx > 0 && foodIdx > timeIdx && armorIdx > timeIdx, orderedStatus.value);
 
   // Adapter messagestr integration: "Respawn point set" records personal respawn and
   // obstructed/missing message clears it.
@@ -3143,31 +3321,68 @@ test("self.status_summary reports Overworld local light accurately across time, 
       expected: "light=4/15 (block=0, sky=15, night)",
     },
     {
-      label: "dusk midpoint ramp",
+      label: "clear dusk 12500 follows vanilla sky brightness curve",
       time: { timeOfDay: 12500 },
       feetBlock: { name: "air", light: 0, skyLight: 15 },
-      expected: "light=9/15 (block=0, sky=15)",
+      expected: "light=12/15 (block=0, sky=15)",
     },
     {
-      label: "dawn midpoint ramp",
-      time: { timeOfDay: 23250 },
+      label: "clear dusk 12700 remains bright outdoors (11/15)",
+      time: { timeOfDay: 12700 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=11/15 (block=0, sky=15)",
+    },
+    {
+      label: "clear early night 13000 stays 9/15 without night tag before surface darkness",
+      time: { timeOfDay: 13000 },
       feetBlock: { name: "air", light: 0, skyLight: 15 },
       expected: "light=9/15 (block=0, sky=15)",
     },
     {
-      label: "daytime rain reduces sky light by 1",
+      label: "clear surface mob-dark boundary 13188 reaches 7/15 with night tag",
+      time: { timeOfDay: 13188 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=7/15 (block=0, sky=15, night)",
+    },
+    {
+      label: "clear full night 13670 reaches 4/15 with night tag",
+      time: { timeOfDay: 13670 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=4/15 (block=0, sky=15, night)",
+    },
+    {
+      label: "clear pre-dawn 22813 rises to 8/15 and clears night tag",
+      time: { timeOfDay: 22813 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=8/15 (block=0, sky=15)",
+    },
+    {
+      label: "clear dawn 23250 follows vanilla sky brightness curve",
+      time: { timeOfDay: 23250 },
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=10/15 (block=0, sky=15)",
+    },
+    {
+      label: "daytime rain reduces vanilla sky light by 3 at noon",
       time: { timeOfDay: 6000 },
       isRaining: true,
       feetBlock: { name: "air", light: 0, skyLight: 15 },
-      expected: "light=14/15 (block=0, sky=15)",
+      expected: "light=12/15 (block=0, sky=15)",
     },
     {
-      label: "daytime thunderstorm reduces sky light by 2",
+      label: "rain dusk reaches surface mob-dark 7/15 with night tag at 12969",
+      time: { timeOfDay: 12969 },
+      isRaining: true,
+      feetBlock: { name: "air", light: 0, skyLight: 15 },
+      expected: "light=7/15 (block=0, sky=15, night)",
+    },
+    {
+      label: "daytime thunderstorm reduces vanilla sky light by 5 at noon without night tag",
       time: { timeOfDay: 6000 },
       isRaining: true,
       thunderState: 1,
       feetBlock: { name: "air", light: 0, skyLight: 15 },
-      expected: "light=13/15 (block=0, sky=15)",
+      expected: "light=10/15 (block=0, sky=15)",
     },
     {
       label: "dark cave or dense canopy in daytime",

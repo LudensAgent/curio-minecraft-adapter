@@ -1130,7 +1130,7 @@ class Host implements MinecraftAdapterHost {
   private spatialKeys: string[] = [];
   private lastSpatialCorridorCell: string | null = null;
   private spatialCheckpointTimer: ReturnType<typeof setInterval> | null = null;
-  private idleStatusRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  private idleStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSnapshotPublishedAt = 0;
   private spatialCheckpointInFlight: Promise<void> | null = null;
   private readonly syncedSpatialContainerFacts = new Map<string, number>();
@@ -2882,32 +2882,45 @@ class Host implements MinecraftAdapterHost {
     }
   }
 
-  private startIdleStatusRefreshTimer(): void {
+  private startIdleStatusRefreshTimer(
+    delayMs = this.idleStatusRefreshIntervalMs
+  ): void {
     this.stopIdleStatusRefreshTimer();
     if (this.closed || this.idleStatusRefreshIntervalMs <= 0) {
       return;
     }
-    const timer = setInterval(() => {
+    const timer = setTimeout(() => {
+      this.idleStatusRefreshTimer = null;
+      if (this.closed || this.idleStatusRefreshIntervalMs <= 0) {
+        return;
+      }
       if (
-        this.closed ||
         this.health.state !== "ready" ||
         this.observationListeners.size === 0 ||
         this.snapshotTimer !== null
       ) {
+        this.startIdleStatusRefreshTimer(this.idleStatusRefreshIntervalMs);
         return;
       }
-      if (Date.now() - this.lastSnapshotPublishedAt < this.idleStatusRefreshIntervalMs) {
+      const elapsed = Date.now() - this.lastSnapshotPublishedAt;
+      if (elapsed < this.idleStatusRefreshIntervalMs) {
+        const remaining = Math.min(
+          this.idleStatusRefreshIntervalMs,
+          Math.max(1, this.idleStatusRefreshIntervalMs - elapsed)
+        );
+        this.startIdleStatusRefreshTimer(remaining);
         return;
       }
       this.scheduleSnapshot("full", 0, false);
-    }, this.idleStatusRefreshIntervalMs);
+      this.startIdleStatusRefreshTimer(this.idleStatusRefreshIntervalMs);
+    }, Math.max(1, delayMs));
     timer.unref?.();
     this.idleStatusRefreshTimer = timer;
   }
 
   private stopIdleStatusRefreshTimer(): void {
     if (this.idleStatusRefreshTimer !== null) {
-      clearInterval(this.idleStatusRefreshTimer);
+      clearTimeout(this.idleStatusRefreshTimer);
       this.idleStatusRefreshTimer = null;
     }
   }

@@ -1102,9 +1102,14 @@ export function readOwnOxygenLevel(bot: unknown): number | null {
 
 const MINECRAFT_DAY_TICKS = 24_000;
 const STATUS_SUMMARY_TIME_TICK_BUCKET = 100;
-const DUSK_START_TICK = 12_000;
-const DUSK_COUNTDOWN_WINDOW_TICKS = 3_600;
+const NIGHT_COUNTDOWN_WINDOW_TICKS = 2_400;
+const CLEAR_BED_SLEEP_START_TICK = 12_542;
+const RAIN_BED_SLEEP_START_TICK = 12_010;
+const CLEAR_SURFACE_DARK_START_TICK = 13_188;
+const RAIN_SURFACE_DARK_START_TICK = 12_969;
 const TICKS_PER_REAL_MINUTE = 1_200;
+const WEATHER_SKY_DARKEN_FACTOR = 11 / 16;
+const SURFACE_DARK_SKY_DARKEN_MIN = 8;
 const RESPAWN_DISTANCE_MIN_M = 32;
 const BED_CARRIED_DISTANCE_MIN_M = 48;
 
@@ -1150,6 +1155,10 @@ function readObservedWorldDaylight(bot: MinecraftSnapshotBotView): ObservedWorld
   return { daylight, timeOfDayTicks, weather };
 }
 
+/**
+ * Formats Overworld daylight phase, weather, and vanilla Java 1.20.1 transition
+ * facts (bed-sleep opening and surface mob-spawning darkness) for `self.status_summary`.
+ */
 function formatWorldDaylightSummary(
   worldDaylight: ObservedWorldDaylight,
   dimension: string
@@ -1159,16 +1168,40 @@ function formatWorldDaylightSummary(
   }
   const summary: string[] = [];
   if (worldDaylight.daylight !== null) {
+    const t = worldDaylight.timeOfDayTicks;
     const tickLabel =
-      worldDaylight.timeOfDayTicks === null
+      t === null
         ? ""
-        : `(~${Math.floor(worldDaylight.timeOfDayTicks / STATUS_SUMMARY_TIME_TICK_BUCKET) * STATUS_SUMMARY_TIME_TICK_BUCKET}/${MINECRAFT_DAY_TICKS})`;
+        : `(~${Math.floor(t / STATUS_SUMMARY_TIME_TICK_BUCKET) * STATUS_SUMMARY_TIME_TICK_BUCKET}/${MINECRAFT_DAY_TICKS})`;
     summary.push(`time=${worldDaylight.daylight}${tickLabel}`);
-    if (worldDaylight.daylight === "day" && worldDaylight.timeOfDayTicks !== null) {
-      const ticksToDusk = DUSK_START_TICK - worldDaylight.timeOfDayTicks;
-      if (ticksToDusk > 0 && ticksToDusk <= DUSK_COUNTDOWN_WINDOW_TICKS) {
-        const mins = Math.ceil(ticksToDusk / TICKS_PER_REAL_MINUTE);
-        summary.push(ticksToDusk <= TICKS_PER_REAL_MINUTE ? "dusk_in=<1min" : `dusk_in=~${mins}min`);
+    if (worldDaylight.weather === "thunder") {
+      if (worldDaylight.daylight !== "night") {
+        summary.push("bed_sleep=yes", "surface_dark=yes");
+      }
+    } else if (t !== null) {
+      const isRain = worldDaylight.weather === "rain";
+      const bedSleepStart = isRain ? RAIN_BED_SLEEP_START_TICK : CLEAR_BED_SLEEP_START_TICK;
+      const surfaceDarkStart = isRain ? RAIN_SURFACE_DARK_START_TICK : CLEAR_SURFACE_DARK_START_TICK;
+      const ticksToDark = surfaceDarkStart - t;
+      if (worldDaylight.daylight === "day") {
+        if (ticksToDark > 0 && ticksToDark <= NIGHT_COUNTDOWN_WINDOW_TICKS) {
+          const mins = Math.ceil(ticksToDark / TICKS_PER_REAL_MINUTE);
+          summary.push(
+            ticksToDark <= TICKS_PER_REAL_MINUTE ? "night_in=<1min" : `night_in=~${mins}min`,
+            `bed_sleep=no(opens ${bedSleepStart})`,
+            `surface_dark=no(at ${surfaceDarkStart})`
+          );
+        }
+      } else if (worldDaylight.daylight === "dusk") {
+        if (ticksToDark > 0) {
+          summary.push("night_in=<1min");
+        }
+        summary.push(
+          t >= bedSleepStart ? "bed_sleep=yes" : `bed_sleep=no(opens ${bedSleepStart})`,
+          t >= surfaceDarkStart ? "surface_dark=yes" : `surface_dark=no(at ${surfaceDarkStart})`
+        );
+      } else if (worldDaylight.daylight === "night" && t < surfaceDarkStart) {
+        summary.push("bed_sleep=yes", `surface_dark=no(at ${surfaceDarkStart})`);
       }
     }
   }
@@ -1205,31 +1238,43 @@ function finiteLightOrNull(value: unknown): number | null {
   return rounded >= 0 && rounded <= 15 ? rounded : null;
 }
 
+/**
+ * Computes vanilla Minecraft Java 1.20.1 Overworld `skyDarken` (0..11) from
+ * `DimensionType.timeOfDay` and `Level.updateSkyBrightness`.
+ */
 function computeOverworldSkyDarken(
   worldDaylight: ObservedWorldDaylight
 ): { readonly darken: number; readonly isNight: boolean } | null {
   if (worldDaylight.daylight === null) return null;
   const t = worldDaylight.timeOfDayTicks;
-  let darken: number;
+  const rainFactor =
+    worldDaylight.weather === "rain" || worldDaylight.weather === "thunder"
+      ? WEATHER_SKY_DARKEN_FACTOR
+      : 1;
+  const thunderFactor =
+    worldDaylight.weather === "thunder" ? WEATHER_SKY_DARKEN_FACTOR : 1;
+  let daylightFactor: number;
   if (t !== null) {
-    if (t >= 12_000 && t < 13_000) {
-      darken = Math.round(((t - 12_000) / 1_000) * 11);
-    } else if (t >= 13_000 && t < 23_000) {
-      darken = 11;
-    } else if (t >= 23_000 && t < 23_500) {
-      darken = Math.round(((23_500 - t) / 500) * 11);
-    } else {
-      darken = 0;
-    }
+    const frac = (((t / MINECRAFT_DAY_TICKS) - 0.25) % 1 + 1) % 1;
+    const eased = 0.5 - Math.cos(frac * Math.PI) / 2;
+    const celestialAngle = Math.fround((frac * 2 + eased) / 3);
+    const cosAngle = Math.fround(
+      Math.cos(Math.fround(celestialAngle * Math.fround(Math.PI * 2)))
+    );
+    const clampedCos = Math.max(-0.25, Math.min(0.25, cosAngle));
+    daylightFactor = 0.5 + 2 * clampedCos;
   } else {
-    darken = worldDaylight.daylight === "night" ? 11 : 0;
+    daylightFactor = worldDaylight.daylight === "night" ? 0 : 1;
   }
-  if (worldDaylight.weather === "thunder") {
-    darken = Math.min(11, darken + 2);
-  } else if (worldDaylight.weather === "rain") {
-    darken = Math.min(11, darken + 1);
-  }
-  return { darken, isNight: worldDaylight.daylight === "night" };
+  const darken = Math.max(
+    0,
+    Math.min(11, Math.trunc((1 - daylightFactor * rainFactor * thunderFactor) * 11))
+  );
+  const isNight =
+    t !== null
+      ? darken >= SURFACE_DARK_SKY_DARKEN_MIN
+      : worldDaylight.daylight === "night";
+  return { darken, isNight };
 }
 
 const MAX_LOCAL_LIGHT_RADIUS = 14;
@@ -2094,6 +2139,8 @@ function selfStatusSummaryObservation(
         : "";
     parts.push(`food=${foodVal}/20${satPart}${regenCapNote}`);
   }
+  const worldDaylight = readObservedWorldDaylight(bot);
+  parts.push(...formatWorldDaylightSummary(worldDaylight, dimension));
   const xpLevel = readOwnXpLevel(bot);
   if (xpLevel !== null) parts.push(`xp_lvl=${xpLevel}`);
   const slots = recordOf(bot.inventory)?.slots;
@@ -2153,8 +2200,6 @@ function selfStatusSummaryObservation(
     const equipped = armor.length > 0 ? ` [${armor.join(",")}]` : "";
     parts.push(`armor=${Number(points.toFixed(2))}/20 (toughness=${Number(toughness.toFixed(2))})${equipped}`);
   }
-  const worldDaylight = readObservedWorldDaylight(bot);
-  parts.push(...formatWorldDaylightSummary(worldDaylight, dimension));
   if (position !== null) {
     let carriedBed = false;
     let carriedRespawnAnchor = false;
