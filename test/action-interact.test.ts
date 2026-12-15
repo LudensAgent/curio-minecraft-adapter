@@ -1118,3 +1118,430 @@ test("interact supports composting FARMLAND_CROP_ITEMS and confirms probabilisti
     });
   }
 });
+
+test("interact on a bed captures server action-bar rejections, respawn confirmations, and ignores unrelated messages", async (t) => {
+  const BED_FOOT = { x: 4, y: 64, z: 0 };
+  const BED_HEAD = { x: 5, y: 64, z: 0 };
+
+  type ServerEventEmission =
+    | { readonly event: "messagestr"; readonly text: string; readonly position: string; readonly jsonMsg?: Record<string, unknown>; readonly delayMs?: number }
+    | { readonly event: "actionBar"; readonly jsonMsg: Record<string, unknown> | string; readonly delayMs?: number };
+
+  const cases: readonly {
+    readonly label: string;
+    readonly targetBlock: string;
+    readonly emissions: readonly ServerEventEmission[];
+    readonly occupyAfterMs?: number;
+    readonly expectedStatus: "completed" | "failed" | "unknown";
+    readonly expectedObservedOutcome: "confirmed" | "not_observed";
+    readonly expectedStopReason: string | null;
+    readonly expectedSummary: string;
+    readonly expectedServerMessageCount: number;
+  }[] = [
+    {
+      label: "actionBar monsters-nearby rejection (translate key) fails deterministically",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "actionBar",
+          jsonMsg: {
+            translate: "block.minecraft.bed.not_safe",
+            toString: () => "You may not rest now; there are monsters nearby",
+          },
+        },
+      ],
+      expectedStatus: "failed",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "bed_monsters_nearby",
+      expectedSummary:
+        'interact on white_bed at (4,64,0) rejected by server: "You may not rest now; there are monsters nearby"',
+      expectedServerMessageCount: 1,
+    },
+    {
+      label: "deduplicates identical messagestr(game_info) + actionBar emitted by Mineflayer for one packet",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "messagestr",
+          text: "This bed is obstructed",
+          position: "game_info",
+          jsonMsg: { translate: "block.minecraft.bed.obstructed", toString: () => "This bed is obstructed" },
+        },
+        {
+          event: "actionBar",
+          jsonMsg: { translate: "block.minecraft.bed.obstructed", toString: () => "This bed is obstructed" },
+        },
+      ],
+      expectedStatus: "failed",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "bed_obstructed",
+      expectedSummary: 'interact on white_bed at (4,64,0) rejected by server: "This bed is obstructed"',
+      expectedServerMessageCount: 1,
+    },
+    {
+      label: "localized rejection recognized when messagestr lacks translate and paired actionBar supplies translate key",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "messagestr",
+          text: "§c你现在不能休息，床太远了",
+          position: "game_info",
+        },
+        {
+          event: "actionBar",
+          jsonMsg: {
+            translate: "block.minecraft.bed.too_far_away",
+            toString: () => "§c你现在不能休息，床太远了",
+          },
+        },
+      ],
+      expectedStatus: "failed",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "bed_too_far_away",
+      expectedSummary: 'interact on white_bed at (4,64,0) rejected by server: "你现在不能休息，床太远了"',
+      expectedServerMessageCount: 1,
+    },
+    {
+      label: "system Respawn point set followed by daytime actionBar rejection reports both facts",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "messagestr",
+          text: "Respawn point set",
+          position: "system",
+          jsonMsg: { translate: "block.minecraft.set_spawn", toString: () => "Respawn point set" },
+        },
+        {
+          event: "messagestr",
+          text: "You can sleep only at night or during thunderstorms",
+          position: "game_info",
+          jsonMsg: {
+            translate: "block.minecraft.bed.no_sleep",
+            toString: () => "You can sleep only at night or during thunderstorms",
+          },
+          delayMs: 25,
+        },
+      ],
+      expectedStatus: "failed",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "bed_not_sleep_time",
+      expectedSummary:
+        'interact on white_bed at (4,64,0) rejected by server: "You can sleep only at night or during thunderstorms" (respawn point set)',
+      expectedServerMessageCount: 2,
+    },
+    {
+      label: "plain-text bed occupied rejection without translate key fails with bed_occupied",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "messagestr",
+          text: "This bed is occupied",
+          position: "game_info",
+        },
+      ],
+      expectedStatus: "failed",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "bed_occupied",
+      expectedSummary: 'interact on white_bed at (4,64,0) rejected by server: "This bed is occupied"',
+      expectedServerMessageCount: 1,
+    },
+    {
+      label: "sleep.not_possible actionBar fails with bed_sleep_rejected",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "actionBar",
+          jsonMsg: {
+            translate: "sleep.not_possible",
+            toString: () => "No amount of rest can pass this night",
+          },
+        },
+      ],
+      expectedStatus: "failed",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "bed_sleep_rejected",
+      expectedSummary:
+        'interact on white_bed at (4,64,0) rejected by server: "No amount of rest can pass this night"',
+      expectedServerMessageCount: 1,
+    },
+    {
+      label: "standalone system Respawn point set without rejection confirms respawn point set",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "messagestr",
+          text: "Respawn point set",
+          position: "system",
+          jsonMsg: { translate: "block.minecraft.set_spawn", toString: () => "Respawn point set" },
+        },
+      ],
+      expectedStatus: "completed",
+      expectedObservedOutcome: "confirmed",
+      expectedStopReason: null,
+      expectedSummary:
+        'interact on white_bed at (4,64,0) confirmed server message: "Respawn point set"',
+      expectedServerMessageCount: 1,
+    },
+    {
+      label: "Respawn point set followed by occupied=true completes with sleep note and respawn fact",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "messagestr",
+          text: "Respawn point set",
+          position: "system",
+          jsonMsg: { translate: "block.minecraft.set_spawn", toString: () => "Respawn point set" },
+        },
+      ],
+      occupyAfterMs: 30,
+      expectedStatus: "completed",
+      expectedObservedOutcome: "confirmed",
+      expectedStopReason: null,
+      expectedSummary:
+        "interact changed white_bed at (4,64,0) (occupied=false->true); sleeping skips night after ~5 real sec in bed once all overworld players are sleeping, not immediately upon interact; respawn point set",
+      expectedServerMessageCount: 1,
+    },
+    {
+      label: "unrecognized custom actionBar text on bed stays unknown but surfaces server message",
+      targetBlock: "white_bed",
+      emissions: [
+        {
+          event: "actionBar",
+          jsonMsg: { text: "Custom plugin: bed resting disabled in this region" },
+        },
+      ],
+      expectedStatus: "unknown",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "effect_unconfirmed",
+      expectedSummary:
+        'interact returned without an observed change at (4,64,0) (server action bar: "Custom plugin: bed resting disabled in this region")',
+      expectedServerMessageCount: 1,
+    },
+    {
+      label: "negative: unrelated system broadcasts, player chat, and multiplayer sleep banner are ignored",
+      targetBlock: "white_bed",
+      emissions: [
+        { event: "messagestr", text: "Decision01 joined the game", position: "system" },
+        { event: "messagestr", text: "<Decision01> monsters nearby", position: "chat" },
+        {
+          event: "actionBar",
+          jsonMsg: { translate: "sleep.players_sleeping", toString: () => "1/2 players sleeping" },
+        },
+      ],
+      expectedStatus: "unknown",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "effect_unconfirmed",
+      expectedSummary: "interact returned without an observed change at (4,64,0)",
+      expectedServerMessageCount: 0,
+    },
+    {
+      label: "negative: non-bed block ignores actionBar messages and preserves unknown outcome",
+      targetBlock: "stone",
+      emissions: [
+        {
+          event: "actionBar",
+          jsonMsg: {
+            translate: "block.minecraft.bed.not_safe",
+            toString: () => "You may not rest now; there are monsters nearby",
+          },
+        },
+      ],
+      expectedStatus: "unknown",
+      expectedObservedOutcome: "not_observed",
+      expectedStopReason: "effect_unconfirmed",
+      expectedSummary: "interact returned without an observed change at (4,64,0)",
+      expectedServerMessageCount: 0,
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const blocks =
+        row.targetBlock === "white_bed"
+          ? [
+              block("white_bed", BED_FOOT, { stateId: 1, props: { part: "foot", facing: "east", occupied: false } }),
+              block("white_bed", BED_HEAD, { stateId: 2, props: { part: "head", facing: "east", occupied: false } }),
+            ]
+          : [block(row.targetBlock, BED_FOOT, { stateId: 1 })];
+      const transport = interactTransport({
+        position: { x: 3.5, y: 64, z: 0.5 },
+        blocks,
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      Object.assign(bot, { time: { timeOfDay: 18000 }, isRaining: false, thunderState: 0 });
+      const beforeActionBarListeners = bot.listenerCount("actionBar");
+      const beforeMessageListeners = bot.listenerCount("messagestr");
+
+      bot.activateBlock = async () => {
+        bot.calls.push({ method: "activateBlock", args: [BED_FOOT] });
+        for (const em of row.emissions) {
+          const fire = () => {
+            if (em.event === "messagestr") {
+              bot.emit("messagestr", em.text, em.position, em.jsonMsg ?? null);
+            } else {
+              bot.emit("actionBar", em.jsonMsg, null);
+            }
+          };
+          if ((em.delayMs ?? 0) > 0) setTimeout(fire, em.delayMs);
+          else fire();
+        }
+        if (row.occupyAfterMs !== undefined) {
+          setTimeout(() => {
+            bot.setBlock(
+              block("white_bed", BED_FOOT, { stateId: 3, props: { part: "foot", facing: "east", occupied: true } })
+            );
+          }, row.occupyAfterMs);
+        }
+      };
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: BED_FOOT, expectedBlock: row.targetBlock },
+        item: null,
+      });
+
+      assert.equal(result.status, row.expectedStatus, result.summary);
+      assert.equal(result.observedOutcome, row.expectedObservedOutcome, result.summary);
+      assert.equal(result.stopReason, row.expectedStopReason, result.summary);
+      assert.equal(result.summary, row.expectedSummary);
+      const serverEffects = result.observedEffects.filter((e) => e.kind === "server.message");
+      assert.equal(serverEffects.length, row.expectedServerMessageCount);
+      assert.equal(
+        result.evidenceRefs.some((ref) => ref.endsWith(":server_message")),
+        row.expectedServerMessageCount > 0
+      );
+      assert.equal(bot.listenerCount("actionBar"), beforeActionBarListeners);
+      assert.equal(bot.listenerCount("messagestr"), beforeMessageListeners);
+    });
+  }
+});
+
+test("bedNoChangeHint aligns with vanilla 1.20.1 bed head/foot reach, monster AABB, and obstruction checks", async (t) => {
+  const BED_FOOT = { x: 4, y: 71, z: 0 };
+  const BED_HEAD = { x: 5, y: 71, z: 0 };
+
+  const cases = [
+    {
+      label: "monster standing 6 blocks below bed (y=65, height=1.7) intersects vanilla [y-5,y+5] AABB",
+      playerPos: { x: 4.5, y: 71, z: 1.5 },
+      clickedPos: BED_HEAD,
+      extraBlocks: [],
+      entities: [
+        { id: 201, name: "creeper", type: "hostile", isValid: true, position: { x: 0.5, y: 65, z: 0.5 }, width: 0.6, height: 1.7 },
+      ],
+      expectedSummary:
+        "interact returned without an observed change at (5,71,0) (hostile mob within 8m of bed (nearest: creeper at 7.8m; Minecraft prevents sleeping while monsters are nearby))",
+    },
+    {
+      label: "clicking bed foot centers monster AABB on bed head and catches horizontal hitbox overlap at dx=8.2",
+      playerPos: { x: 4.5, y: 71, z: 1.5 },
+      clickedPos: BED_FOOT,
+      extraBlocks: [],
+      entities: [
+        // Head center is x=5.5; monster at x=13.7 (width=0.6 -> minX=13.4 < 13.5) is 8.2m from head and 9.2m from foot
+        { id: 202, name: "zombie", type: "hostile", isValid: true, position: { x: 13.7, y: 71, z: 0.5 }, width: 0.6, height: 1.95 },
+      ],
+      expectedSummary:
+        "interact returned without an observed change at (4,71,0) (hostile mob within 8m of bed (nearest: zombie at 8.2m; Minecraft prevents sleeping while monsters are nearby))",
+    },
+    {
+      label: "negative: monster 7 blocks below bed (y=64, height=1.7 -> top 65.7 < 66) is outside vanilla AABB",
+      playerPos: { x: 4.5, y: 71, z: 1.5 },
+      clickedPos: BED_HEAD,
+      extraBlocks: [],
+      entities: [
+        { id: 203, name: "creeper", type: "hostile", isValid: true, position: { x: 5.5, y: 64, z: 0.5 }, width: 0.6, height: 1.7 },
+      ],
+      expectedSummary: "interact returned without an observed change at (5,71,0)",
+    },
+    {
+      label: "clicking foot while standing within 3m of head (3.4m from foot) does not falsely report bed too far",
+      playerPos: { x: 7.9, y: 71, z: 0.5 },
+      clickedPos: BED_FOOT,
+      extraBlocks: [],
+      entities: [],
+      expectedSummary: "interact returned without an observed change at (4,71,0)",
+    },
+    {
+      label: "suffocating blocks directly above both head and foot report bed obstructed",
+      playerPos: { x: 4.5, y: 71, z: 1.5 },
+      clickedPos: BED_HEAD,
+      extraBlocks: [
+        { ...block("oak_slab", { x: 4, y: 72, z: 0 }, { props: { type: "double" } }), shapes: [[0, 0, 0, 1, 1, 1]] },
+        { ...block("stone", { x: 5, y: 72, z: 0 }), shapes: [[0, 0, 0, 1, 1, 1]] },
+      ],
+      entities: [],
+      expectedSummary:
+        "interact returned without an observed change at (5,71,0) (bed is obstructed above (head: stone, foot: oak_slab))",
+    },
+    {
+      label: "negative: half slab (partial shape) and glass above bed are non-suffocating and not reported as obstructed",
+      playerPos: { x: 4.5, y: 71, z: 1.5 },
+      clickedPos: BED_HEAD,
+      extraBlocks: [
+        { ...block("oak_slab", { x: 4, y: 72, z: 0 }, { props: { type: "top" } }), shapes: [[0, 0.5, 0, 1, 1, 1]] },
+        block("glass", { x: 5, y: 72, z: 0 }),
+      ],
+      entities: [],
+      expectedSummary: "interact returned without an observed change at (5,71,0)",
+    },
+    {
+      label: "negative: solid block above only head while foot above is air is not obstructed in vanilla",
+      playerPos: { x: 4.5, y: 71, z: 1.5 },
+      clickedPos: BED_HEAD,
+      extraBlocks: [
+        block("air", { x: 4, y: 72, z: 0 }, { boundingBox: "empty", diggable: false }),
+        block("stone", { x: 5, y: 72, z: 0 }),
+      ],
+      entities: [],
+      expectedSummary: "interact returned without an observed change at (5,71,0)",
+    },
+    {
+      label: "single observed bed half without partner still reports solid block directly above",
+      playerPos: { x: 4.5, y: 71, z: 1.5 },
+      clickedPos: BED_HEAD,
+      singleHalfOnly: true,
+      extraBlocks: [
+        block("cobblestone", { x: 5, y: 72, z: 0 }),
+      ],
+      entities: [],
+      expectedSummary:
+        "interact returned without an observed change at (5,71,0) (bed is obstructed above (cobblestone))",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async (t) => {
+      const transport = interactTransport({
+        position: row.playerPos,
+        blocks: [
+          ...("singleHalfOnly" in row && row.singleHalfOnly
+            ? [block("white_bed", BED_HEAD, { stateId: 2, props: { occupied: false } })]
+            : [
+                block("white_bed", BED_FOOT, { stateId: 1, props: { part: "foot", facing: "east", occupied: false } }),
+                block("white_bed", BED_HEAD, { stateId: 2, props: { part: "head", facing: "east", occupied: false } }),
+              ]),
+          ...row.extraBlocks,
+        ],
+        entities: row.entities.map((e) => ({ ...e })),
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      Object.assign(bot, { time: { timeOfDay: 18000 }, isRaining: false, thunderState: 0 });
+      bot.activateBlock = async () => {
+        bot.calls.push({ method: "activateBlock", args: [row.clickedPos] });
+      };
+
+      const result = await adapter.actions.interact({
+        target: { kind: "block", position: row.clickedPos, expectedBlock: "white_bed" },
+        item: null,
+      });
+
+      assert.equal(result.status, "unknown", result.summary);
+      assert.equal(result.stopReason, "effect_unconfirmed");
+      assert.equal(result.summary, row.expectedSummary);
+    });
+  }
+});

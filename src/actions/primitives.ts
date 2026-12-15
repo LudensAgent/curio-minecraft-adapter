@@ -6983,6 +6983,99 @@ function describeBlockChange(
   return diffs.length > 0 ? ` (${diffs.join(", ")})` : "";
 }
 
+interface CapturedInteractServerMessage {
+  readonly channel: "action_bar" | "system";
+  readonly text: string;
+  readonly translate: string | null;
+  readonly observedAt: number;
+}
+
+const BED_REJECTION_BY_TRANSLATE: Readonly<Record<string, string>> = {
+  "block.minecraft.bed.not_safe": "bed_monsters_nearby",
+  "block.minecraft.bed.obstructed": "bed_obstructed",
+  "block.minecraft.bed.too_far_away": "bed_too_far_away",
+  "block.minecraft.bed.no_sleep": "bed_not_sleep_time",
+  "block.minecraft.bed.occupied": "bed_occupied",
+  "sleep.not_possible": "bed_sleep_rejected",
+};
+
+const IGNORED_BED_ACTION_BAR_TRANSLATES: ReadonlySet<string> = new Set([
+  "sleep.players_sleeping",
+  "sleep.skipping_night",
+]);
+
+const IGNORED_BED_ACTION_BAR_RE =
+  /^(?:\d+\/\d+\s+players sleeping|sleeping through this night|now playing:)/i;
+
+const BED_FACING_OFFSETS: Readonly<Record<string, readonly [number, number]>> = {
+  north: [0, -1],
+  south: [0, 1],
+  east: [1, 0],
+  west: [-1, 0],
+};
+
+const NON_SUFFOCATING_BED_CEILING_RE =
+  /^(?:.*_(?:glass|pane|leaves|stairs|fence|wall|gate|door|trapdoor|carpet|bed|sign|banner|button|pressure_plate|candle|rail|coral|coral_fan)|glass|ice|frosted_ice|tinted_glass|torch|wall_torch|soul_torch|soul_wall_torch|redstone_torch|redstone_wall_torch|lantern|soul_lantern|chain|iron_bars|cobweb|scaffolding|bamboo|ladder|vine|snow|chest|trapped_chest|ender_chest|enchanting_table|anvil|chipped_anvil|damaged_anvil|brewing_stand|cauldron|hopper|composter|lectern|bell|end_rod|lightning_rod)$/i;
+
+function readServerMessageText(raw: unknown): string {
+  let text: string;
+  if (typeof raw === "string") {
+    text = raw;
+  } else if (isRecord(raw)) {
+    if (typeof raw.toString === "function" && raw.toString !== Object.prototype.toString) {
+      text = String(raw.toString());
+    } else if (typeof raw.text === "string") {
+      text = raw.text;
+    } else {
+      return "";
+    }
+  } else {
+    return "";
+  }
+  const cleaned = text
+    .replace(/\u00a7.|\u00a7/gu, "")
+    .replace(/[\t\n\v\f\r]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return Array.from(cleaned).slice(0, 200).join("").trim();
+}
+
+function readServerMessageTranslate(raw: unknown): string | null {
+  if (!isRecord(raw) || typeof raw.translate !== "string") return null;
+  const trimmed = raw.translate.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function classifyBedRejection(message: CapturedInteractServerMessage): string | null {
+  if (message.translate !== null) {
+    const mapped = BED_REJECTION_BY_TRANSLATE[message.translate];
+    if (mapped !== undefined) return mapped;
+  }
+  const lower = message.text.toLowerCase();
+  if (lower.includes("monsters nearby")) return "bed_monsters_nearby";
+  if (lower.includes("bed is obstructed")) return "bed_obstructed";
+  if (lower.includes("bed is too far")) return "bed_too_far_away";
+  if (lower.includes("sleep only at night")) return "bed_not_sleep_time";
+  if (lower.includes("bed is occupied")) return "bed_occupied";
+  if (lower.includes("no amount of rest can pass this night")) return "bed_sleep_rejected";
+  return null;
+}
+
+function isRespawnPointSetMessage(message: CapturedInteractServerMessage): boolean {
+  return (
+    message.translate === "block.minecraft.set_spawn" ||
+    /^respawn point set$/i.test(message.text)
+  );
+}
+
+function isIgnoredBedActionBarMessage(message: CapturedInteractServerMessage): boolean {
+  if (message.translate !== null && IGNORED_BED_ACTION_BAR_TRANSLATES.has(message.translate)) {
+    return true;
+  }
+  return IGNORED_BED_ACTION_BAR_RE.test(message.text);
+}
+
 function isBedOccupied(readback: Record<string, unknown> | null): boolean {
   const props =
     readback !== null && isRecord(readback.properties) ? readback.properties : null;
@@ -6999,6 +7092,83 @@ function bedSleepEnteredNote(
   return "; sleeping skips night after ~5 real sec in bed once all overworld players are sleeping, not immediately upon interact";
 }
 
+function resolveBedCells(
+  bot: MinecraftActionBotView,
+  position: MinecraftBlockPosition,
+  readback: Record<string, unknown> | null
+): {
+  readonly head: MinecraftBlockPosition;
+  readonly foot: MinecraftBlockPosition | null;
+  readonly headReadback: Record<string, unknown> | null;
+} {
+  const props = readback !== null && isRecord(readback.properties) ? readback.properties : null;
+  const part = typeof props?.part === "string" ? props.part : null;
+  const facing = typeof props?.facing === "string" ? props.facing : null;
+  const offset = facing === null ? undefined : BED_FACING_OFFSETS[facing];
+  if (offset !== undefined && part === "foot") {
+    const candidateHead: MinecraftBlockPosition = {
+      x: position.x + offset[0],
+      y: position.y,
+      z: position.z + offset[1],
+    };
+    const headRead = readBlock(bot, candidateHead);
+    if (headRead.status === "observed" && blockNameOf(headRead.block)?.endsWith("_bed")) {
+      return {
+        head: candidateHead,
+        foot: position,
+        headReadback: blockReadback(headRead.block),
+      };
+    }
+  } else if (offset !== undefined && part === "head") {
+    const candidateFoot: MinecraftBlockPosition = {
+      x: position.x - offset[0],
+      y: position.y,
+      z: position.z - offset[1],
+    };
+    const footRead = readBlock(bot, candidateFoot);
+    if (footRead.status === "observed" && blockNameOf(footRead.block)?.endsWith("_bed")) {
+      return { head: position, foot: candidateFoot, headReadback: readback };
+    }
+  }
+  return { head: position, foot: null, headReadback: readback };
+}
+
+function isBedSuffocatingBlock(block: unknown): string | null {
+  if (!isSolid(block)) return null;
+  if (isRecord(block) && block.transparent === true) return null;
+  const name = blockNameOf(block);
+  if (name === null) return null;
+  if (isRecord(block) && Array.isArray(block.shapes)) {
+    const first = block.shapes[0];
+    const isFullCube =
+      block.shapes.length === 1 &&
+      Array.isArray(first) &&
+      first.length === 6 &&
+      first[0] === 0 &&
+      first[1] === 0 &&
+      first[2] === 0 &&
+      first[3] === 1 &&
+      first[4] === 1 &&
+      first[5] === 1;
+    if (!isFullCube) return null;
+  }
+  if (name.endsWith("_slab")) {
+    return blockPropertiesOf(block)?.type === "double" ? name : null;
+  }
+  return NON_SUFFOCATING_BED_CEILING_RE.test(name) ? null : name;
+}
+
+function withinBedHalfSleepReach(
+  feet: MinecraftActionVec3,
+  cell: MinecraftBlockPosition
+): boolean {
+  return (
+    Math.abs(feet.x - (cell.x + 0.5)) <= 3 &&
+    Math.abs(feet.y - cell.y) <= 2 &&
+    Math.abs(feet.z - (cell.z + 0.5)) <= 3
+  );
+}
+
 function bedNoChangeHint(
   bot: MinecraftActionBotView,
   blockName: string,
@@ -7007,20 +7177,38 @@ function bedNoChangeHint(
 ): string {
   if (!blockName.endsWith("_bed")) return "";
   const reasons: string[] = [];
-  if (isBedOccupied(afterReadback)) {
+  const bed = resolveBedCells(bot, position, afterReadback);
+  if (isBedOccupied(afterReadback) || isBedOccupied(bed.headReadback)) {
     reasons.push("bed is already occupied");
   }
+  const headAboveRead = readBlock(bot, { x: bed.head.x, y: bed.head.y + 1, z: bed.head.z });
+  const headAboveBlocker =
+    headAboveRead.status === "observed" ? isBedSuffocatingBlock(headAboveRead.block) : null;
+  if (bed.foot !== null) {
+    const footAboveRead = readBlock(bot, { x: bed.foot.x, y: bed.foot.y + 1, z: bed.foot.z });
+    const footAboveBlocker =
+      footAboveRead.status === "observed" ? isBedSuffocatingBlock(footAboveRead.block) : null;
+    if (headAboveBlocker !== null && footAboveBlocker !== null) {
+      reasons.push(`bed is obstructed above (head: ${headAboveBlocker}, foot: ${footAboveBlocker})`);
+    }
+  } else if (headAboveBlocker !== null) {
+    reasons.push(`bed is obstructed above (${headAboveBlocker})`);
+  }
   const feet = selfPosition(bot);
-  const bedCenterX = position.x + 0.5;
-  const bedCenterZ = position.z + 0.5;
+  const headCenterX = bed.head.x + 0.5;
+  const headCenterZ = bed.head.z + 0.5;
   if (
     feet !== null &&
-    (Math.abs(feet.x - bedCenterX) > 3 ||
-      Math.abs(feet.y - position.y) > 2 ||
-      Math.abs(feet.z - bedCenterZ) > 3)
+    !withinBedHalfSleepReach(feet, bed.head) &&
+    (bed.foot === null || !withinBedHalfSleepReach(feet, bed.foot))
   ) {
+    const distHead = distance(feet, { x: headCenterX, y: bed.head.y, z: headCenterZ });
+    const nearestDist =
+      bed.foot === null
+        ? distHead
+        : Math.min(distHead, distance(feet, { x: bed.foot.x + 0.5, y: bed.foot.y, z: bed.foot.z + 0.5 }));
     reasons.push(
-      `bed is ${distance(feet, { x: bedCenterX, y: position.y, z: bedCenterZ }).toFixed(1)}m away (Minecraft requires standing within 3 blocks horizontally and 2 vertically to sleep)`
+      `bed is ${nearestDist.toFixed(1)}m away (Minecraft requires standing within 3 blocks horizontally and 2 vertically to sleep)`
     );
   }
   if (isRecord(bot.entities)) {
@@ -7034,14 +7222,20 @@ function bedNoChangeHint(
       if (!hostile) continue;
       const entityPos = vec3Of(entity.position);
       if (entityPos === null) continue;
-      if (
-        Math.abs(entityPos.x - bedCenterX) > 8 ||
-        Math.abs(entityPos.y - position.y) > 5 ||
-        Math.abs(entityPos.z - bedCenterZ) > 8
-      ) {
-        continue;
-      }
-      const dist = distance(entityPos, { x: bedCenterX, y: position.y, z: bedCenterZ });
+      const rawWidth = finiteNumber(entity.width);
+      const rawHeight = finiteNumber(entity.height);
+      const halfWidth = rawWidth !== null && rawWidth > 0 ? rawWidth / 2 : 0.3;
+      const entityHeight = rawHeight !== null && rawHeight > 0 ? rawHeight : 1.95;
+      // Match vanilla 1.20.1 ServerPlayer.startSleepInBed AABB intersection centered on the bed head.
+      const intersectsMonsterBox =
+        entityPos.x + halfWidth > headCenterX - 8 &&
+        entityPos.x - halfWidth < headCenterX + 8 &&
+        entityPos.y + entityHeight > bed.head.y - 5 &&
+        entityPos.y < bed.head.y + 5 &&
+        entityPos.z + halfWidth > headCenterZ - 8 &&
+        entityPos.z - halfWidth < headCenterZ + 8;
+      if (!intersectsMonsterBox) continue;
+      const dist = distance(entityPos, { x: headCenterX, y: bed.head.y, z: headCenterZ });
       if (nearestHostile === null || dist < nearestHostile.dist) {
         nearestHostile = { name: entityNameOf(entity) ?? "hostile", dist };
       }
@@ -7920,66 +8114,169 @@ export async function executeInteract(
       closeWindow?: (window: unknown) => unknown;
     };
     const beforeWindow = botWindowView.currentWindow ?? null;
+    const isBedTarget = name.endsWith("_bed");
+    const capturedServerMessages: CapturedInteractServerMessage[] = [];
+    const capturedMessageIndex = new Map<string, number>();
+    const serverFeedback: {
+      bedRejection: { readonly stopReason: string; readonly message: CapturedInteractServerMessage } | null;
+      respawnSetMessage: CapturedInteractServerMessage | null;
+      unrecognizedActionBar: CapturedInteractServerMessage | null;
+    } = {
+      bedRejection: null,
+      respawnSetMessage: null,
+      unrecognizedActionBar: null,
+    };
+
+    const recordBedServerMessage = (
+      channel: "action_bar" | "system",
+      rawText: unknown,
+      jsonMsg: unknown
+    ): void => {
+      const text = readServerMessageText(rawText) || readServerMessageText(jsonMsg);
+      if (text.length === 0) return;
+      const translate = readServerMessageTranslate(jsonMsg);
+      const candidate: CapturedInteractServerMessage = {
+        channel,
+        text,
+        translate,
+        observedAt: execution.now(),
+      };
+      const rejectionReason = classifyBedRejection(candidate);
+      const isRespawn = isRespawnPointSetMessage(candidate);
+      if (channel === "system" && !isRespawn && rejectionReason === null) return;
+      if (channel === "action_bar" && isIgnoredBedActionBarMessage(candidate)) return;
+
+      const dedupeKey = `${channel}\0${text.toLowerCase()}`;
+      const existingIndex = capturedMessageIndex.get(dedupeKey);
+      let recorded = candidate;
+      if (existingIndex !== undefined) {
+        const existing = capturedServerMessages[existingIndex]!;
+        if (existing.translate === null && candidate.translate !== null) {
+          recorded = { ...existing, translate: candidate.translate };
+          capturedServerMessages[existingIndex] = recorded;
+        } else {
+          return;
+        }
+      } else {
+        capturedMessageIndex.set(dedupeKey, capturedServerMessages.length);
+        capturedServerMessages.push(candidate);
+      }
+
+      const effectiveRejection = classifyBedRejection(recorded);
+      if (effectiveRejection !== null && serverFeedback.bedRejection === null) {
+        serverFeedback.bedRejection = { stopReason: effectiveRejection, message: recorded };
+        if (
+          serverFeedback.unrecognizedActionBar !== null &&
+          serverFeedback.unrecognizedActionBar.text.toLowerCase() === recorded.text.toLowerCase()
+        ) {
+          serverFeedback.unrecognizedActionBar = null;
+        }
+      } else if (isRespawnPointSetMessage(recorded) && serverFeedback.respawnSetMessage === null) {
+        serverFeedback.respawnSetMessage = recorded;
+      } else if (
+        channel === "action_bar" &&
+        serverFeedback.bedRejection === null &&
+        serverFeedback.unrecognizedActionBar === null
+      ) {
+        serverFeedback.unrecognizedActionBar = recorded;
+      }
+    };
+
+    const onBedMessageStr = (rawMessage: unknown, msgPosition: unknown, jsonMsg: unknown): void => {
+      if (msgPosition === "game_info") {
+        recordBedServerMessage("action_bar", rawMessage, jsonMsg);
+      } else if (msgPosition === "system") {
+        recordBedServerMessage("system", rawMessage, jsonMsg);
+      }
+    };
+    const onBedActionBar = (jsonMsg: unknown): void => {
+      recordBedServerMessage("action_bar", jsonMsg, jsonMsg);
+    };
+
+    const attachBedListeners = isBedTarget && typeof bot.on === "function";
+    if (attachBedListeners) {
+      bot.on!("messagestr", onBedMessageStr);
+      bot.on!("actionBar", onBedActionBar);
+    }
+
     let interrupted: string | null = null;
     let sdkError: unknown = null;
     let activateInvoked = false;
     try {
-      execution.checkContext();
-      await raceWithSignal(
-        () =>
-          execution.runSdk(() => Promise.resolve(bot.activateBlock?.(currentBlock.block))),
-        execution.signal,
-        () => {
-          activateInvoked = true;
-        }
-      );
-    } catch (error) {
-      if (error instanceof MinecraftActionInterruption) interrupted = interruptionCause(execution);
-      else sdkError = error;
-    }
+      try {
+        execution.checkContext();
+        await raceWithSignal(
+          () =>
+            execution.runSdk(() => Promise.resolve(bot.activateBlock?.(currentBlock.block))),
+          execution.signal,
+          () => {
+            activateInvoked = true;
+          }
+        );
+      } catch (error) {
+        if (error instanceof MinecraftActionInterruption) interrupted = interruptionCause(execution);
+        else sdkError = error;
+      }
 
-    let itemConsumedAt: number | null = null;
-    try {
-      await waitForCondition(
-        execution,
-        () => {
-          const current = readBlock(bot, position);
-          const currentWindow = botWindowView.currentWindow ?? null;
-          if (currentWindow !== null && currentWindow !== beforeWindow) {
-            return true;
-          }
-          if (
-            current.status === "observed" &&
-            blockSignature(current.block) !== beforeSignature
-          ) {
-            return true;
-          }
-          if (
-            adjacentBefore.some(({ position: adjacent, signature }) => {
-              if (signature === null) return false;
-              const now = readBlock(bot, adjacent);
-              return now.status === "observed" && blockSignature(now.block) !== signature;
-            })
-          ) {
-            return true;
-          }
-          if (request.item !== null && prepared.resourceBefore !== null) {
-            const consumed = countDelta(prepared.resourceBefore, countSignature(bot)).some(
-              (change) => change.item === request.item && (change.delta ?? 0) < 0
-            );
-            if (consumed) {
-              // Allow a short settle window for a paired block_change packet before concluding state stayed unchanged.
-              itemConsumedAt ??= execution.now();
-              if (execution.now() - itemConsumedAt >= 120) return true;
+      let itemConsumedAt: number | null = null;
+      let bedRejectionAt: number | null = null;
+      let respawnSetAt: number | null = null;
+      try {
+        await waitForCondition(
+          execution,
+          () => {
+            const current = readBlock(bot, position);
+            const currentWindow = botWindowView.currentWindow ?? null;
+            if (currentWindow !== null && currentWindow !== beforeWindow) {
+              return true;
             }
-          }
-          return false;
-        },
-        700
-      );
-    } catch (error) {
-      if (!(error instanceof MinecraftActionInterruption)) throw error;
-      interrupted ??= interruptionCause(execution);
+            if (
+              current.status === "observed" &&
+              blockSignature(current.block) !== beforeSignature
+            ) {
+              return true;
+            }
+            if (
+              adjacentBefore.some(({ position: adjacent, signature }) => {
+                if (signature === null) return false;
+                const now = readBlock(bot, adjacent);
+                return now.status === "observed" && blockSignature(now.block) !== signature;
+              })
+            ) {
+              return true;
+            }
+            if (request.item !== null && prepared.resourceBefore !== null) {
+              const consumed = countDelta(prepared.resourceBefore, countSignature(bot)).some(
+                (change) => change.item === request.item && (change.delta ?? 0) < 0
+              );
+              if (consumed) {
+                // Allow a short settle window for a paired block_change packet before concluding state stayed unchanged.
+                itemConsumedAt ??= execution.now();
+                if (execution.now() - itemConsumedAt >= 120) return true;
+              }
+            }
+            if (serverFeedback.bedRejection !== null) {
+              // Allow a short settle window for any paired Respawn point set or late block update.
+              bedRejectionAt ??= execution.now();
+              if (execution.now() - bedRejectionAt >= 80) return true;
+            } else if (serverFeedback.respawnSetMessage !== null) {
+              // Vanilla emits Respawn point set before checking time/monsters or setting occupied=true.
+              respawnSetAt ??= execution.now();
+              if (execution.now() - respawnSetAt >= 150) return true;
+            }
+            return false;
+          },
+          700
+        );
+      } catch (error) {
+        if (!(error instanceof MinecraftActionInterruption)) throw error;
+        interrupted ??= interruptionCause(execution);
+      }
+    } finally {
+      if (attachBedListeners && typeof bot.removeListener === "function") {
+        bot.removeListener("messagestr", onBedMessageStr);
+        bot.removeListener("actionBar", onBedActionBar);
+      }
     }
     const openedWindow = botWindowView.currentWindow ?? null;
     const windowOpened = openedWindow !== null && openedWindow !== beforeWindow;
@@ -8084,13 +8381,36 @@ export async function executeInteract(
             }),
           ]
         : []),
+      ...capturedServerMessages.map((msg) =>
+        Object.freeze({
+          kind: "server.message",
+          target: cellKey(position),
+          observed: Object.freeze({
+            channel: msg.channel,
+            text: msg.text,
+            ...(msg.translate === null ? {} : { translate: msg.translate }),
+          }),
+          source: "event" as const,
+          observedAt: msg.observedAt,
+        })
+      ),
     ]);
     const effectsKnown = afterRead.status === "observed";
-    const status = changed
+    const resolvedBedRejection =
+      !changed && interrupted === null && sdkError === null ? serverFeedback.bedRejection : null;
+    const resolvedRespawnOnly =
+      !changed &&
+      interrupted === null &&
+      sdkError === null &&
+      resolvedBedRejection === null
+        ? serverFeedback.respawnSetMessage
+        : null;
+    const confirmedEffect = changed || resolvedRespawnOnly !== null;
+    const status = confirmedEffect
       ? "completed"
       : interrupted !== null
         ? "cancelled"
-        : sdkError !== null
+        : sdkError !== null || resolvedBedRejection !== null
           ? "failed"
           : "unknown";
     const composterSettlingHint =
@@ -8100,6 +8420,8 @@ export async function executeInteract(
       String(afterReadback.properties.level) === "7"
         ? "; composter is at level=7 and transitions to harvestable level=8 after ~1s"
         : "";
+    const resolvedUnrecognizedActionBar =
+      !confirmedEffect && resolvedBedRejection === null ? serverFeedback.unrecognizedActionBar : null;
     return Object.freeze({
       status,
       sdkOutcome: activateInvoked
@@ -8109,36 +8431,52 @@ export async function executeInteract(
             ? "returned"
             : "unknown"
         : "not_invoked",
-      observedOutcome: effectsKnown ? (changed ? "confirmed" : "not_observed") : "unknown",
-      stopReason: changed
+      observedOutcome: confirmedEffect ? "confirmed" : effectsKnown ? "not_observed" : "unknown",
+      stopReason: confirmedEffect
         ? null
-        : interrupted ?? (sdkError === null ? "effect_unconfirmed" : "sdk_error"),
+        : interrupted ??
+          (sdkError !== null
+            ? "sdk_error"
+            : resolvedBedRejection !== null
+              ? resolvedBedRejection.stopReason
+              : "effect_unconfirmed"),
       expectedEffects: Object.freeze(expectedEffects),
       observedEffects,
       effectsKnown,
-      attribution: changed ? "exact_target_effect" : effectsKnown ? "not_observed" : "unknown",
-      diagnostics: changed ? afterEffectNote(interrupted, sdkError) : undefined,
+      attribution: confirmedEffect ? "exact_target_effect" : effectsKnown ? "not_observed" : "unknown",
+      diagnostics: confirmedEffect ? afterEffectNote(interrupted, sdkError) : undefined,
       evidenceRefs: Object.freeze([
         `readback:${execution.actionId}:target_before`,
         `readback:${execution.actionId}:target_after`,
+        ...(capturedServerMessages.length > 0
+          ? [`event:${execution.actionId}:server_message`]
+          : []),
       ]),
       resourceChanges,
       summary: targetBlockChanged
-        ? `interact changed ${name} at (${cellKey(position)})${describeBlockChange(beforeReadback, afterReadback)}${bedSleepEnteredNote(name, beforeReadback, afterReadback)}`
+        ? `interact changed ${name} at (${cellKey(position)})${describeBlockChange(beforeReadback, afterReadback)}${bedSleepEnteredNote(name, beforeReadback, afterReadback)}${isBedTarget && serverFeedback.respawnSetMessage !== null ? "; respawn point set" : ""}`
         : adjacentChange !== undefined
           ? `interact changed (${cellKey(adjacentChange.position)}) ${adjacentChange.direction} ${name} at (${cellKey(position)}) to ${formatBlockLabelWithState(blockNameOf(adjacentChange.block) ?? "unknown", blockPropertiesOf(adjacentChange.block))}`
           : windowOpened
             ? `interact opened ${name} window at (${cellKey(position)}) and closed it${containerSlotSummary === null ? "" : `; ${containerSlotSummary}`} (${name === "brewing_stand" ? "use brewing.operate directly for brewing_stand operations" : "use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations"})`
             : itemConsumed
               ? `interact consumed ${consumedCount}x ${request.item} on ${name} at (${cellKey(position)}) (block state unchanged at ${formatBlockLabelWithState(name, blockPropertiesOf(afterBlock))})`
-              : `interact returned without an observed change at (${cellKey(position)})${
-                  bedNoChangeHint(bot, name, position, afterReadback) ||
-                  composterSettlingHint ||
-                  (() => {
-                    const blocker = afterBlock === null ? null : containerOpenBlocker(bot, position, afterBlock);
-                    return blocker === null ? "" : `; ${formatContainerBlockedMessage(name, position, blocker)}`;
-                  })()
-                }`,
+              : resolvedBedRejection !== null
+                ? `interact on ${name} at (${cellKey(position)}) rejected by server: "${resolvedBedRejection.message.text}"${serverFeedback.respawnSetMessage !== null ? " (respawn point set)" : ""}`
+                : resolvedRespawnOnly !== null
+                  ? `interact on ${name} at (${cellKey(position)}) confirmed server message: "${resolvedRespawnOnly.text}"${bedNoChangeHint(bot, name, position, afterReadback)}`
+                  : `interact returned without an observed change at (${cellKey(position)})${
+                      resolvedUnrecognizedActionBar !== null
+                        ? ` (server action bar: "${resolvedUnrecognizedActionBar.text}")`
+                        : ""
+                    }${
+                      bedNoChangeHint(bot, name, position, afterReadback) ||
+                      composterSettlingHint ||
+                      (() => {
+                        const blocker = afterBlock === null ? null : containerOpenBlocker(bot, position, afterBlock);
+                        return blocker === null ? "" : `; ${formatContainerBlockedMessage(name, position, blocker)}`;
+                      })()
+                    }`,
     });
   }
 
