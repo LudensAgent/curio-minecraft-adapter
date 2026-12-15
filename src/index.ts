@@ -196,6 +196,7 @@ export type {
   MinecraftLookActionRequest,
   MinecraftMoveDirection,
   MinecraftMoveStepActionRequest,
+  MinecraftRetreatStrideActionRequest,
   MinecraftMineCellActionRequest,
   MinecraftObservedEffect,
   MinecraftPlaceCellActionRequest,

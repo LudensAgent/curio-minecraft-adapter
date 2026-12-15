@@ -117,7 +117,6 @@ test("committed Base declarations parse and match the manifest summary", async (
     "item.toss",
     "look",
     "move.travel_to",
-    "move.retreat",
     "item.use_hold",
     "player.status",
     "trade.offer",
@@ -132,6 +131,7 @@ test("committed Base declarations parse and match the manifest summary", async (
     "enchant.operate",
     "fish.once",
     "interact",
+    "move.retreat",
     "move.swim",
     "shield.guard",
   ]);

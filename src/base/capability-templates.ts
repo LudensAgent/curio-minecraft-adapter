@@ -940,7 +940,7 @@ function readRetreatInput(
       : { fromPosition: readVec3(raw.fromPosition, "inputs.fromPosition") }),
     ...(raw.distance === undefined
       ? {}
-      : { distance: readFiniteNumber(raw.distance, "inputs.distance", 2, 16) }),
+      : { distance: readFiniteNumber(raw.distance, "inputs.distance", 2, 24) }),
     ...(raw.maxDurationMs === undefined
       ? {}
       : {
@@ -2802,9 +2802,9 @@ export function createCapabilityTemplates(
         "the body is online and its position is measurable",
       ],
       inputConstraints: {
-        fromEntityId: "optional entity id (compatible with reflex $event payload.entityId)",
-        fromPosition: "optional {x,y,z} position (compatible with reflex $event payload.position)",
-        distance: "2–16 blocks (default 6)",
+        fromEntityId: "optional entity id (compatible with reflex $event payload.entityId); at least one of fromEntityId or fromPosition is required",
+        fromPosition: "optional {x,y,z} coordinate (compatible with reflex $event payload.position); may be supplied alone or alongside fromEntityId as fallback when the entity is occluded or gone",
+        distance: "2–24 blocks (default 6)",
         maxDurationMs: "400–15000 ms (default 4000)",
         sprint: "boolean (default true)",
       },

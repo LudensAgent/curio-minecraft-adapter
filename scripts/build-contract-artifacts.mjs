@@ -30,7 +30,7 @@ function rawArgValue(name, fallback) {
   return index === -1 ? fallback : process.argv[index + 1];
 }
 
-const LUDENS_SHA = rawArgValue("--sha", "96afdea49e40a6542909225a96db9ce23699ddf2");
+const LUDENS_SHA = rawArgValue("--sha", "f819b48cb282fc053640e20d95d8deb5688e3aac");
 const DEFAULT_PACKAGES = ["capabilities", "cognitive-resources", "execution", "core", "composition"];
 const requestedPackages = (() => {
   const raw = process.argv.indexOf("--packages");
@@ -152,6 +152,26 @@ function writeBuildConfig(packageDir) {
   writeFileSync(join(packageDir, "tsconfig.build.json"), `${JSON.stringify(config, null, 2)}\n`);
 }
 
+function copyRuntimeMjsAssets(packageDir) {
+  const src = join(packageDir, "src");
+  const dist = join(packageDir, "dist");
+  const stack = [src];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(path);
+        continue;
+      }
+      if (!entry.name.endsWith(".mjs")) continue;
+      const target = join(dist, relative(src, path));
+      mkdirSync(dirname(target), { recursive: true });
+      cpSync(path, target);
+    }
+  }
+}
+
 function rewriteSpecifiers(packageDir) {
   const dist = join(packageDir, "dist");
   const stack = [dist];
@@ -245,6 +265,7 @@ for (const name of PACKAGES) {
   makeSelfExportsResolvable(packageDir, original);
   writeBuildConfig(packageDir);
   run(process.execPath, [tsc, "-p", "tsconfig.build.json"], packageDir);
+  copyRuntimeMjsAssets(packageDir);
   rewriteSpecifiers(packageDir);
 
   const rewritten = rewriteExports(original);

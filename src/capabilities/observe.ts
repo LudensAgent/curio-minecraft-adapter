@@ -67,7 +67,7 @@ export const NON_SUPPORT_BLOCKS: ReadonlySet<string> = new Set([
   "soul_fire",
 ]);
 
-export const LAVA_BLOCKS: ReadonlySet<string> = new Set(["lava"]);
+export const LAVA_BLOCKS: ReadonlySet<string> = new Set(["lava", "flowing_lava"]);
 
 export const PORTAL_BLOCKS: ReadonlySet<string> = new Set([
   "nether_portal",
@@ -601,7 +601,7 @@ export function visibleEntityById(
 
 export function isWaterBlock(fact: MinecraftBlockReadFact): boolean {
   if (fact.status !== "observed" || fact.block === null) return false;
-  if (WATER_BLOCKS.has(fact.block)) return true;
+  if (WATER_BLOCKS.has(fact.block) || fact.block === "flowing_water") return true;
   return fact.properties?.waterlogged === true || fact.properties?.waterlogged === "true";
 }
 

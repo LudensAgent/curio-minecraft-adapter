@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
+import { classifyRetreatCell, formatRetreatBlockers } from "../src/capabilities/retreat-heading.ts";
+import type { MinecraftActionResult } from "../src/actions/types.ts";
 import { createCapabilityBody, type CapabilityBody } from "./fixtures/capability-body.ts";
 
 function createCaps(body: CapabilityBody, now?: () => number) {
@@ -696,6 +698,483 @@ test("retreat falls back to zero-fall-damage 2-3 block drops when perched and re
         assert.equal(result.position?.y, row.startY, "flat bridge heading avoids dropping off the pillar");
       } else {
         assert.equal(bursts.length, 0, "blocked retreat must not dispatch movement");
+      }
+    });
+  }
+});
+
+test("retreat collision-shape classifier distinguishes foliage, carpets, open doors/gates, tall barriers, fluids, and hazards", () => {
+  const mkFact = (
+    block: string | null,
+    properties: Readonly<Record<string, unknown>> | null = null,
+    status: "observed" | "not_loaded" = "observed"
+  ) => ({
+    position: { x: 0, y: 64, z: 0 },
+    status,
+    block,
+    stateId: null,
+    properties,
+    origin: "local_sensor" as const,
+    method: "bot.blockAt" as const,
+    observedAt: 1,
+  });
+
+  const cases: ReadonlyArray<readonly [string, ReturnType<typeof mkFact>, string]> = [
+    ["unloaded cell is unknown", mkFact(null, null, "not_loaded"), "unknown"],
+    ["lava", mkFact("lava"), "lava"],
+    ["flowing_lava", mkFact("flowing_lava"), "lava"],
+    ["water", mkFact("water"), "water"],
+    ["flowing_water", mkFact("flowing_water"), "water"],
+    ["waterlogged slab is water", mkFact("oak_slab", { waterlogged: "true" }), "water"],
+    ["fire is hazard_passable", mkFact("fire"), "hazard_passable"],
+    ["soul_fire is hazard_passable", mkFact("soul_fire"), "hazard_passable"],
+    ["sweet_berry_bush is hazard_passable", mkFact("sweet_berry_bush"), "hazard_passable"],
+    ["magma_block is hazard_support", mkFact("magma_block"), "hazard_support"],
+    ["campfire is hazard_support", mkFact("campfire"), "hazard_support"],
+    ["crimson_roots is passable", mkFact("crimson_roots"), "passable"],
+    ["warped_roots is passable", mkFact("warped_roots"), "passable"],
+    ["nether_sprouts is passable", mkFact("nether_sprouts"), "passable"],
+    ["crimson_fungus is passable", mkFact("crimson_fungus"), "passable"],
+    ["nether_wart is passable", mkFact("nether_wart"), "passable"],
+    ["soul_torch is passable", mkFact("soul_torch"), "passable"],
+    ["stone_pressure_plate is passable", mkFact("stone_pressure_plate"), "passable"],
+    ["oak_button is passable", mkFact("oak_button"), "passable"],
+    ["open oak_door is passable", mkFact("oak_door", { open: "true" }), "passable"],
+    ["open oak_fence_gate is passable", mkFact("oak_fence_gate", { open: "true" }), "passable"],
+    ["closed oak_fence_gate is tall_barrier", mkFact("oak_fence_gate", { open: "false" }), "tall_barrier"],
+    ["nether_brick_fence is tall_barrier", mkFact("nether_brick_fence"), "tall_barrier"],
+    ["cobblestone_wall is tall_barrier", mkFact("cobblestone_wall"), "tall_barrier"],
+    ["red_carpet is thin_auto_step", mkFact("red_carpet"), "thin_auto_step"],
+    ["bottom oak_slab is auto_step", mkFact("oak_slab", { type: "bottom" }), "auto_step"],
+    ["stone is solid", mkFact("stone"), "solid"],
+    ["minecraft:netherrack prefix strips cleanly", mkFact("minecraft:netherrack"), "solid"],
+  ];
+
+  for (const [label, fact, expected] of cases) {
+    assert.equal(classifyRetreatCell(fact), expected, label);
+  }
+
+  assert.equal(
+    formatRetreatBlockers({ walls: 2, tallBarriers: 3, lava: 1, cliffs: 0, hazards: 0, unknown: 0 }),
+    "1 lava, 3 tall_barrier, 2 wall"
+  );
+  assert.equal(
+    formatRetreatBlockers({ walls: 0, tallBarriers: 0, lava: 0, cliffs: 0, hazards: 0, unknown: 0 }),
+    "none"
+  );
+});
+
+test("retreat handles fences, nether foliage, flowing lava, emergency fire escape, corner escape, and 2-ahead dead ends", async () => {
+  // 1. Straight away (+X) is nether_brick_fence (1.5 blocks tall): must NOT treat as 1-block stepUp, angles around instead.
+  let jumpedIntoFence = false;
+  const fenceBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (y === 63) return "nether_bricks";
+      if (x === 3 && z === 0 && y === 64) return "nether_brick_fence";
+      return "air";
+    },
+    press: (keys, _durationMs, state) => {
+      const fx = -Math.sin(state.yaw);
+      const fz = -Math.cos(state.yaw);
+      if (fx > 0.85 && Math.abs(fz) < 0.2 && keys.jump) jumpedIntoFence = true;
+      state.position = { x: state.position.x + fx * 5.0, y: 64, z: state.position.z + fz * 5.0 };
+    },
+  });
+  const fenceRes = await createCaps(fenceBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(fenceRes.status, "completed", fenceRes.summary);
+  assert.equal(jumpedIntoFence, false, "must never try to step-up onto a 1.5-block nether_brick_fence");
+  assert.ok(fenceRes.position !== null && Math.abs(fenceRes.position.z - 0.5) > 1.0);
+
+  // 2. Surrounded entirely by nether_brick_fence reports tall_barrier in blocker summary.
+  const fencedBoxBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (y === 63) return "nether_bricks";
+      if (y === 64 && !(x === 2 && z === 0)) return "nether_brick_fence";
+      return "air";
+    },
+  });
+  const fencedBox = await createCaps(fencedBoxBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(fencedBox.status, "blocked");
+  assert.equal(fencedBox.stopReason, "retreat_path_blocked");
+  assert.match(fencedBox.summary, /tall_barrier/);
+
+  // 3. Nether foliage (crimson_roots + red_carpet) straight ahead is walked through cleanly without jump.
+  let foliageJumped = false;
+  const foliageBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (y === 63) return "crimson_nylium";
+      if (x === 3 && z === 0 && y === 64) return "crimson_roots";
+      if (x === 4 && z === 0 && y === 64) return "red_carpet";
+      return "air";
+    },
+    press: (keys, _durationMs, state) => {
+      if (keys.jump) foliageJumped = true;
+      state.position = { x: state.position.x + 5.0, y: 64, z: 0.5 };
+    },
+  });
+  const foliageRes = await createCaps(foliageBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(foliageRes.status, "completed", foliageRes.summary);
+  assert.equal(foliageJumped, false);
+
+  // 4. flowing_lava is treated identically to lava (strictly avoided / blocked).
+  const flowingLavaBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (x === 2 && z === 0 && y === 63) return "netherrack";
+      if (y === 63) return "flowing_lava";
+      return "air";
+    },
+  });
+  const flowingLavaRes = await createCaps(flowingLavaBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(flowingLavaRes.status, "blocked");
+  assert.equal(flowingLavaRes.stopReason, "retreat_path_blocked");
+  assert.match(flowingLavaRes.summary, /lava/);
+
+  // 5. Fire ring on all sides triggers cautious emergency escape (200ms, no sprint) instead of paralysis.
+  const fireDurations: number[] = [];
+  const fireSprints: boolean[] = [];
+  const fireRingBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (y === 63) return "netherrack";
+      if (y === 64 && !(x === 2 && z === 0)) return "fire";
+      return "air";
+    },
+    press: (keys, durationMs, state) => {
+      fireDurations.push(durationMs);
+      fireSprints.push(keys.sprint === true);
+      state.position = { x: state.position.x + 5.0, y: 64, z: 0.5 };
+    },
+  });
+  const fireRingRes = await createCaps(fireRingBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+    sprint: true,
+  });
+  assert.equal(fireRingRes.status, "completed", fireRingRes.summary);
+  assert.equal(fireDurations[0], 200, "emergency fire escape must use cautious 200ms burst");
+  assert.equal(fireSprints[0], false, "emergency fire escape must suppress sprint");
+
+  // 6. Corner escape (+-145 deg) activates when all 0..+-110 deg headings are walled in.
+  const cornerBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (y === 63) return "stone";
+      // Wall off every cell with x >= 2 except self (2,0); only x === 1 (behind/corner) is open.
+      if (y >= 64 && y <= 65 && x >= 2 && !(x === 2 && z === 0)) return "stone";
+      return "air";
+    },
+    press: (_keys, _durationMs, state) => {
+      const fx = -Math.sin(state.yaw);
+      const fz = -Math.cos(state.yaw);
+      state.position = { x: state.position.x + fx * 2.0, y: 64, z: state.position.z + fz * 6.0 };
+    },
+  });
+  const cornerRes = await createCaps(cornerBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(cornerRes.status, "completed", cornerRes.summary);
+});
+
+test("retreat enforces player_dead pre-check, distinguishes origin_entity_gone vs occluded origin_not_observed, supports distance up to 24, and guards <50ms timeout, oscillation stall, and pursuit telemetry", async () => {
+  // 1. Dead player rejects with player_dead BEFORE origin lookup.
+  const deadBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    alive: false,
+    health: 0,
+  });
+  const deadRes = await createCaps(deadBody).retreat({
+    fromEntityId: 999,
+    distance: 6,
+  });
+  assert.equal(deadRes.status, "rejected");
+  assert.equal(deadRes.stopReason, "player_dead");
+
+  // 2. checkedEntityTracked === false -> origin_entity_gone; checkedEntityTracked === true -> origin_not_observed with fallback hint.
+  for (const [label, tracked, expectedReason, expectedPattern] of [
+    ["absent from world table", false, "origin_entity_gone", /no longer present/],
+    ["tracked but occluded", true, "origin_not_observed", /occluded.*fromPosition/],
+  ] as const) {
+    const baseBody = createCapabilityBody({
+      position: { x: 2.5, y: 64, z: 0.5 },
+      blockAt: (_x, y, _z) => (y === 63 ? "grass_block" : "air"),
+    });
+    const origSnap = baseBody.captureSnapshot.bind(baseBody);
+    baseBody.captureSnapshot = (opts) => ({
+      ...origSnap(opts),
+      checkedEntityTracked: tracked,
+    });
+    const res = await createCaps(baseBody).retreat({ fromEntityId: 777, distance: 6 });
+    assert.equal(res.status, "blocked", label);
+    assert.equal(res.stopReason, expectedReason, label);
+    assert.match(res.summary, expectedPattern, label);
+  }
+
+  // 3. Distance up to 24 succeeds; 25 is rejected.
+  const farDistBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (_x, y, _z) => (y === 63 ? "grass_block" : "air"),
+    press: (_keys, _durationMs, state) => {
+      state.position = { x: state.position.x + 25.0, y: 64, z: 0.5 };
+    },
+  });
+  const ok24 = await createCaps(farDistBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 24,
+  });
+  assert.equal(ok24.status, "completed", ok24.summary);
+  const bad25 = await createCaps(farDistBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 25,
+  });
+  assert.equal(bad25.status, "rejected");
+  assert.equal(bad25.stopReason, "invalid_input");
+
+  // 4. Remaining time in 1..49ms exits gracefully as timeout without calling pressKeys(<50ms).
+  let remClock = 10_000;
+  let minPressMs = Infinity;
+  const remBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (_x, y, _z) => (y === 63 ? "grass_block" : "air"),
+    press: (_keys, durationMs, state) => {
+      minPressMs = Math.min(minPressMs, durationMs);
+      remClock += 470; // Leaves 30ms of 500ms budget!
+      state.position = { x: state.position.x + 1.0, y: 64, z: 0.5 };
+    },
+  });
+  const remRes = await createCaps(remBody, () => remClock).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 10,
+    maxDurationMs: 500,
+  });
+  assert.equal(remRes.status, "partial");
+  assert.equal(remRes.stopReason, "timeout");
+  assert.ok(minPressMs >= 50, `pressKeys must never receive < 50ms, got ${minPressMs}`);
+
+  // 5. Wall-rubbing oscillation (+0.20 / -0.20) triggers rolling-window stall instead of burning full budget.
+  let oscStep = 0;
+  const oscBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (_x, y, _z) => (y === 63 ? "grass_block" : "air"),
+    press: (_keys, _durationMs, state) => {
+      oscStep += 1;
+      state.position = {
+        x: oscStep % 2 === 1 ? 2.7 : 2.5,
+        y: 64,
+        z: 0.5,
+      };
+    },
+  });
+  const oscRes = await createCaps(oscBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 10,
+    maxDurationMs: 8_000,
+  });
+  assert.equal(oscRes.status, "partial");
+  assert.equal(oscRes.stopReason, "retreat_stalled");
+  assert.ok(oscStep <= 8, `expected rolling oscillation stall within 8 bursts, ran ${oscStep}`);
+
+  // 6. Pursuing origin entity reports pursuit telemetry on timeout.
+  let pursueClock = 10_000;
+  let pursuerX = 0.5;
+  const pursueBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    entities: [{ id: 88, name: "piglin", type: "hostile", position: { x: 0.5, y: 64, z: 0.5 } }],
+    blockAt: (_x, y, _z) => (y === 63 ? "grass_block" : "air"),
+    press: (_keys, durationMs, state) => {
+      pursueClock += durationMs;
+      state.position = { x: state.position.x + 1.5, y: 64, z: 0.5 };
+      pursuerX += 1.4;
+      pursueBody.setEntityPosition(88, { x: pursuerX, y: 64, z: 0.5 });
+    },
+  });
+  const pursueRes = await createCaps(pursueBody, () => pursueClock).retreat({
+    fromEntityId: 88,
+    distance: 10,
+    maxDurationMs: 1_000,
+  });
+  assert.equal(pursueRes.status, "partial");
+  assert.equal(pursueRes.stopReason, "timeout");
+  assert.match(pursueRes.summary, /pursuing/);
+
+  // 7. 2-block-ahead dead-end wall ranks below an open 2-ahead corridor, and magma_block is avoided unless boxed.
+  const deadEndBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (y === 63) return "stone";
+      if (x === 4 && z === 0 && (y === 64 || y === 65)) return "stone";
+      return "air";
+    },
+    press: (_keys, _durationMs, state) => {
+      const fx = -Math.sin(state.yaw);
+      const fz = -Math.cos(state.yaw);
+      state.position = { x: state.position.x + fx * 5.0, y: 64, z: state.position.z + fz * 5.0 };
+    },
+  });
+  const deadEndRes = await createCaps(deadEndBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(deadEndRes.status, "completed", deadEndRes.summary);
+  assert.ok(deadEndRes.position !== null && Math.abs(deadEndRes.position.z - 0.5) > 0.8, "must prefer open 2-ahead corridor over 2-ahead dead-end wall");
+
+  const magmaRingBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => {
+      if (x === 2 && z === 0 && y === 63) return "netherrack";
+      if (y === 63) return "magma_block";
+      return "air";
+    },
+    press: (_keys, _durationMs, state) => {
+      state.position = { x: state.position.x + 5.0, y: 64, z: 0.5 };
+    },
+  });
+  const magmaRingRes = await createCaps(magmaRingBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(magmaRingRes.status, "completed", magmaRingRes.summary);
+
+  const unloadedBody = createCapabilityBody({
+    position: { x: 2.5, y: 64, z: 0.5 },
+    blockAt: (x, y, z) => (x === 2 && z === 0 && y === 63 ? "stone" : null),
+  });
+  const unloadedRes = await createCaps(unloadedBody).retreat({
+    fromPosition: { x: 0.5, y: 64, z: 0.5 },
+    distance: 6,
+  });
+  assert.equal(unloadedRes.status, "blocked");
+  assert.match(unloadedRes.summary, /unknown/);
+});
+
+test("retreat delegates to retreatStride when supported by the action port and maps every outcome", async (t) => {
+  const mkStrideResult = (
+    overrides: Partial<MinecraftActionResult>
+  ): MinecraftActionResult => ({
+    actionId: "act-stride-1",
+    actionType: "retreat_stride",
+    status: "completed",
+    sdkOutcome: "returned",
+    observedOutcome: "confirmed",
+    stopReason: null,
+    startedAt: 100,
+    returnedAt: 200,
+    scope: {
+      worldIdentity: "ludens:world",
+      worldGeneration: "generation-1",
+      dimension: "overworld",
+      sourceEpoch: 3,
+      environmentRevision: "rev-1",
+      ownerId: "owner-1",
+    },
+    beforeCaptureId: "cap-1",
+    afterCaptureId: "cap-2",
+    target: null,
+    inputs: {},
+    expectedEffects: [],
+    observedEffects: [
+      {
+        kind: "retreat.origin",
+        target: "42",
+        observed: {
+          initial: { x: 0.5, y: 64, z: 0.5 },
+          final: { x: 2.5, y: 64, z: 0.5 },
+          originMoved: 2.0,
+        },
+        source: "readback",
+        observedAt: 200,
+      },
+    ],
+    effectsKnown: true,
+    attribution: "exact_target_effect",
+    evidenceRefs: [],
+    eventRefs: [],
+    controlState: null,
+    summary: "retreated 8.0 blocks (now 8.0 blocks from origin)",
+    ...overrides,
+  });
+
+  const cases = [
+    {
+      label: "completed stride moves body to target distance",
+      stride: mkStrideResult({ status: "completed", stopReason: null }),
+      endX: 10.5,
+      expectStatus: "completed" as const,
+      expectStop: null as string | null,
+    },
+    {
+      label: "partial timeout stride preserves summary and tracked origin",
+      stride: mkStrideResult({ status: "partial", stopReason: "timeout", summary: "retreat reached time budget" }),
+      endX: 5.5,
+      expectStatus: "partial" as const,
+      expectStop: "timeout",
+    },
+    {
+      label: "failed blocked stride maps to blocked",
+      stride: mkStrideResult({ status: "failed", stopReason: "retreat_path_blocked", summary: "blocked" }),
+      endX: 2.5,
+      expectStatus: "blocked" as const,
+      expectStop: "retreat_path_blocked",
+    },
+    {
+      label: "cancelled stride maps to cancelled",
+      stride: mkStrideResult({ status: "cancelled", stopReason: "player_dead", summary: "interrupted" }),
+      endX: 3.5,
+      expectStatus: "cancelled" as const,
+      expectStop: "player_dead",
+    },
+    {
+      label: "rejected player_dead stride maps to rejected",
+      stride: mkStrideResult({ status: "rejected", stopReason: "player_dead", summary: "dead" }),
+      endX: 2.5,
+      expectStatus: "rejected" as const,
+      expectStop: "player_dead",
+    },
+    {
+      label: "unknown stride maps to unknown with null position",
+      stride: mkStrideResult({ status: "unknown", stopReason: "control_release_unconfirmed", effectsKnown: false }),
+      endX: 2.5,
+      expectStatus: "unknown" as const,
+      expectStop: "control_release_unconfirmed",
+    },
+  ];
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const body = createCapabilityBody({
+        position: { x: 2.5, y: 64, z: 0.5 },
+        entities: [{ id: 42, name: "creeper", type: "hostile", position: { x: 0.5, y: 64, z: 0.5 } }],
+        blockAt: (_x, y, _z) => (y === 63 ? "grass_block" : "air"),
+      });
+      let strideCalled = false;
+      (body.actions as { retreatStride?: typeof body.actions.retreatStride }).retreatStride = async () => {
+        strideCalled = true;
+        body.state.position = { x: row.endX, y: 64, z: 0.5 };
+        return row.stride;
+      };
+      const res = await createCaps(body).retreat({ fromEntityId: 42, distance: 8, maxDurationMs: 4_000 });
+      assert.equal(strideCalled, true);
+      assert.equal(res.status, row.expectStatus, res.summary);
+      assert.equal(res.stopReason, row.expectStop);
+      assert.deepEqual(res.actions.map((a) => a.actionType), ["retreat_stride"]);
+      if (row.expectStatus !== "unknown") {
+        assert.deepEqual(res.fromPosition, { x: 2.5, y: 64, z: 0.5 });
       }
     });
   }

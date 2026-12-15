@@ -1,17 +1,18 @@
 {
   "ref": {
     "id": "ludens.minecraft.java.contract.move.retreat.input",
-    "version": "1"
+    "version": "2"
   },
   "input": {
     "type": "object",
     "fields": {
       "fromEntityId": {
         "type": "string",
-        "description": "optional entity reference to move away from: minecraft:entity:<id> or <id>"
+        "description": "optional entity reference to move away from: minecraft:entity:<id> or <id> (at least one of fromEntityId or fromPosition is required)"
       },
       "fromPosition": {
         "type": "object",
+        "description": "optional world coordinate to move away from; may be passed alone or alongside fromEntityId as a fallback when the entity is occluded, out of view, or gone",
         "fields": {
           "x": {
             "type": "number"
@@ -27,8 +28,9 @@
       "distance": {
         "type": "number",
         "minimum": 2,
-        "maximum": 16,
-        "unit": "block"
+        "maximum": 24,
+        "unit": "block",
+        "description": "target horizontal separation from origin in blocks (2-24, default 6)"
       },
       "maxDurationMs": {
         "type": "number",
@@ -47,6 +49,12 @@
       "distance",
       "maxDurationMs",
       "sprint"
+    ],
+    "requiredAnyOf": [
+      [
+        "fromEntityId",
+        "fromPosition"
+      ]
     ]
   },
   "output": {

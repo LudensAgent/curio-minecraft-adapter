@@ -14,6 +14,7 @@ import { createShieldGuard } from "./shield-guard.ts";
 import { createDeflectGuard } from "./deflect-guard.ts";
 import { createFloatGuard } from "./float-guard.ts";
 import { executeFishCast } from "./fishing.ts";
+import { executeRetreatStride } from "./retreat-stride.ts";
 import { executeSteerVehicle } from "./vehicle-drive.ts";
 import {
   executeChatSend,
@@ -181,7 +182,7 @@ const HAND_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
 ]);
 
 const LOCOMOTION_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
-  "move_step", "jump_to", "climb_segment", "walk_waypoints", "pillar_step", "press_keys", "steer_vehicle", "dismount", "respawn",
+  "move_step", "retreat_stride", "jump_to", "climb_segment", "walk_waypoints", "pillar_step", "press_keys", "steer_vehicle", "dismount", "respawn",
 ]);
 
 /**
@@ -193,6 +194,7 @@ const AUTO_CLOSE_BEFORE_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
   "look",
   "press_keys",
   "move_step",
+  "retreat_stride",
   "jump_to",
   "climb_segment",
   "walk_waypoints",
@@ -1011,6 +1013,24 @@ export function createMinecraftActionRuntime(
           request
         ),
         (execution) => executeMoveStep(execution, request)
+      ),
+    retreatStride: (request) =>
+      run(
+        requestFor(
+          "retreat_stride",
+          request.fromEntityId === undefined ? null : { fromEntityId: request.fromEntityId },
+          {
+            fromEntityId: request.fromEntityId,
+            fromPosition: request.fromPosition,
+            distance: request.distance,
+            maxDurationMs: request.maxDurationMs,
+            sprint: request.sprint,
+          },
+          request.timeoutMs === undefined && Number.isFinite(request.maxDurationMs)
+            ? { ...request, timeoutMs: Math.min(20_000, Math.max(1_000, Math.round(request.maxDurationMs) + 3_000)) }
+            : request
+        ),
+        (execution) => executeRetreatStride(execution, request)
       ),
     walkWaypoints: (request) =>
       run(

@@ -127,7 +127,7 @@ export type MinecraftCapabilityActions = Pick<
   | "floating"
   | "steerVehicle"
 > &
-  Partial<Pick<MinecraftActionPort, "moveStep" | "walkWaypoints" | "jumpTo" | "pillarStep" | "shieldGuard" | "floatGuard" | "fishCast">>;
+  Partial<Pick<MinecraftActionPort, "moveStep" | "retreatStride" | "walkWaypoints" | "jumpTo" | "pillarStep" | "shieldGuard" | "floatGuard" | "fishCast">>;
 
 export interface MinecraftCapabilityIdentity {
   readonly worldIdentity: string;

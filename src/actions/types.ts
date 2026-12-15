@@ -21,6 +21,7 @@ export type MinecraftActionType =
   | "look"
   | "press_keys"
   | "move_step"
+  | "retreat_stride"
   | "jump_to"
   | "climb_segment"
   | "walk_waypoints"
@@ -151,6 +152,23 @@ export interface MinecraftMoveStepActionRequest extends MinecraftActionRequestBa
   readonly allowStepUp?: boolean;
   /** Maximum control time, 100-5000 ms. Defaults to 3000. */
   readonly maxDurationMs?: number;
+}
+
+/**
+ * Bounded continuous horizontal retreat away from a caller-supplied entity id
+ * or position. Holds forward across smooth yaw steering and real 1.20.1
+ * collision-shape terrain checks until target distance, time bound, stall,
+ * blockage, death, or cancellation.
+ */
+export interface MinecraftRetreatStrideActionRequest extends MinecraftActionRequestBase {
+  readonly fromEntityId?: number;
+  readonly fromPosition?: MinecraftActionVec3;
+  /** Target horizontal separation from origin in blocks, 2-24. */
+  readonly distance: number;
+  /** Maximum control time, 400-15000 ms. */
+  readonly maxDurationMs: number;
+  /** Whether to sprint on safe flat ground. Defaults to true. */
+  readonly sprint?: boolean;
 }
 
 export interface MinecraftWalkWaypoint {
@@ -702,6 +720,7 @@ export interface MinecraftActionPort {
   look(request: MinecraftLookActionRequest): Promise<MinecraftActionResult>;
   pressKeys(request: MinecraftPressKeysActionRequest): Promise<MinecraftActionResult>;
   moveStep(request: MinecraftMoveStepActionRequest): Promise<MinecraftActionResult>;
+  retreatStride?(request: MinecraftRetreatStrideActionRequest): Promise<MinecraftActionResult>;
   jumpTo?(request: MinecraftJumpToActionRequest): Promise<MinecraftActionResult>;
   climbSegment?(request: MinecraftClimbSegmentActionRequest): Promise<MinecraftActionResult>;
   walkWaypoints(

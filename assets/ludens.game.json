@@ -1045,7 +1045,7 @@
       },
       {
         "id": "ludens.minecraft.java.contract.move.retreat.input",
-        "version": "1",
+        "version": "2",
         "path": "contracts/minecraft-java-1.20.1/retreat.input.contract.json"
       },
       {
@@ -1539,7 +1539,7 @@
         {
           "path": "skills/base/retreat.skill.json",
           "skillId": "move.retreat",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/retreat",
           "implementationId": "minecraft.base.retreat",
           "implementationVersion": "1.0.0"
@@ -2136,8 +2136,8 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/retreat.input.contract.json",
-        "sha256": "sha256:7fd8afd133cef0c771ead76030d34f3232d25e232c0b571092fd7bbdc12e0b0e",
-        "bytes": 1082
+        "sha256": "sha256:d8c480c052a87272a8afc150aaa115a07f9e542c9240991082b022f0fe622946",
+        "bytes": 1510
       },
       {
         "path": "contracts/minecraft-java-1.20.1/retreat.output.contract.json",
@@ -2711,8 +2711,8 @@
       },
       {
         "path": "skills/base/retreat.skill.json",
-        "sha256": "sha256:d12c30de92c7844e330ad8a8271aea960e08ef8de32d40b648a6fd4db3b04817",
-        "bytes": 1259
+        "sha256": "sha256:b9b2d275cbd84e97afe7d38fd257aea5b923c3067cc78924abe62cc01889277e",
+        "bytes": 1439
       },
       {
         "path": "skills/base/shield-guard.skill.json",
