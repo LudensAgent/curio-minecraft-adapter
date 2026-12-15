@@ -94,7 +94,7 @@ test("manuals derive purpose, inputs, effects, evidence and identity from real s
   const { bindings, contracts } = await setup();
   const result = plan(bindings, contracts);
 
-  assert.equal(result.manuals.length, 55);
+  assert.equal(result.manuals.length, 56);
   assert.deepEqual(result.deferred, []);
   assert.deepEqual(result.domain, DOMAIN);
 

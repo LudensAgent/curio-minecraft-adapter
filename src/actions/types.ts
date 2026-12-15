@@ -47,6 +47,7 @@ export type MinecraftActionType =
   | "inventory_repair"
   | "craft_recipe"
   | "furnace_operate"
+  | "brewing_operate"
   | "trade_offer"
   | "anvil_operate"
   | "enchant_operate"
@@ -449,6 +450,58 @@ export interface MinecraftFurnaceActionRequest extends MinecraftActionRequestBas
   readonly closeContainer?: boolean;
 }
 
+export type MinecraftBrewingStep =
+  | {
+      readonly kind: "inspect";
+    }
+  | {
+      readonly kind: "put_fuel" | "put_ingredient";
+      /** Exact source slot; omitted selects the first player inventory slot (9..44) matching `item`. */
+      readonly source?: MinecraftWindowSlotRef;
+      readonly count: number;
+      readonly item: MinecraftItemConstraint;
+    }
+  | {
+      readonly kind: "put_bottle";
+      /** Exact bottle slot (0, 1, or 2); omitted selects the first empty bottle slot. */
+      readonly slot?: 0 | 1 | 2;
+      /** Exact source slot; omitted selects the first player inventory slot (9..44) matching `item`. */
+      readonly source?: MinecraftWindowSlotRef;
+      readonly item: MinecraftItemConstraint;
+    }
+  | {
+      readonly kind: "wait_brew";
+      /** Optional expected resulting potion constraint (e.g. `{ name: "potion", potion: "awkward" }`). */
+      readonly item?: MinecraftItemConstraint;
+      /** Optional bottle slot (0, 1, or 2) to observe; omitted observes all occupied bottle slots. */
+      readonly slot?: 0 | 1 | 2;
+      /** Maximum wait time in ms (1..60000); defaults to 25000. */
+      readonly timeoutMs?: number;
+    }
+  | {
+      readonly kind: "take_bottle";
+      /** Bottle slot (0, 1, or 2); omitted takes the first occupied slot matching `item` (if given). */
+      readonly slot?: 0 | 1 | 2;
+      /** Destination player slot (9..44); omitted selects an empty (or stackable for glass_bottle) slot. */
+      readonly destination?: MinecraftWindowSlotRef;
+      readonly item?: MinecraftItemConstraint;
+    }
+  | {
+      readonly kind: "take_ingredient" | "take_fuel";
+      /** Destination player slot (9..44); omitted selects the first stackable or empty player slot. */
+      readonly destination?: MinecraftWindowSlotRef;
+      /** Exact count to take; omitted takes the full currently observed stack. */
+      readonly count?: number;
+      readonly item?: MinecraftItemConstraint;
+    };
+
+export interface MinecraftBrewingActionRequest extends MinecraftActionRequestBase {
+  readonly position: MinecraftBlockPosition;
+  readonly expectedBlock?: "brewing_stand";
+  readonly steps: readonly MinecraftBrewingStep[];
+  readonly closeContainer?: boolean;
+}
+
 export interface MinecraftTradeOfferExpectation {
   readonly input: MinecraftItemConstraint;
   readonly second?: MinecraftItemConstraint;
@@ -676,6 +729,7 @@ export interface MinecraftActionPort {
   repair?(request: MinecraftRepairItemsActionRequest): Promise<MinecraftActionResult>;
   craft(request: MinecraftCraftActionRequest): Promise<MinecraftActionResult>;
   furnace(request: MinecraftFurnaceActionRequest): Promise<MinecraftActionResult>;
+  brewing?(request: MinecraftBrewingActionRequest): Promise<MinecraftActionResult>;
   trade(request: MinecraftTradeActionRequest): Promise<MinecraftActionResult>;
   anvil(request: MinecraftAnvilActionRequest): Promise<MinecraftActionResult>;
   enchant(request: MinecraftEnchantActionRequest): Promise<MinecraftActionResult>;

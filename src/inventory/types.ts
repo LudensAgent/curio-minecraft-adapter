@@ -46,6 +46,8 @@ export interface MinecraftItemConstraint {
   readonly nbtHash?: string | null;
   readonly durabilityUsed?: number | null;
   readonly customName?: string | null;
+  /** Normalized potion effect id (e.g. `water`, `awkward`, `fire_resistance`). */
+  readonly potion?: string;
   /** Required enchantment ids the result must contain. */
   readonly enchants?: readonly string[];
 }

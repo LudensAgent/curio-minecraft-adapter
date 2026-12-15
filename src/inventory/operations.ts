@@ -37,6 +37,7 @@ import type {
   MinecraftActionEffectAccounting,
   MinecraftActionResourceChange,
   MinecraftAnvilActionRequest,
+  MinecraftBrewingActionRequest,
   MinecraftCraftActionRequest,
   MinecraftEnchantActionRequest,
   MinecraftExpectedEffect,
@@ -61,6 +62,7 @@ import { openMerchantWindow, readMerchantOffers, summarizeMerchantOffers } from 
 import {
   ANVIL_SURVIVAL_EXPENSIVE_LEVELS,
   attachAnvilCostTracker,
+  attachBrewingStandTracker,
   attachEnchantingTableTracker,
   buildAnvilNameItemPacket,
   buildEnchantItemPacket,
@@ -457,7 +459,7 @@ const NON_CONTAINER_STATION_HINTS: Readonly<Record<string, string>> = Object.fre
   chipped_anvil: "is a repair/rename station, not a storage container; use anvil.operate",
   damaged_anvil: "is a repair/rename station, not a storage container; use anvil.operate",
   enchanting_table: "is an enchanting station, not a storage container; use enchant.operate",
-  brewing_stand: "is a workstation, not a storage container",
+  brewing_stand: "is a brewing station, not a storage container; use brewing.operate for inspecting, loading fuel/bottles/ingredients, waiting for brewing, or taking slots",
   grindstone: "is a workstation, not a storage container",
   loom: "is a workstation, not a storage container",
   smithing_table: "is a workstation, not a storage container",
@@ -581,7 +583,13 @@ export function summarizeContainerSlots(
     .map((slot) => `w${slot.slot}`);
   const shown = nonEmpty
     .slice(0, MAX_CONTAINER_SUMMARY_SLOTS)
-    .map((slot) => `w${slot.slot}:${slot.item.name} x${slot.item.count}`);
+    .map((slot) => {
+      const potionTag =
+        typeof slot.item.potion === "string" && slot.item.potion.length > 0
+          ? `(${slot.item.potion})`
+          : "";
+      return `w${slot.slot}:${slot.item.name}${potionTag} x${slot.item.count}`;
+    });
   const remaining = nonEmpty.length - shown.length;
   const occupiedList =
     remaining > 0
@@ -4585,4 +4593,1100 @@ export async function executeEnchant(
     diagnostics: diagnostics.length === 0 ? undefined : Object.freeze(diagnostics),
     summary,
   });
+}
+
+// ------------------------------------------------------------------ brewing
+
+const BREWING_WINDOW_TYPES: ReadonlySet<string> = new Set([
+  "minecraft:brewing_stand",
+]);
+const BREWING_BOTTLE_ITEMS: ReadonlySet<string> = new Set([
+  "potion",
+  "splash_potion",
+  "lingering_potion",
+  "glass_bottle",
+]);
+const NON_STACKABLE_BREWING_ITEMS: ReadonlySet<string> = new Set([
+  "potion",
+  "splash_potion",
+  "lingering_potion",
+]);
+const BREWING_BOTTLE_SLOTS = [0, 1, 2] as const;
+const BREWING_INGREDIENT_SLOT = 3;
+const BREWING_FUEL_SLOT = 4;
+const DEFAULT_BREWING_WAIT_MS = 25_000;
+const MAX_BREWING_WAIT_MS = 60_000;
+const MAX_BREWING_ACTION_TIMEOUT_MS = 120_000;
+const BREW_STALL_DETECT_MS = 2_500;
+const BREW_MULTI_BOTTLE_SETTLE_MS = 80;
+const BREW_INSPECT_TELEMETRY_SETTLE_MS = 100;
+const BREW_FUEL_ABSORB_SETTLE_MS = 400;
+
+function formatBrewingItem(item: MinecraftObservedItem | null | undefined): string {
+  if (item === undefined) return "unreadable";
+  if (item === null) return "empty";
+  const potionTag =
+    typeof item.potion === "string" && item.potion.length > 0 ? `(${item.potion})` : "";
+  return `${item.name}${potionTag} x${item.count}`;
+}
+
+function formatBrewingConstraint(constraint: MinecraftItemConstraint): string {
+  const potionTag =
+    typeof constraint.potion === "string" && constraint.potion.trim().length > 0
+      ? `(${constraint.potion.replace(/^minecraft:/, "").trim()})`
+      : "";
+  const countTag = constraint.count === undefined ? "" : ` x${constraint.count}`;
+  return `${constraint.name}${potionTag}${countTag}`;
+}
+
+function formatBrewingState(
+  bottles: readonly (MinecraftObservedItem | null | undefined)[],
+  ingredient: MinecraftObservedItem | null | undefined,
+  fuelSlot: MinecraftObservedItem | null | undefined,
+  brewTime: number | null,
+  fuelCharges: number | null
+): string {
+  const bottleText = BREWING_BOTTLE_SLOTS.map(
+    (slot) => `w${slot}=${formatBrewingItem(bottles[slot])}`
+  ).join(", ");
+  const parts = [
+    `bottles: ${bottleText}`,
+    `ingredient: ${formatBrewingItem(ingredient)}`,
+    `fuelSlot: ${formatBrewingItem(fuelSlot)}`,
+  ];
+  if (fuelCharges !== null) parts.push(`fuel: ${fuelCharges}/20`);
+  if (brewTime !== null) parts.push(`brewTime: ${brewTime}/400`);
+  return parts.join("; ");
+}
+
+function maxStackForBrewingItem(bot: MinecraftActionBotView, itemName: string): number {
+  if (NON_STACKABLE_BREWING_ITEMS.has(itemName)) return 1;
+  const registry = isRecord(bot.registry) ? bot.registry : null;
+  const itemsByName = registry !== null && isRecord(registry.itemsByName) ? registry.itemsByName : null;
+  const entry = itemsByName !== null && isRecord(itemsByName[itemName]) ? itemsByName[itemName] : null;
+  const stackSize = entry === null ? null : finiteNumber(entry.stackSize);
+  return stackSize !== null && Number.isInteger(stackSize) && stackSize >= 1 ? stackSize : 64;
+}
+
+function brewingSlotFingerprint(item: MinecraftObservedItem | null | undefined): string {
+  if (item === undefined) return "undefined";
+  if (item === null) return "null";
+  return `${item.name}|${item.potion ?? ""}|${item.nbtHash ?? ""}|${item.count}`;
+}
+
+function isBottleSlotIndex(slot: number | undefined): slot is 0 | 1 | 2 {
+  return slot === 0 || slot === 1 || slot === 2;
+}
+
+export function defaultBrewingActionTimeoutMs(request: MinecraftBrewingActionRequest): number {
+  const budget = request.steps.reduce((sum, step) => {
+    if (step.kind !== "wait_brew") return sum;
+    return sum + (step.timeoutMs ?? DEFAULT_BREWING_WAIT_MS);
+  }, 5_000);
+  return Math.min(MAX_BREWING_ACTION_TIMEOUT_MS, Math.max(DEFAULT_BREWING_WAIT_MS, budget));
+}
+
+export async function executeBrewing(
+  execution: MinecraftActionExecution,
+  request: MinecraftBrewingActionRequest,
+  context: MinecraftWindowContext,
+  recordFact?: MinecraftContainerFactSink
+): Promise<MinecraftActionOutcome> {
+  const expectedBlock = request.expectedBlock ?? "brewing_stand";
+  if (expectedBlock !== "brewing_stand") {
+    reject("invalid_input", "expectedBlock must be brewing_stand");
+  }
+  if (request.steps.length === 0) {
+    reject("invalid_input", "at least one brewing step is required");
+  }
+  for (const step of request.steps) {
+    if (step.kind === "wait_brew") {
+      if (
+        step.timeoutMs !== undefined &&
+        (!Number.isInteger(step.timeoutMs) ||
+          step.timeoutMs < 1 ||
+          step.timeoutMs > MAX_BREWING_WAIT_MS)
+      ) {
+        reject("invalid_input", `wait_brew timeoutMs must be between 1 and ${MAX_BREWING_WAIT_MS}`);
+      }
+      if (step.slot !== undefined && !isBottleSlotIndex(step.slot)) {
+        reject("invalid_input", "wait_brew slot must be 0, 1, or 2");
+      }
+    } else if (step.kind === "put_bottle" || step.kind === "take_bottle") {
+      if (step.slot !== undefined && !isBottleSlotIndex(step.slot)) {
+        reject("invalid_input", `${step.kind} slot must be 0, 1, or 2`);
+      }
+    } else if (step.kind === "put_fuel" || step.kind === "put_ingredient") {
+      if (!Number.isInteger(step.count) || step.count < 1 || step.count > 64) {
+        reject("invalid_input", `${step.kind} count must be an integer between 1 and 64`);
+      }
+    } else if (step.kind === "take_ingredient" || step.kind === "take_fuel") {
+      if (
+        step.count !== undefined &&
+        (!Number.isInteger(step.count) || step.count < 1 || step.count > 64)
+      ) {
+        reject("invalid_input", `${step.kind} count must be an integer between 1 and 64`);
+      }
+    }
+  }
+
+  const bot = execution.bot;
+  const tracker = attachBrewingStandTracker(bot);
+  let opened: Awaited<ReturnType<typeof openContainer>>;
+  try {
+    opened = await openContainer(
+      execution,
+      context,
+      { position: request.position, expectedBlock },
+      (type) => BREWING_WINDOW_TYPES.has(type)
+    );
+  } catch (error) {
+    tracker.dispose();
+    throw error;
+  }
+
+  const transaction = opened.transaction;
+  try {
+    const initial = transaction.observe();
+    tracker.bindWindow(transaction.window, initial.windowId);
+    if (initial.inventoryStart < 5) {
+      if (request.closeContainer !== false && transaction.cursor() === null) {
+        await closeIfActive(execution, transaction.window).catch(() => false);
+      }
+      reject("unexpected_window", "the opened window does not look like a brewing_stand");
+    }
+    recordBoundContainerFact(recordFact, opened.binding, initial, context);
+
+    const bottleRefs: readonly MinecraftWindowSlotRef[] = BREWING_BOTTLE_SLOTS.map((slot) => ({
+      namespace: "window",
+      slot,
+    }));
+    const ingredientRef: MinecraftWindowSlotRef = {
+      namespace: "window",
+      slot: BREWING_INGREDIENT_SLOT,
+    };
+    const fuelRef: MinecraftWindowSlotRef = {
+      namespace: "window",
+      slot: BREWING_FUEL_SLOT,
+    };
+
+    execution.markStarted();
+    const before = transaction.observe();
+    const diagnostics: string[] = [];
+    let interrupted = false;
+    let failedStep: string | null = null;
+    let failedMessage: string | null = null;
+    const stopAtStep = (code: string, message: string): void => {
+      failedStep = code;
+      failedMessage = message;
+      diagnostics.push(message);
+    };
+    let loadedInCall = false;
+
+    const resolvePlayerSource = (
+      explicit: MinecraftWindowSlotRef | undefined,
+      constraint: MinecraftItemConstraint,
+      minCount: number
+    ): number | null => {
+      if (explicit !== undefined) {
+        const resolved = transaction.resolve(explicit);
+        if (resolved === null) {
+          stopAtStep("source_slot_unavailable", "the brewing source slot is not addressable");
+        }
+        return resolved;
+      }
+      const snap = transaction.observe();
+      let bestIndex: number | null = null;
+      let fallbackIndex: number | null = null;
+      for (const entry of snap.playerSlots) {
+        if (entry.slot < 9 || entry.slot > 44 || entry.item === null) continue;
+        if (!itemMatchesConstraint(entry.item, constraint)) continue;
+        const idx = transaction.resolve({ namespace: "player", slot: entry.slot });
+        if (idx === null) continue;
+        if (entry.item.count >= minCount) {
+          bestIndex = idx;
+          break;
+        }
+        if (fallbackIndex === null) fallbackIndex = idx;
+      }
+      const selected = bestIndex ?? fallbackIndex;
+      if (selected === null) {
+        stopAtStep(
+          "source_slot_empty",
+          `no player inventory slot (9..44) holds ${formatBrewingConstraint(constraint)}`
+        );
+      }
+      return selected;
+    };
+
+    const resolvePlayerDestination = (
+      explicit: MinecraftWindowSlotRef | undefined,
+      held: MinecraftObservedItem,
+      takeCount: number,
+      slotLabel: string
+    ): number | null => {
+      const maxStack = maxStackForBrewingItem(bot, held.name);
+      let destinationIndex: number | null;
+      if (explicit !== undefined) {
+        destinationIndex = transaction.resolve(explicit);
+        if (destinationIndex === null) {
+          stopAtStep("slot_unavailable", `the ${slotLabel} destination slot is not addressable`);
+          return null;
+        }
+      } else {
+        const snap = transaction.observe();
+        let chosen: number | null = null;
+        for (const entry of snap.playerSlots) {
+          if (entry.slot < 9 || entry.slot > 44) continue;
+          const idx = transaction.resolve({ namespace: "player", slot: entry.slot });
+          if (idx === null) continue;
+          if (
+            entry.item !== null &&
+            sameItemState(entry.item, held) &&
+            entry.item.count + takeCount <= maxStack
+          ) {
+            chosen = idx;
+            break;
+          }
+          if (entry.item === null && chosen === null) {
+            chosen = idx;
+          }
+        }
+        destinationIndex = chosen;
+        if (destinationIndex === null) {
+          stopAtStep(
+            "destination_capacity",
+            maxStack === 1
+              ? `no empty player slot (9..44) can hold non-stackable ${formatBrewingItem(held)}`
+              : `no empty or stackable player slot (9..44) can hold the brewing_stand ${slotLabel}`
+          );
+          return null;
+        }
+      }
+      const destination = transaction.itemAt(destinationIndex);
+      if (destination !== undefined && destination !== null && !sameItemState(destination, held)) {
+        stopAtStep(
+          "destination_mismatch",
+          `the brewing_stand ${slotLabel} destination holds ${formatBrewingItem(destination)}`
+        );
+        return null;
+      }
+      if (
+        destination !== undefined &&
+        destination !== null &&
+        destination.count + takeCount > maxStack
+      ) {
+        stopAtStep(
+          "destination_capacity",
+          maxStack === 1
+            ? `the brewing_stand ${slotLabel} destination already holds non-stackable ${formatBrewingItem(destination)}`
+            : `the brewing_stand ${slotLabel} destination is full`
+        );
+        return null;
+      }
+      return destinationIndex;
+    };
+
+    try {
+      for (const step of request.steps) {
+        if (step.kind === "inspect") {
+          if (!tracker.hasTelemetry() && tracker.isListening()) {
+            await waitForState(
+              execution,
+              () => tracker.hasTelemetry(),
+              BREW_INSPECT_TELEMETRY_SETTLE_MS
+            );
+            if (execution.signal.aborted) {
+              interrupted = true;
+              break;
+            }
+          }
+          continue;
+        }
+
+        if (step.kind === "put_fuel" || step.kind === "put_ingredient") {
+          const isFuel = step.kind === "put_fuel";
+          const slotIndex = isFuel ? BREWING_FUEL_SLOT : BREWING_INGREDIENT_SLOT;
+          const slotLabel = isFuel ? "fuel" : "ingredient";
+          if (isFuel && step.item.name !== "blaze_powder") {
+            stopAtStep(
+              "invalid_fuel_item",
+              `brewing_stand fuel slot (window:${BREWING_FUEL_SLOT}) only accepts blaze_powder, got ${step.item.name}`
+            );
+            break;
+          }
+          const stackConstraint =
+            step.item.count !== undefined && step.item.count === step.count
+              ? { ...step.item, count: undefined }
+              : step.item;
+          const sourceIndex = resolvePlayerSource(step.source, stackConstraint, step.count);
+          if (sourceIndex === null) break;
+          const item = transaction.itemAt(sourceIndex);
+          if (item === undefined || item === null) {
+            stopAtStep("source_slot_empty", `the brewing ${slotLabel} source is empty`);
+            break;
+          }
+          if (!itemMatchesConstraint(item, stackConstraint)) {
+            const omitHint =
+              step.source === undefined
+                ? ""
+                : " (omit source to select any matching player slot)";
+            stopAtStep(
+              "source_item_mismatch",
+              `the brewing source slot holds ${formatBrewingItem(item)}, expected ${formatBrewingConstraint(stackConstraint)}${omitHint}`
+            );
+            break;
+          }
+          if (isFuel && item.name !== "blaze_powder") {
+            stopAtStep(
+              "invalid_fuel_item",
+              `brewing_stand fuel slot (window:${BREWING_FUEL_SLOT}) only accepts blaze_powder, got ${item.name}`
+            );
+            break;
+          }
+          if (step.count > item.count) {
+            stopAtStep(
+              "insufficient_item",
+              `the brewing source holds ${item.count}x ${item.name}, fewer than requested ${step.count}`
+            );
+            break;
+          }
+          const destinationIndex = transaction.resolve({ namespace: "window", slot: slotIndex });
+          const destination =
+            destinationIndex === null ? undefined : transaction.itemAt(destinationIndex);
+          if (destinationIndex === null || destination === undefined) {
+            stopAtStep(
+              "brewing_slot_unreadable",
+              `the brewing_stand ${slotLabel} slot (window:${slotIndex}) cannot be read`
+            );
+            break;
+          }
+          const maxStack = maxStackForBrewingItem(bot, item.name);
+          if (destination !== null) {
+            if (!sameItemState(destination, item)) {
+              const takeKind = isFuel ? "take_fuel" : "take_ingredient";
+              stopAtStep(
+                "brewing_slot_occupied",
+                `the brewing_stand ${slotLabel} slot (window:${slotIndex}) already holds ${formatBrewingItem(destination)}; clear it first with { kind: "${takeKind}" }`
+              );
+              break;
+            }
+            if (destination.count + step.count > maxStack) {
+              stopAtStep(
+                "brewing_slot_full",
+                `the brewing_stand ${slotLabel} slot (window:${slotIndex}) cannot fit the requested count`
+              );
+              break;
+            }
+          }
+          const sourceCountBefore = item.count;
+          const destBeforeCount = destination?.count ?? 0;
+          const fuelBefore = isFuel ? tracker.fuel() : null;
+          const moved = await moveExact(
+            transaction,
+            execution,
+            sourceIndex,
+            destinationIndex,
+            step.count,
+            item,
+            sourceIndex
+          );
+          if (moved.interrupted) {
+            interrupted = true;
+            break;
+          }
+          let confirmed = moved.verified && moved.moved === step.count && transaction.cursor() === null;
+          if (!confirmed && isFuel && transaction.cursor() === null) {
+            // When internal blaze fuel is 0, the server can immediately consume 1 blaze_powder
+            // from window:4 and bump craft_progress_bar property 1 from 0 to 20.
+            const sourceAfter = transaction.itemAt(sourceIndex);
+            const destAfter = transaction.itemAt(destinationIndex);
+            const sourceDecreased =
+              sourceCountBefore === step.count
+                ? sourceAfter === null
+                : sourceAfter !== null &&
+                  sourceAfter !== undefined &&
+                  sameItemState(sourceAfter, item) &&
+                  sourceAfter.count === sourceCountBefore - step.count;
+            const destCountAfter = destAfter === null ? 0 : (destAfter?.count ?? -1);
+            const destMatchesAbsorbedOne =
+              destCountAfter === destBeforeCount + step.count - 1 &&
+              (destAfter === null || (destAfter !== undefined && sameItemState(destAfter, item)));
+            if (sourceDecreased && destMatchesAbsorbedOne) {
+              const fuelIncreased = await waitForState(
+                execution,
+                () => {
+                  const fuelNow = tracker.fuel();
+                  return fuelNow !== null && (fuelBefore === null ? fuelNow > 0 : fuelNow > fuelBefore);
+                },
+                BREW_FUEL_ABSORB_SETTLE_MS
+              );
+              if (execution.signal.aborted) {
+                interrupted = true;
+                break;
+              }
+              if (fuelIncreased) {
+                confirmed = true;
+                diagnostics.push(
+                  `1x blaze_powder was immediately absorbed into the brewing_stand fuel bar (fuel=${tracker.fuel()}/20)`
+                );
+              }
+            }
+          }
+          if (!confirmed) {
+            const cursorResidue = transaction.cursor();
+            const residueNote =
+              cursorResidue === undefined
+                ? "cursor unreadable"
+                : cursorResidue === null
+                  ? `${slotLabel} transfer did not match requested count`
+                  : `cursor still holds ${describeCursor(cursorResidue)}`;
+            stopAtStep(
+              "brewing_transfer_unconfirmed",
+              `brewing_stand ${step.kind} was not confirmed (${residueNote})`
+            );
+            break;
+          }
+          loadedInCall = true;
+        } else if (step.kind === "put_bottle") {
+          if (!BREWING_BOTTLE_ITEMS.has(step.item.name)) {
+            stopAtStep(
+              "invalid_bottle_item",
+              `brewing_stand bottle slots (window:0..2) only accept potion, splash_potion, lingering_potion, or glass_bottle, got ${step.item.name}`
+            );
+            break;
+          }
+          const stackConstraint =
+            step.item.count === 1 ? { ...step.item, count: undefined } : step.item;
+          let targetSlot: 0 | 1 | 2 | null = null;
+          if (step.slot !== undefined) {
+            const existing = transaction.itemAt(step.slot);
+            if (existing === undefined) {
+              stopAtStep(
+                "brewing_slot_unreadable",
+                `the brewing_stand bottle slot (window:${step.slot}) cannot be read`
+              );
+              break;
+            }
+            if (existing !== null) {
+              stopAtStep(
+                "brewing_slot_occupied",
+                `the brewing_stand bottle slot (window:${step.slot}) already holds ${formatBrewingItem(existing)}; clear it first with { kind: "take_bottle", slot: ${step.slot} }`
+              );
+              break;
+            }
+            targetSlot = step.slot;
+          } else {
+            let anyReadable = false;
+            for (const candidate of BREWING_BOTTLE_SLOTS) {
+              const existing = transaction.itemAt(candidate);
+              if (existing !== undefined) anyReadable = true;
+              if (existing === null) {
+                targetSlot = candidate;
+                break;
+              }
+            }
+            if (targetSlot === null) {
+              stopAtStep(
+                anyReadable ? "brewing_bottles_full" : "brewing_slot_unreadable",
+                anyReadable
+                  ? 'all brewing_stand bottle slots (window:0..2) are occupied; take a bottle first with { kind: "take_bottle" }'
+                  : "brewing_stand bottle slots (window:0..2) cannot be read"
+              );
+              break;
+            }
+          }
+          const sourceIndex = resolvePlayerSource(step.source, stackConstraint, 1);
+          if (sourceIndex === null) break;
+          const item = transaction.itemAt(sourceIndex);
+          if (item === undefined || item === null) {
+            stopAtStep("source_slot_empty", "the brewing bottle source is empty");
+            break;
+          }
+          if (!itemMatchesConstraint(item, stackConstraint)) {
+            const omitHint =
+              step.source === undefined
+                ? ""
+                : " (omit source to select any matching player slot)";
+            stopAtStep(
+              "source_item_mismatch",
+              `the brewing source slot holds ${formatBrewingItem(item)}, expected ${formatBrewingConstraint(stackConstraint)}${omitHint}`
+            );
+            break;
+          }
+          if (!BREWING_BOTTLE_ITEMS.has(item.name)) {
+            stopAtStep(
+              "invalid_bottle_item",
+              `brewing_stand bottle slots (window:0..2) only accept potion, splash_potion, lingering_potion, or glass_bottle, got ${item.name}`
+            );
+            break;
+          }
+          const destinationIndex = transaction.resolve({ namespace: "window", slot: targetSlot });
+          if (destinationIndex === null) {
+            stopAtStep(
+              "brewing_slot_unreadable",
+              `the brewing_stand bottle slot (window:${targetSlot}) is not addressable`
+            );
+            break;
+          }
+          const moved = await moveExact(
+            transaction,
+            execution,
+            sourceIndex,
+            destinationIndex,
+            1,
+            item,
+            sourceIndex
+          );
+          if (moved.interrupted) {
+            interrupted = true;
+            break;
+          }
+          const cursorResidue = transaction.cursor();
+          if (!moved.verified || moved.moved !== 1 || cursorResidue !== null) {
+            const residueNote =
+              cursorResidue === undefined
+                ? "cursor unreadable"
+                : cursorResidue === null
+                  ? "bottle transfer did not confirm"
+                  : `cursor still holds ${describeCursor(cursorResidue)}`;
+            stopAtStep(
+              "brewing_transfer_unconfirmed",
+              `brewing_stand put_bottle into window:${targetSlot} was not confirmed (${residueNote})`
+            );
+            break;
+          }
+          loadedInCall = true;
+        } else if (step.kind === "wait_brew") {
+          const waitTimeout = step.timeoutMs ?? DEFAULT_BREWING_WAIT_MS;
+          const targetSlots: readonly (0 | 1 | 2)[] =
+            step.slot !== undefined ? [step.slot] : BREWING_BOTTLE_SLOTS;
+          const beforeFingerprints = new Map<0 | 1 | 2, string>(
+            targetSlots.map((slot) => [slot, brewingSlotFingerprint(transaction.itemAt(slot))])
+          );
+          const initialOccupiedTargets = targetSlots.filter((slot) => {
+            const existing = transaction.itemAt(slot);
+            return existing !== null && existing !== undefined;
+          });
+          const ingredientBefore = transaction.itemAt(BREWING_INGREDIENT_SLOT);
+          const initialBrewTime = tracker.brewTime();
+          const alreadyMatchedBeforeWait =
+            !loadedInCall &&
+            step.item !== undefined &&
+            (initialBrewTime === null || initialBrewTime === 0) &&
+            targetSlots.some((slot) =>
+              itemMatchesConstraint(transaction.itemAt(slot) ?? null, step.item!)
+            );
+          if (alreadyMatchedBeforeWait) {
+            continue;
+          }
+
+          const waitStartedAt = execution.now();
+          let lastActiveAt = waitStartedAt;
+          let sawActiveBrew = initialBrewTime !== null && initialBrewTime > 0;
+          let lastObservedBrewTime = initialBrewTime;
+          let firstChangeAt: number | null = null;
+          let ingredientDoneAt: number | null = null;
+
+          const ready = await waitForState(
+            execution,
+            () => {
+              const now = execution.now();
+              const currentBottles = BREWING_BOTTLE_SLOTS.map((slot) => transaction.itemAt(slot));
+              const currentIngredient = transaction.itemAt(BREWING_INGREDIENT_SLOT);
+              const currentFuelSlot = transaction.itemAt(BREWING_FUEL_SLOT);
+              const brewTime = tracker.brewTime();
+              const fuel = tracker.fuel();
+              if (brewTime !== null && brewTime > 0) sawActiveBrew = true;
+
+              const anyTargetChanged = targetSlots.some(
+                (slot) =>
+                  brewingSlotFingerprint(currentBottles[slot]) !== beforeFingerprints.get(slot)
+              );
+              const allOccupiedTargetsChanged =
+                initialOccupiedTargets.length > 0 &&
+                initialOccupiedTargets.every(
+                  (slot) =>
+                    brewingSlotFingerprint(currentBottles[slot]) !== beforeFingerprints.get(slot)
+                );
+              const ingredientConsumed =
+                ingredientBefore !== null &&
+                ingredientBefore !== undefined &&
+                (currentIngredient === null ||
+                  (currentIngredient !== undefined &&
+                    (currentIngredient.name !== ingredientBefore.name ||
+                      currentIngredient.count < ingredientBefore.count)));
+              const matchingTarget =
+                step.item === undefined
+                  ? targetSlots.some(
+                      (slot) => currentBottles[slot] !== null && currentBottles[slot] !== undefined
+                    )
+                  : targetSlots.some((slot) =>
+                      itemMatchesConstraint(currentBottles[slot] ?? null, step.item!)
+                    );
+
+              if (anyTargetChanged) {
+                firstChangeAt ??= now;
+                const settled =
+                  allOccupiedTargetsChanged || now - firstChangeAt >= BREW_MULTI_BOTTLE_SETTLE_MS;
+                if (settled) {
+                  if (step.item !== undefined && !matchingTarget) {
+                    const stateText = formatBrewingState(
+                      currentBottles,
+                      currentIngredient,
+                      currentFuelSlot,
+                      brewTime,
+                      fuel
+                    );
+                    stopAtStep(
+                      "brewing_result_mismatch",
+                      `brewing finished, but bottle slots do not match expected ${formatBrewingConstraint(step.item)} (${stateText})`
+                    );
+                    return true;
+                  }
+                  return true;
+                }
+              } else if (sawActiveBrew && brewTime === 0 && ingredientConsumed) {
+                ingredientDoneAt ??= now;
+                if (now - ingredientDoneAt >= BREW_MULTI_BOTTLE_SETTLE_MS) {
+                  if (step.item !== undefined && !matchingTarget) {
+                    const stateText = formatBrewingState(
+                      currentBottles,
+                      currentIngredient,
+                      currentFuelSlot,
+                      brewTime,
+                      fuel
+                    );
+                    stopAtStep(
+                      "brewing_result_mismatch",
+                      `brewing finished, but bottle slots do not match expected ${formatBrewingConstraint(step.item)} (${stateText})`
+                    );
+                    return true;
+                  }
+                  return true;
+                }
+              }
+
+              const brewTimeChanged =
+                lastObservedBrewTime !== null &&
+                brewTime !== null &&
+                brewTime !== lastObservedBrewTime;
+              lastObservedBrewTime = brewTime;
+              const activelyBrewing =
+                (brewTime !== null && brewTime > 0) ||
+                anyTargetChanged ||
+                ingredientConsumed ||
+                brewTimeChanged;
+              if (activelyBrewing) {
+                lastActiveAt = now;
+                return false;
+              }
+
+              const slotsAllReadable =
+                targetSlots.every((slot) => currentBottles[slot] !== undefined) &&
+                currentIngredient !== undefined &&
+                currentFuelSlot !== undefined;
+              if (
+                slotsAllReadable &&
+                transaction.isActive() &&
+                waitTimeout > BREW_STALL_DETECT_MS &&
+                now - lastActiveAt >= BREW_STALL_DETECT_MS
+              ) {
+                const stalledMs = now - lastActiveAt;
+                const stateText = formatBrewingState(
+                  currentBottles,
+                  currentIngredient,
+                  currentFuelSlot,
+                  brewTime,
+                  fuel
+                );
+                if (targetSlots.every((slot) => currentBottles[slot] === null)) {
+                  stopAtStep(
+                    "brewing_bottles_empty",
+                    `brewing_stand bottle slots are empty — nothing to brew after ${stalledMs}ms (${stateText})`
+                  );
+                  return true;
+                }
+                if (currentIngredient === null) {
+                  stopAtStep(
+                    "brewing_ingredient_empty",
+                    `brewing_stand ingredient slot (window:${BREWING_INGREDIENT_SLOT}) is empty after ${stalledMs}ms (${stateText}); add an ingredient with { kind: "put_ingredient" }`
+                  );
+                  return true;
+                }
+                if (
+                  tracker.hasTelemetry() &&
+                  currentFuelSlot === null &&
+                  (fuel === null || fuel <= 0)
+                ) {
+                  stopAtStep(
+                    "brewing_no_fuel",
+                    `brewing_stand has no blaze fuel (fuel=${fuel ?? 0}/20, window:${BREWING_FUEL_SLOT} empty) after ${stalledMs}ms (${stateText}); add blaze_powder with { kind: "put_fuel" }`
+                  );
+                  return true;
+                }
+                if (tracker.hasTelemetry()) {
+                  stopAtStep(
+                    "brewing_not_progressing",
+                    `brewing_stand made no brewing progress for ${stalledMs}ms (${stateText}); the ingredient/bottle combination may not be a valid Minecraft brewing recipe`
+                  );
+                  return true;
+                }
+              }
+              return false;
+            },
+            waitTimeout
+          );
+          if (failedStep !== null) break;
+          if (execution.signal.aborted) {
+            interrupted = true;
+            break;
+          }
+          if (!ready) {
+            const currentBottles = BREWING_BOTTLE_SLOTS.map((slot) => transaction.itemAt(slot));
+            const stateText = formatBrewingState(
+              currentBottles,
+              transaction.itemAt(BREWING_INGREDIENT_SLOT),
+              transaction.itemAt(BREWING_FUEL_SLOT),
+              tracker.brewTime(),
+              tracker.fuel()
+            );
+            stopAtStep(
+              "brewing_timeout",
+              `timed out waiting for brewing_stand after ${waitTimeout}ms (${stateText}); one Minecraft brew cycle takes 20s (400 ticks)`
+            );
+            break;
+          }
+        } else if (step.kind === "take_bottle") {
+          const stackConstraint =
+            step.item !== undefined && step.item.count === 1
+              ? { ...step.item, count: undefined }
+              : step.item;
+          let selectedSlot: 0 | 1 | 2 | null = null;
+          if (step.slot !== undefined) {
+            const held = transaction.itemAt(step.slot);
+            if (held === undefined || held === null) {
+              stopAtStep(
+                "brewing_bottle_empty",
+                `brewing_stand bottle slot (window:${step.slot}) is empty`
+              );
+              break;
+            }
+            if (stackConstraint !== undefined && !itemMatchesConstraint(held, stackConstraint)) {
+              stopAtStep(
+                "brewing_bottle_mismatch",
+                `brewing_stand bottle slot (window:${step.slot}) holds ${formatBrewingItem(held)}, expected ${formatBrewingConstraint(stackConstraint)}`
+              );
+              break;
+            }
+            selectedSlot = step.slot;
+          } else {
+            let anyOccupied = false;
+            for (const candidate of BREWING_BOTTLE_SLOTS) {
+              const held = transaction.itemAt(candidate);
+              if (held === undefined || held === null) continue;
+              anyOccupied = true;
+              if (stackConstraint === undefined || itemMatchesConstraint(held, stackConstraint)) {
+                selectedSlot = candidate;
+                break;
+              }
+            }
+            if (selectedSlot === null) {
+              if (!anyOccupied) {
+                stopAtStep(
+                  "brewing_bottle_empty",
+                  "brewing_stand bottle slots (window:0..2) are empty"
+                );
+              } else {
+                const observedText = BREWING_BOTTLE_SLOTS.map(
+                  (slot) => `w${slot}=${formatBrewingItem(transaction.itemAt(slot))}`
+                ).join(", ");
+                stopAtStep(
+                  "brewing_bottle_mismatch",
+                  `no brewing_stand bottle slot matches ${formatBrewingConstraint(stackConstraint!)} (${observedText})`
+                );
+              }
+              break;
+            }
+          }
+          const sourceIndex = transaction.resolve({ namespace: "window", slot: selectedSlot });
+          if (sourceIndex === null) {
+            stopAtStep(
+              "slot_unavailable",
+              `the brewing_stand bottle slot (window:${selectedSlot}) is not addressable`
+            );
+            break;
+          }
+          const held = transaction.itemAt(sourceIndex);
+          if (held === undefined || held === null) {
+            stopAtStep(
+              "brewing_bottle_empty",
+              `brewing_stand bottle slot (window:${selectedSlot}) is empty`
+            );
+            break;
+          }
+          const takeCount = held.count;
+          const destinationIndex = resolvePlayerDestination(
+            step.destination,
+            held,
+            takeCount,
+            "bottle"
+          );
+          if (destinationIndex === null) break;
+          const moved = await moveExact(
+            transaction,
+            execution,
+            sourceIndex,
+            destinationIndex,
+            takeCount,
+            held,
+            sourceIndex
+          );
+          if (moved.interrupted) {
+            interrupted = true;
+            break;
+          }
+          const cursorResidue = transaction.cursor();
+          if (!moved.verified || moved.moved !== takeCount || cursorResidue !== null) {
+            const residueNote =
+              cursorResidue === undefined
+                ? "cursor unreadable"
+                : cursorResidue === null
+                  ? "bottle withdrawal did not confirm"
+                  : `cursor still holds ${describeCursor(cursorResidue)}`;
+            stopAtStep(
+              "brewing_transfer_unconfirmed",
+              `brewing_stand take_bottle from window:${selectedSlot} was not confirmed (${residueNote})`
+            );
+            break;
+          }
+        } else if (step.kind === "take_ingredient" || step.kind === "take_fuel") {
+          const isFuel = step.kind === "take_fuel";
+          const slotIndex = isFuel ? BREWING_FUEL_SLOT : BREWING_INGREDIENT_SLOT;
+          const slotLabel = isFuel ? "fuel" : "ingredient";
+          const emptyCode = isFuel ? "brewing_fuel_empty" : "brewing_ingredient_empty";
+          const mismatchCode = isFuel ? "brewing_fuel_mismatch" : "brewing_ingredient_mismatch";
+          const sourceIndex = transaction.resolve({ namespace: "window", slot: slotIndex });
+          if (sourceIndex === null) {
+            stopAtStep(
+              "slot_unavailable",
+              `the brewing_stand ${slotLabel} slot (window:${slotIndex}) is not addressable`
+            );
+            break;
+          }
+          const held = transaction.itemAt(sourceIndex);
+          if (held === undefined || held === null) {
+            stopAtStep(emptyCode, `the brewing_stand ${slotLabel} slot (window:${slotIndex}) is empty`);
+            break;
+          }
+          const stackConstraint =
+            step.item !== undefined &&
+            step.item.count !== undefined &&
+            step.count !== undefined &&
+            step.item.count === step.count
+              ? { ...step.item, count: undefined }
+              : step.item;
+          if (stackConstraint !== undefined && !itemMatchesConstraint(held, stackConstraint)) {
+            stopAtStep(
+              mismatchCode,
+              `the brewing_stand ${slotLabel} slot holds ${formatBrewingItem(held)}, expected ${formatBrewingConstraint(stackConstraint)}`
+            );
+            break;
+          }
+          const takeCount = step.count ?? held.count;
+          if (takeCount > held.count) {
+            stopAtStep(
+              "insufficient_item",
+              `brewing_stand ${slotLabel} slot holds ${held.name} x${held.count}, fewer than requested ${takeCount} (omit count or pass count: ${held.count} to take the full stack)`
+            );
+            break;
+          }
+          const destinationIndex = resolvePlayerDestination(
+            step.destination,
+            held,
+            takeCount,
+            slotLabel
+          );
+          if (destinationIndex === null) break;
+          const moved = await moveExact(
+            transaction,
+            execution,
+            sourceIndex,
+            destinationIndex,
+            takeCount,
+            held,
+            sourceIndex
+          );
+          if (moved.interrupted) {
+            interrupted = true;
+            break;
+          }
+          const cursorResidue = transaction.cursor();
+          if (!moved.verified || moved.moved !== takeCount || cursorResidue !== null) {
+            const residueNote =
+              cursorResidue === undefined
+                ? "cursor unreadable"
+                : cursorResidue === null
+                  ? `${slotLabel} withdrawal did not confirm`
+                  : `cursor still holds ${describeCursor(cursorResidue)}`;
+            stopAtStep(
+              "brewing_transfer_unconfirmed",
+              `brewing_stand ${step.kind} was not confirmed (${residueNote})`
+            );
+            break;
+          }
+        }
+      }
+    } catch (error) {
+      if (error instanceof MinecraftActionInterruption) {
+        interrupted = true;
+      } else {
+        if (request.closeContainer !== false && transaction.cursor() === null) {
+          await closeIfActive(execution, transaction.window).catch(() => false);
+        } else if (bot.currentWindow !== transaction.window) {
+          emitWindowClose(transaction.window);
+        }
+        throw error;
+      }
+    }
+
+    const synced = interrupted ? false : await transaction.sync().catch(() => false);
+    const after = transaction.observe();
+    const bottlesAfter = BREWING_BOTTLE_SLOTS.map((slot) => transaction.itemAt(slot));
+    const ingredientAfter = transaction.itemAt(BREWING_INGREDIENT_SLOT);
+    const fuelAfter = transaction.itemAt(BREWING_FUEL_SLOT);
+    const brewTimeAfter = tracker.brewTime();
+    const fuelChargesAfter = tracker.fuel();
+    const standBefore = new Map<string, number>();
+    for (const slot of before.slots) {
+      if (slot.slot < 5 && slot.item !== null) {
+        standBefore.set(slot.item.name, (standBefore.get(slot.item.name) ?? 0) + slot.item.count);
+      }
+    }
+    const standAfter = new Map<string, number>();
+    for (const item of [...bottlesAfter, ingredientAfter, fuelAfter]) {
+      if (item !== null && item !== undefined) {
+        standAfter.set(item.name, (standAfter.get(item.name) ?? 0) + item.count);
+      }
+    }
+    const pBefore = playerTotals(before);
+    const pAfter = playerTotals(after);
+    const allItemNames = new Set([
+      ...pBefore.keys(),
+      ...pAfter.keys(),
+      ...standBefore.keys(),
+      ...standAfter.keys(),
+    ]);
+    const consumed: MinecraftActionResourceChange[] = [];
+    const produced: MinecraftActionResourceChange[] = [];
+    const movedItems: MinecraftActionResourceChange[] = [];
+    for (const name of [...allItemNames].sort()) {
+      const totalBefore = (pBefore.get(name) ?? 0) + (standBefore.get(name) ?? 0);
+      const totalAfter = (pAfter.get(name) ?? 0) + (standAfter.get(name) ?? 0);
+      if (totalAfter < totalBefore) {
+        consumed.push(Object.freeze(change(name, totalBefore, totalAfter)));
+      } else if (totalAfter > totalBefore) {
+        produced.push(Object.freeze(change(name, totalBefore, totalAfter)));
+      } else {
+        const playerBeforeCount = pBefore.get(name) ?? 0;
+        const playerAfterCount = pAfter.get(name) ?? 0;
+        if (playerAfterCount !== playerBeforeCount) {
+          movedItems.push(Object.freeze(change(name, playerBeforeCount, playerAfterCount)));
+        }
+      }
+    }
+    const windowEvidence = transaction.evidence(synced);
+    const cursorAfter = transaction.cursor();
+    if (request.closeContainer !== false && cursorAfter === null) {
+      await closeIfActive(execution, transaction.window);
+    } else if (bot.currentWindow !== transaction.window) {
+      emitWindowClose(transaction.window);
+    }
+    if (!interrupted && failedStep === null && cursorAfter !== null) {
+      stopAtStep(
+        cursorAfter === undefined ? "cursor_unreadable" : "cursor_occupied",
+        cursorAfter === undefined
+          ? "the window cursor state is unreadable after brewing_stand operation"
+          : cursorOccupiedMessage(bot, cursorAfter, "after the brewing_stand operation")
+      );
+    }
+    const slotsReadable =
+      bottlesAfter.every((item) => item !== undefined) &&
+      ingredientAfter !== undefined &&
+      fuelAfter !== undefined;
+    if (!interrupted && synced && slotsReadable) {
+      recordBoundContainerFact(recordFact, opened.binding, after, context);
+    }
+    const completed =
+      !interrupted && failedStep === null && slotsReadable && cursorAfter === null;
+    const stateKnown =
+      !interrupted && slotsReadable && failedStep !== "brewing_transfer_unconfirmed";
+    const stepNames = request.steps.map((step) => step.kind).join(", ");
+    const stateText = formatBrewingState(
+      bottlesAfter,
+      ingredientAfter,
+      fuelAfter,
+      brewTimeAfter,
+      fuelChargesAfter
+    );
+    const summaryText =
+      failedStep !== null
+        ? `brewing_stand stopped at ${failedStep}: ${failedMessage ?? failedStep} (steps: ${stepNames}; ${stateText})`
+        : `brewing_stand steps: ${stepNames} (${stateText})`;
+
+    return outcome({
+      status: interrupted ? "unknown" : completed ? "completed" : "partial",
+      sdkOutcome: interrupted ? "unknown" : "returned",
+      observedOutcome: completed ? "confirmed" : stateKnown ? "not_observed" : "unknown",
+      stopReason: interrupted ? (execution.abortCause() ?? "aborted") : failedStep,
+      expectedEffects: Object.freeze([
+        ...bottleRefs.map((ref) => expectedSlotEffect(ref, "brewing bottle slot")),
+        expectedSlotEffect(ingredientRef, "brewing ingredient slot"),
+        expectedSlotEffect(fuelRef, "brewing fuel slot"),
+      ]),
+      observedEffects: Object.freeze([
+        ...bottleRefs.map((ref, index) =>
+          observedSlotEffect(ref, bottlesAfter[index], execution.now())
+        ),
+        observedSlotEffect(ingredientRef, ingredientAfter, execution.now()),
+        observedSlotEffect(fuelRef, fuelAfter, execution.now()),
+        ...(brewTimeAfter !== null || fuelChargesAfter !== null
+          ? [
+              Object.freeze({
+                kind: "world.brewing_state",
+                target: `${request.position.x},${request.position.y},${request.position.z}`,
+                observed: Object.freeze({
+                  brewTime: brewTimeAfter,
+                  fuel: fuelChargesAfter,
+                }),
+                source: "readback" as const,
+                observedAt: execution.now(),
+              }),
+            ]
+          : []),
+      ]),
+      effectsKnown: stateKnown,
+      attribution: completed ? "exact_target_effect" : "unknown",
+      evidenceRefs: Object.freeze([`window:${before.sessionId}:brewing_stand`]),
+      window: windowEvidence,
+      effectAccounting: Object.freeze({
+        consumed: Object.freeze(consumed),
+        produced: Object.freeze(produced),
+        moved: Object.freeze(movedItems),
+        transformed: Object.freeze([]),
+        residual: Object.freeze(
+          cursorAfter === null ? [] : [change("cursor", null, cursorAfter?.count ?? null)]
+        ),
+      }),
+      diagnostics: Object.freeze([
+        ...diagnostics,
+        tracker.hasTelemetry()
+          ? `brewing_stand progress telemetry was observed (fuel=${fuelChargesAfter ?? "unknown"}/20, brewTime=${brewTimeAfter ?? "unknown"}/400)`
+          : "no craft_progress_bar telemetry was observed; brewing_stand slots were read directly",
+      ]),
+      summary: summaryText,
+    });
+  } finally {
+    tracker.dispose();
+  }
 }

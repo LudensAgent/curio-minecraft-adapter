@@ -38,8 +38,10 @@ import { describeError } from "./targets.ts";
 import type { MinecraftWindowContext } from "../inventory/window.ts";
 import type { MinecraftContainerFactSink } from "../inventory/operations.ts";
 import {
+  defaultBrewingActionTimeoutMs,
   defaultFurnaceActionTimeoutMs,
   executeAnvil,
+  executeBrewing,
   executeCraft,
   executeEnchant,
   executeFurnace,
@@ -71,6 +73,7 @@ import type {
   MinecraftActionStatus,
   MinecraftActionType,
   MinecraftAnvilActionRequest,
+  MinecraftBrewingActionRequest,
   MinecraftChatSendActionRequest,
   MinecraftClimbSegmentActionRequest,
   MinecraftControlKey,
@@ -169,7 +172,7 @@ const MAX_DIAGNOSTIC_TEXT = 512;
 
 const INVENTORY_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
   "equip", "window_click", "inventory_transfer", "inventory_toss", "inventory_merge", "inventory_repair",
-  "craft_recipe", "furnace_operate", "trade_offer", "anvil_operate", "enchant_operate",
+  "craft_recipe", "furnace_operate", "brewing_operate", "trade_offer", "anvil_operate", "enchant_operate",
 ]);
 
 const HAND_ACTIONS: ReadonlySet<MinecraftActionType> = new Set([
@@ -1273,6 +1276,23 @@ export function createMinecraftActionRuntime(
         ),
         (execution) =>
           executeFurnace(execution, request, windowContext(), recordFact)
+      ),
+    brewing: (request: MinecraftBrewingActionRequest) =>
+      run(
+        requestFor(
+          "brewing_operate",
+          { position: request.position },
+          {
+            position: request.position,
+            expectedBlock: request.expectedBlock,
+            steps: request.steps,
+          },
+          request.timeoutMs === undefined
+            ? { ...request, timeoutMs: defaultBrewingActionTimeoutMs(request) }
+            : request
+        ),
+        (execution) =>
+          executeBrewing(execution, request, windowContext(), recordFact)
       ),
     trade: (request: MinecraftTradeActionRequest) =>
       run(

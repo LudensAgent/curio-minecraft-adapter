@@ -101,12 +101,12 @@ const CONTEXT = {
 test("committed Base declarations parse and match the manifest summary", async () => {
   const { manifest, assets } = await readBaseAssets();
 
-  assert.equal(manifest.assets.contracts.length, 110);
-  assert.equal(manifest.assets.skills.base.length, 55);
+  assert.equal(manifest.assets.contracts.length, 112);
+  assert.equal(manifest.assets.skills.base.length, 56);
   assert.deepEqual(manifest.assets.skills.derived, []);
   assert.equal(
     new Set(assets.map((asset) => asset.declaration.definition.skillId)).size,
-    55
+    56
   );
   const upgradedTo101 = new Set([
     "anvil.operate",

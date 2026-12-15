@@ -1,0 +1,197 @@
+{
+  "ref": {
+    "id": "ludens.minecraft.java.contract.brewing.operate.input",
+    "version": "1"
+  },
+  "input": {
+    "type": "object",
+    "fields": {
+      "position": {
+        "type": "object",
+        "fields": {
+          "x": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "y": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          },
+          "z": {
+            "type": "number",
+            "integer": true,
+            "description": "integer block cell"
+          }
+        }
+      },
+      "expectedBlock": {
+        "type": "string",
+        "enum": [
+          "brewing_stand"
+        ]
+      },
+      "steps": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "fields": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "inspect",
+                "put_fuel",
+                "put_bottle",
+                "put_ingredient",
+                "wait_brew",
+                "take_bottle",
+                "take_ingredient",
+                "take_fuel"
+              ]
+            },
+            "slot": {
+              "type": "number",
+              "integer": true,
+              "minimum": 0,
+              "maximum": 2,
+              "description": "bottle slot index (0, 1, or 2) for put_bottle/wait_brew/take_bottle"
+            },
+            "source": {
+              "type": "object",
+              "fields": {
+                "namespace": {
+                  "type": "string",
+                  "enum": [
+                    "window",
+                    "player"
+                  ]
+                },
+                "slot": {
+                  "type": "number",
+                  "integer": true,
+                  "minimum": 0,
+                  "maximum": 200
+                }
+              }
+            },
+            "destination": {
+              "type": "object",
+              "fields": {
+                "namespace": {
+                  "type": "string",
+                  "enum": [
+                    "window",
+                    "player"
+                  ]
+                },
+                "slot": {
+                  "type": "number",
+                  "integer": true,
+                  "minimum": 0,
+                  "maximum": 200
+                }
+              }
+            },
+            "count": {
+              "type": "number",
+              "integer": true,
+              "minimum": 1,
+              "maximum": 64,
+              "description": "items to move (put_fuel/put_ingredient fall back to item.count; take_ingredient/take_fuel omit for full stack)"
+            },
+            "item": {
+              "type": "object",
+              "description": "item object, e.g. { name: \"potion\", potion: \"water\" } or { name: \"nether_wart\" }",
+              "fields": {
+                "name": {
+                  "type": "string",
+                  "description": "observed item name"
+                },
+                "count": {
+                  "type": "number",
+                  "integer": true,
+                  "minimum": 0,
+                  "maximum": 4096
+                },
+                "metadata": {
+                  "type": "number",
+                  "integer": true,
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                "nbtHash": {
+                  "type": "string"
+                },
+                "durabilityUsed": {
+                  "type": "number",
+                  "integer": true,
+                  "minimum": 0,
+                  "maximum": 100000
+                },
+                "customName": {
+                  "type": "string"
+                },
+                "potion": {
+                  "type": "string",
+                  "description": "normalized potion effect id, e.g. water, awkward, fire_resistance, long_fire_resistance"
+                },
+                "enchants": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 32,
+                  "description": "bounded enchantment ids"
+                }
+              },
+              "optional": [
+                "count",
+                "metadata",
+                "nbtHash",
+                "durabilityUsed",
+                "customName",
+                "potion",
+                "enchants"
+              ]
+            },
+            "timeoutMs": {
+              "type": "number",
+              "integer": true,
+              "minimum": 1000,
+              "maximum": 60000,
+              "unit": "ms"
+            }
+          },
+          "optional": [
+            "slot",
+            "source",
+            "destination",
+            "count",
+            "item",
+            "timeoutMs"
+          ]
+        },
+        "maxItems": 32
+      },
+      "closeContainer": {
+        "type": "boolean"
+      },
+      "timeoutMs": {
+        "type": "number",
+        "integer": true,
+        "minimum": 1,
+        "maximum": 120000,
+        "unit": "ms"
+      }
+    },
+    "optional": [
+      "expectedBlock",
+      "closeContainer",
+      "timeoutMs"
+    ]
+  },
+  "output": {
+    "type": "null"
+  }
+}

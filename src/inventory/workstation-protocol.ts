@@ -1,7 +1,7 @@
 /**
- * Java 1.20.1 protocol helpers for transient workstations (enchanting table
- * and anvil): typed packet builders, canonical enchantment decoding, and fresh
- * `craft_progress_bar` property trackers.
+ * Java 1.20.1 protocol helpers for workstations (enchanting table, anvil,
+ * and brewing stand): typed packet builders, canonical enchantment decoding,
+ * and fresh `craft_progress_bar` property trackers.
  */
 
 import { createRequire } from "node:module";
@@ -392,6 +392,160 @@ export function attachAnvilCostTracker(
     },
 
     dispose(): void {
+      subscription.dispose();
+    },
+  };
+}
+
+export interface BrewingStandPropertyTracker {
+  /**
+   * Binds the opened brewing stand window and id, adopting any initial
+   * `craft_progress_bar` packets buffered during `openBlock`.
+   */
+  bindWindow(window: unknown, windowId: number): void;
+  /** Remaining brew ticks (0 = idle/done, 1..400 = actively brewing), or null if unreported. */
+  brewTime(): number | null;
+  /** Remaining internal blaze fuel charges (0..20), or null if unreported. */
+  fuel(): number | null;
+  /** True when live `craft_progress_bar` packets or window properties have been observed. */
+  hasTelemetry(): boolean;
+  /** True when the transport exposes a live `craft_progress_bar` listener channel. */
+  isListening(): boolean;
+  /** Count of `craft_progress_bar` packets observed for the bound window. */
+  packetCount(): number;
+  dispose(): void;
+}
+
+interface BufferedBrewingState {
+  brewTime: number | null;
+  brewTimeSeen: boolean;
+  fuel: number | null;
+  fuelSeen: boolean;
+  packets: number;
+}
+
+/**
+ * Tracks Java 1.20.1 `craft_progress_bar` properties for a brewing stand window:
+ * - property `0`: remaining brew ticks (`0..400`, counting down to `0`)
+ * - property `1`: remaining blaze fuel charges (`0..20`)
+ *
+ * Attach before `openContainer` and call `bindWindow` once opened so initial
+ * property packets sent in the same tick as `open_window` are never missed.
+ */
+export function attachBrewingStandTracker(
+  bot: MinecraftActionBotView
+): BrewingStandPropertyTracker {
+  const buffered = new Map<number, BufferedBrewingState>();
+  let boundWindow: unknown = null;
+  let boundWindowId: number | null = null;
+  let freshBrewTime: number | null = null;
+  let brewTimeSeen = false;
+  let freshFuel: number | null = null;
+  let fuelSeen = false;
+  let packets = 0;
+
+  const onProperty = (packet: unknown): void => {
+    if (!isRecord(packet)) return;
+    const windowId = finiteNumber(packet.windowId);
+    const prop = finiteNumber(packet.property);
+    const val = finiteNumber(packet.value);
+    if (
+      windowId === null ||
+      !Number.isInteger(windowId) ||
+      windowId <= 0 ||
+      prop === null ||
+      val === null ||
+      !Number.isInteger(prop) ||
+      !Number.isInteger(val) ||
+      val < 0 ||
+      (prop !== 0 && prop !== 1)
+    ) {
+      return;
+    }
+    if (boundWindowId === null) {
+      const entry = buffered.get(windowId) ?? {
+        brewTime: null,
+        brewTimeSeen: false,
+        fuel: null,
+        fuelSeen: false,
+        packets: 0,
+      };
+      if (prop === 0) {
+        entry.brewTime = val;
+        entry.brewTimeSeen = true;
+      } else {
+        entry.fuel = val;
+        entry.fuelSeen = true;
+      }
+      entry.packets += 1;
+      buffered.set(windowId, entry);
+      return;
+    }
+    if (windowId !== boundWindowId) return;
+    if (prop === 0) {
+      freshBrewTime = val;
+      brewTimeSeen = true;
+    } else {
+      freshFuel = val;
+      fuelSeen = true;
+    }
+    packets += 1;
+  };
+
+  const subscription = subscribeCraftProgressBar(bot, onProperty);
+
+  const readWindowInt = (field: "brewTime" | "fuel"): number | null => {
+    if (!isRecord(boundWindow)) return null;
+    const raw = finiteNumber((boundWindow as Record<string, unknown>)[field]);
+    return raw !== null && Number.isInteger(raw) && raw >= 0 ? raw : null;
+  };
+
+  return {
+    bindWindow(window: unknown, windowId: number): void {
+      boundWindow = window;
+      boundWindowId = windowId;
+      const prior = buffered.get(windowId);
+      if (prior !== undefined) {
+        if (prior.brewTimeSeen) {
+          freshBrewTime = prior.brewTime;
+          brewTimeSeen = true;
+        }
+        if (prior.fuelSeen) {
+          freshFuel = prior.fuel;
+          fuelSeen = true;
+        }
+        packets += prior.packets;
+      }
+      buffered.clear();
+    },
+
+    brewTime(): number | null {
+      return brewTimeSeen ? freshBrewTime : readWindowInt("brewTime");
+    },
+
+    fuel(): number | null {
+      return fuelSeen ? freshFuel : readWindowInt("fuel");
+    },
+
+    hasTelemetry(): boolean {
+      return (
+        brewTimeSeen ||
+        fuelSeen ||
+        readWindowInt("brewTime") !== null ||
+        readWindowInt("fuel") !== null
+      );
+    },
+
+    isListening(): boolean {
+      return subscription.active;
+    },
+
+    packetCount(): number {
+      return packets;
+    },
+
+    dispose(): void {
+      buffered.clear();
       subscription.dispose();
     },
   };

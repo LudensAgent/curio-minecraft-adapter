@@ -458,6 +458,10 @@ export function itemMatchesConstraint(
   ) {
     return false;
   }
+  if (constraint.potion !== undefined) {
+    const expectedPotion = constraint.potion.replace(/^minecraft:/, "").trim();
+    if ((item.potion ?? null) !== expectedPotion) return false;
+  }
   if (constraint.enchants !== undefined) {
     const observed = item.enchants ?? [];
     if (constraint.enchants.some((id) => !observed.includes(id))) return false;
@@ -475,6 +479,7 @@ export function sameItemState(
     left.type === right.type &&
     left.metadata === right.metadata &&
     left.nbtHash === right.nbtHash &&
+    (left.potion ?? null) === (right.potion ?? null) &&
     left.durabilityUsed === right.durabilityUsed &&
     left.maxDurability === right.maxDurability
   );
@@ -1058,7 +1063,9 @@ export async function openContainer(
       type === "minecraft:blast_furnace" ||
       type === "minecraft:smoker"
         ? " (use furnace.operate for furnaces)"
-        : "";
+        : type === "minecraft:brewing_stand"
+          ? " (use brewing.operate for brewing stands)"
+          : "";
     throw new MinecraftActionRejection(
       "unexpected_window",
       `opened window type ${type ?? "unknown"} is not the requested container${stationHint}`

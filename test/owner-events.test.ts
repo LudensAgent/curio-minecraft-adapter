@@ -280,6 +280,7 @@ test("the owner manifest declares the implemented event surface", async () => {
     "action.inventory_merge",
     "action.craft_recipe",
     "action.furnace_operate",
+    "action.brewing_operate",
     "action.trade_offer",
     "action.anvil_operate",
     "action.enchant_operate",

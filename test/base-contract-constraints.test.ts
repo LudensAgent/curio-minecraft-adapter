@@ -78,6 +78,8 @@ const EXCLUSIONS: Readonly<Record<string, string>> = {
     "an exact arrival takes no radius",
   "minecraft-mineflayer/base/approach:target.kind:enum-member":
     "an entity target requires an entityId",
+  "minecraft-mineflayer/base/brewing:steps.0.kind:enum-member":
+    "each brewing step kind validates its own required fields",
   "minecraft-mineflayer/base/build_apply_batch:steps.0.kind:enum-member":
     "each build batch step kind validates its own required fields",
   "minecraft-mineflayer/base/explore_toward:distance:minimum":
@@ -307,7 +309,7 @@ test("every committed contract parses under the constraint DSL", async () => {
   const manifest = await readJson<{
     assets: { contracts: Array<{ id: string; version: string; path: string }> };
   }>("assets/ludens.game.json");
-  assert.equal(manifest.assets.contracts.length, 110);
+  assert.equal(manifest.assets.contracts.length, 112);
   for (const asset of manifest.assets.contracts) {
     const value = await readJson(`assets/${asset.path}`);
     assert.doesNotThrow(
@@ -319,7 +321,7 @@ test("every committed contract parses under the constraint DSL", async () => {
       asset.path
     );
   }
-  assert.equal(assets.declarations.length, 55);
+  assert.equal(assets.declarations.length, 56);
 });
 
 test("every Base template enforces its contract constraints", async () => {
@@ -351,7 +353,9 @@ test("every Base template enforces its contract constraints", async () => {
     // coordinate forms. Drive owns two mutually exclusive target forms, so both
     // variants must be probed to cover the route and bearing constraints.
     const variants =
-      binding === "minecraft-mineflayer/base/build_apply_batch" && Array.isArray(inputs.steps)
+      (binding === "minecraft-mineflayer/base/build_apply_batch" ||
+        binding === "minecraft-mineflayer/base/brewing") &&
+      Array.isArray(inputs.steps)
         ? inputs.steps.map((step) => ({ ...inputs, steps: [step] }))
         : binding === "minecraft-mineflayer/base/drive_vehicle"
           ? [inputs, { direction: "E", distance: 4 }]

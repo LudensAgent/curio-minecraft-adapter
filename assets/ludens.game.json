@@ -774,6 +774,16 @@
         "path": "contracts/minecraft-java-1.20.1/plant.output.contract.json"
       },
       {
+        "id": "ludens.minecraft.java.contract.brewing.operate.input",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/brewing.input.contract.json"
+      },
+      {
+        "id": "ludens.minecraft.java.contract.brewing.operate.output",
+        "version": "1",
+        "path": "contracts/minecraft-java-1.20.1/brewing.output.contract.json"
+      },
+      {
         "id": "ludens.minecraft.java.contract.build.apply_batch.input",
         "version": "1",
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json"
@@ -1311,6 +1321,14 @@
           "implementationVersion": "1.0.0"
         },
         {
+          "path": "skills/base/brewing.skill.json",
+          "skillId": "brewing.operate",
+          "version": "1.0.0",
+          "bindingKey": "minecraft-mineflayer/base/brewing",
+          "implementationId": "minecraft.base.brewing",
+          "implementationVersion": "1.0.0"
+        },
+        {
           "path": "skills/base/build-apply-batch.skill.json",
           "skillId": "build.apply_batch",
           "version": "1.0.4",
@@ -1750,6 +1768,16 @@
         "path": "contracts/minecraft-java-1.20.1/block-place.output.contract.json",
         "sha256": "sha256:fd092b8476fec96162cc0fc2a1977f2d14c747961b46028b8c8ce3d92a831105",
         "bytes": 983
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/brewing.input.contract.json",
+        "sha256": "sha256:8d167c5d45b9188146b7224f2d47166ce2cdb3e3847b454a33812ad38fe8e63b",
+        "bytes": 5337
+      },
+      {
+        "path": "contracts/minecraft-java-1.20.1/brewing.output.contract.json",
+        "sha256": "sha256:68316ad8d68f8fb3a7ef0727b5217442111e6d75836d6aa3f0e38f3394ea1fed",
+        "bytes": 1129
       },
       {
         "path": "contracts/minecraft-java-1.20.1/build-apply-batch.input.contract.json",
@@ -2500,6 +2528,11 @@
         "path": "skills/base/block-place.skill.json",
         "sha256": "sha256:04624a6c6c4fa11d5af90726ac8258535fa6c7f5264b3a281f39b5b6ac9bf41c",
         "bytes": 1212
+      },
+      {
+        "path": "skills/base/brewing.skill.json",
+        "sha256": "sha256:3c90c7b4d54daa4cc8a6b6a44dfd4b3a31e75c858a77dd429b86c18eb7900952",
+        "bytes": 1333
       },
       {
         "path": "skills/base/build-apply-batch.skill.json",

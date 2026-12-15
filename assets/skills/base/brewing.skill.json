@@ -1,0 +1,36 @@
+{
+  "definition": {
+    "kind": "base",
+    "namespace": "minecraft.java",
+    "skillId": "brewing.operate",
+    "version": "1.0.0",
+    "gameVersionRequirement": {
+      "type": "exact",
+      "scheme": "minecraft-java",
+      "value": "1.20.1"
+    },
+    "description": "steps {kind,slot?,item?:{name,potion?},count?,source?,destination?,timeoutMs?}: inspect|put_fuel|put_bottle|put_ingredient|wait_brew|take_bottle|take_ingredient|take_fuel. Run caller-specified brewing_stand steps against the exact brewing_stand block (slots w0..w2 bottles, w3 ingredient, w4 blaze_powder fuel; fill glass_bottle on water via item.use). The adapter never chooses recipes, fuel, ingredients, bottle slots, or wait timing.",
+    "inputContract": {
+      "id": "ludens.minecraft.java.contract.brewing.operate.input",
+      "version": "1"
+    },
+    "outputContract": {
+      "id": "ludens.minecraft.java.contract.brewing.operate.output",
+      "version": "1"
+    },
+    "dependencyRefs": [],
+    "execution": {
+      "type": "base",
+      "contract": {
+        "id": "ludens.minecraft.java.contract.base.brewing",
+        "version": "1"
+      }
+    },
+    "lineage": null
+  },
+  "implementation": {
+    "bindingKey": "minecraft-mineflayer/base/brewing",
+    "implementationId": "minecraft.base.brewing",
+    "implementationVersion": "1.0.0"
+  }
+}

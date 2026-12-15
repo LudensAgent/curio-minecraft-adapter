@@ -133,6 +133,38 @@ export const BASE_VALID_INPUTS: Readonly<
     closeContainer: false,
     timeoutMs: 1_000,
   },
+  "minecraft-mineflayer/base/brewing": {
+    position: CELL,
+    expectedBlock: "brewing_stand",
+    steps: [
+      {
+        kind: "put_ingredient",
+        source: SLOT,
+        count: 1,
+        item: { ...item("nether_wart"), potion: "water" },
+      },
+      {
+        kind: "put_bottle",
+        slot: 0,
+        source: SLOT,
+        item: item("potion"),
+      },
+      {
+        kind: "wait_brew",
+        slot: 0,
+        item: item("potion"),
+        timeoutMs: 1_000,
+      },
+      {
+        kind: "take_ingredient",
+        destination: SLOT,
+        count: 1,
+        item: item("nether_wart"),
+      },
+    ],
+    closeContainer: false,
+    timeoutMs: 1_000,
+  },
   "minecraft-mineflayer/base/interact": {
     target: { kind: "block", position: CELL },
     item: "bread",

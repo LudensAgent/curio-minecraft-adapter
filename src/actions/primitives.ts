@@ -7774,12 +7774,13 @@ export async function executeInteract(
     if (blocker !== null) {
       reject("container_blocked", formatContainerBlockedMessage(name, position, blocker));
     }
-    // Delegate fluid bucket interactions (water_bucket/lava_bucket pour or bucket scoop)
-    // to executeUseItem so interact never hangs in activateBlock on fluid containers.
+    // Delegate fluid container interactions (bucket pour/scoop or glass_bottle on
+    // fluid) to executeUseItem so interact never hangs in activateBlock on fluids.
     if (
       request.item !== null &&
       (FLUID_POUR_BUCKETS[request.item] !== undefined ||
-        (request.item === "bucket" && FLUID_BLOCKS.has(name)))
+        ((request.item === "bucket" || request.item === "glass_bottle") &&
+          FLUID_BLOCKS.has(name)))
     ) {
       return executeUseItem(execution, {
         item: request.item,
@@ -7985,7 +7986,7 @@ export async function executeInteract(
     let containerSlotSummary: string | null = null;
     const windowType = windowTypeOf(openedWindow);
     if (windowOpened && windowContext !== undefined && windowType !== null &&
-      (CONTAINER_WINDOW_TYPES.has(windowType) || ["minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker"].includes(windowType))) {
+      (CONTAINER_WINDOW_TYPES.has(windowType) || ["minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker", "minecraft:brewing_stand"].includes(windowType))) {
       const syncBot = bot as typeof bot & { _syncWindow?: (window: unknown) => Promise<void> };
       const sync = syncBot.syncWindow ?? syncBot._syncWindow;
       let synced = true;
@@ -8127,7 +8128,7 @@ export async function executeInteract(
         : adjacentChange !== undefined
           ? `interact changed (${cellKey(adjacentChange.position)}) ${adjacentChange.direction} ${name} at (${cellKey(position)}) to ${formatBlockLabelWithState(blockNameOf(adjacentChange.block) ?? "unknown", blockPropertiesOf(adjacentChange.block))}`
           : windowOpened
-            ? `interact opened ${name} window at (${cellKey(position)}) and closed it${containerSlotSummary === null ? "" : `; ${containerSlotSummary}`} (use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations)`
+            ? `interact opened ${name} window at (${cellKey(position)}) and closed it${containerSlotSummary === null ? "" : `; ${containerSlotSummary}`} (${name === "brewing_stand" ? "use brewing.operate directly for brewing_stand operations" : "use craft.recipe / furnace.operate / item.transfer with top-level container: { position, expectedBlock } directly for station operations"})`
             : itemConsumed
               ? `interact consumed ${consumedCount}x ${request.item} on ${name} at (${cellKey(position)}) (block state unchanged at ${formatBlockLabelWithState(name, blockPropertiesOf(afterBlock))})`
               : `interact returned without an observed change at (${cellKey(position)})${
@@ -8616,6 +8617,59 @@ function isSolidFluidSupport(read: ReturnType<typeof readBlock>): boolean {
   return true;
 }
 
+function resolveFluidSourceAimPoint(
+  bot: MinecraftActionBotView,
+  eye: MinecraftActionVec3 | null,
+  position: MinecraftBlockPosition,
+  actionLabel: string,
+  fluidName: string
+): MinecraftActionVec3 {
+  let aimPoint: MinecraftActionVec3 = blockCenter(position);
+  if (eye === null) return aimPoint;
+  const upperSurfaceAim: MinecraftActionVec3 = {
+    x: position.x + 0.5,
+    y: position.y + 0.85,
+    z: position.z + 0.5,
+  };
+  const aimCandidates: readonly MinecraftActionVec3[] = [
+    blockCenter(position),
+    upperSurfaceAim,
+    { x: position.x + 0.5, y: position.y + 0.25, z: position.z + 0.5 },
+  ];
+  let fullyClearAim: MinecraftActionVec3 | null = null;
+  let solidClearAim: MinecraftActionVec3 | null = null;
+  let solidClearUpper: MinecraftActionVec3 | null = null;
+  let firstOccluder: RayOccluder | null = null;
+  const solidNameAt = (cell: MinecraftBlockPosition) => solidBlockNameAt(bot, cell);
+  const outlineBlockerAt = (cell: MinecraftBlockPosition) =>
+    fluidScoopOutlineBlockerAt(bot, cell);
+  for (const candidate of aimCandidates) {
+    if (distance(eye, candidate) > INTERACT_REACH) continue;
+    const solidOccluder = findRayOccluder(solidNameAt, eye, candidate, position);
+    if (solidOccluder !== null) {
+      if (firstOccluder === null) firstOccluder = solidOccluder;
+      continue;
+    }
+    if (solidClearAim === null) solidClearAim = candidate;
+    if (candidate === upperSurfaceAim) solidClearUpper = candidate;
+    if (findRayOccluder(outlineBlockerAt, eye, candidate, position) === null) {
+      fullyClearAim = candidate;
+      break;
+    }
+  }
+  const selectedAim = fullyClearAim ?? solidClearUpper ?? solidClearAim;
+  if (selectedAim === null && firstOccluder !== null) {
+    reject(
+      "target_occluded",
+      `cannot ${actionLabel} ${fluidName} at (${cellKey(position)}): line of sight is occluded by ${firstOccluder.name} at (${firstOccluder.x},${firstOccluder.y},${firstOccluder.z}); move to an unobstructed angle`
+    );
+  }
+  if (selectedAim !== null) {
+    aimPoint = selectedAim;
+  }
+  return aimPoint;
+}
+
 type FluidPourTargetResolution =
   | { readonly ok: true; readonly aimPoint: MinecraftActionVec3; readonly pourCell: MinecraftBlockPosition }
   | { readonly ok: false; readonly reason: "target_occluded"; readonly occluder: RayOccluder }
@@ -9058,6 +9112,13 @@ export async function executeUseItem(
         readonly observeCell: MinecraftBlockPosition;
       }
     | {
+        readonly kind: "fill_bottle";
+        readonly fluid: "water";
+        readonly aimPoint: MinecraftActionVec3;
+        readonly expectedItem: "potion";
+        readonly observeCell: MinecraftBlockPosition;
+      }
+    | {
         readonly kind: "pour";
         readonly fluid: "water" | "lava";
         readonly aimPoint: MinecraftActionVec3;
@@ -9098,55 +9159,35 @@ export async function executeUseItem(
             observedFluidSourceHint(bot, eye, name)
         );
       }
-      let aimPoint: MinecraftActionVec3 = blockCenter(position);
-      if (eye !== null) {
-        const upperSurfaceAim: MinecraftActionVec3 = {
-          x: position.x + 0.5,
-          y: position.y + 0.85,
-          z: position.z + 0.5,
-        };
-        const scoopAimCandidates: readonly MinecraftActionVec3[] = [
-          blockCenter(position),
-          upperSurfaceAim,
-          { x: position.x + 0.5, y: position.y + 0.25, z: position.z + 0.5 },
-        ];
-        let fullyClearAim: MinecraftActionVec3 | null = null;
-        let solidClearAim: MinecraftActionVec3 | null = null;
-        let solidClearUpper: MinecraftActionVec3 | null = null;
-        let firstOccluder: RayOccluder | null = null;
-        const solidNameAt = (cell: MinecraftBlockPosition) => solidBlockNameAt(bot, cell);
-        const outlineBlockerAt = (cell: MinecraftBlockPosition) =>
-          fluidScoopOutlineBlockerAt(bot, cell);
-        for (const candidate of scoopAimCandidates) {
-          if (distance(eye, candidate) > INTERACT_REACH) continue;
-          const solidOccluder = findRayOccluder(solidNameAt, eye, candidate, position);
-          if (solidOccluder !== null) {
-            if (firstOccluder === null) firstOccluder = solidOccluder;
-            continue;
-          }
-          if (solidClearAim === null) solidClearAim = candidate;
-          if (candidate === upperSurfaceAim) solidClearUpper = candidate;
-          if (findRayOccluder(outlineBlockerAt, eye, candidate, position) === null) {
-            fullyClearAim = candidate;
-            break;
-          }
-        }
-        const selectedAim = fullyClearAim ?? solidClearUpper ?? solidClearAim;
-        if (selectedAim === null && firstOccluder !== null) {
-          reject(
-            "target_occluded",
-            `cannot scoop ${name} at (${cellKey(position)}): line of sight is occluded by ${firstOccluder.name} at (${firstOccluder.x},${firstOccluder.y},${firstOccluder.z}); move to an unobstructed angle`
-          );
-        }
-        if (selectedAim !== null) {
-          aimPoint = selectedAim;
-        }
-      }
+      const aimPoint = resolveFluidSourceAimPoint(bot, eye, position, "scoop", name);
       fluidInteraction = {
         kind: "scoop",
         fluid: name as "water" | "lava",
         aimPoint,
         expectedItem: FLUID_SCOOP_RESULT[name]!,
+        observeCell: position,
+      };
+    } else if (request.item === "glass_bottle" && name === "water") {
+      const level = readFluidLevel(read.block);
+      if (level !== null && level !== 0) {
+        reject(
+          "not_fluid_source",
+          `cannot fill glass_bottle from ${level >= 8 ? "falling" : "flowing"} water (level ${level}) at (${cellKey(position)}); target a water source block (level 0)` +
+            observedFluidSourceHint(bot, eye, "water")
+        );
+      }
+      const aimPoint = resolveFluidSourceAimPoint(
+        bot,
+        eye,
+        position,
+        "fill glass_bottle from",
+        "water"
+      );
+      fluidInteraction = {
+        kind: "fill_bottle",
+        fluid: "water",
+        aimPoint,
+        expectedItem: "potion",
         observeCell: position,
       };
     } else if (pourFluid !== undefined) {
@@ -9225,7 +9266,12 @@ export async function executeUseItem(
       boatPlacement = { aimPoint, targetCell: position };
     } else {
       if (FLUID_BLOCKS.has(name)) {
-        reject("unsupported_fluid_target", "fluid container use requires bucket, water_bucket, or lava_bucket");
+        reject(
+          "unsupported_fluid_target",
+          request.item === "glass_bottle"
+            ? `cannot fill glass_bottle from ${name}; target a water source block (level 0)`
+            : "fluid container use requires bucket, water_bucket, lava_bucket, or glass_bottle (on water)"
+        );
       }
       if (typeof bot.activateBlock !== "function") {
         reject("unsupported", "the transport does not support block use");
@@ -9555,7 +9601,10 @@ export async function executeUseItem(
                 blockStateChanged = true;
                 return true;
               }
-            } else if (blockSignature(read.block) !== beforeSignature) {
+            } else if (
+              fluidInteraction?.kind !== "fill_bottle" &&
+              blockSignature(read.block) !== beforeSignature
+            ) {
               blockStateChanged = true;
               return true;
             }
@@ -9679,9 +9728,11 @@ export async function executeUseItem(
   const changed =
     fluidInteraction?.kind === "pour"
       ? pourTargetConfirmed || (fluidContainerSwapped && !blockReadbackKnown)
-      : verifiesBlock
-        ? targetChanged || fluidContainerSwapped || consumedOnBlock
-        : spawnObserved || itemConsumed;
+      : fluidInteraction?.kind === "fill_bottle"
+        ? fluidContainerSwapped
+        : verifiesBlock
+          ? targetChanged || fluidContainerSwapped || consumedOnBlock
+          : spawnObserved || itemConsumed;
   const observedEffects = Object.freeze([
     observedBefore,
     ...(finalBlockRead === null || finalBlockRead.status !== "observed"
@@ -9775,9 +9826,17 @@ export async function executeUseItem(
     !changed && CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(request.item)
       ? `${request.item} is a consumable food/drink requiring continuous right-click (~1800ms); brief use_item does not consume it (continuous hold is supported by item.use_hold({ item: "${request.item}", durationMs: 1800 }))`
       : null;
+  const bottleDroppedHint =
+    !changed &&
+    fluidInteraction?.kind === "fill_bottle" &&
+    itemConsumed &&
+    !fluidContainerSwapped
+      ? "glass_bottle was consumed without adding a water bottle (potion) to inventory; inventory may be full and the filled potion dropped nearby"
+      : null;
   const fluidScoopHint =
     !changed &&
-    fluidInteraction?.kind === "scoop" &&
+    !itemConsumed &&
+    (fluidInteraction?.kind === "scoop" || fluidInteraction?.kind === "fill_bottle") &&
     targetKnown &&
     interrupted === null &&
     sdkError === null
@@ -9794,7 +9853,7 @@ export async function executeUseItem(
                 );
           return blocker === null
             ? null
-            : `aim ray passed through ${blocker.name} at (${blocker.x},${blocker.y},${blocker.z}); blocks with outlines or closer fluid sources intercept bucket raycasts — move closer or to an unobstructed angle`;
+            : `aim ray passed through ${blocker.name} at (${blocker.x},${blocker.y},${blocker.z}); blocks with outlines or closer fluid sources intercept ${fluidInteraction.kind === "fill_bottle" ? "bottle" : "bucket"} raycasts — move closer or to an unobstructed angle`;
         })()
       : null;
   const boatPlacementHint =
@@ -9820,7 +9879,7 @@ export async function executeUseItem(
       : null;
   const noEffectHint = !changed && throwingEnderEye
     ? "no ender_eye consumption or eye_of_ender spawn was observed, and ender_eye only locates strongholds in the Overworld"
-    : consumableHoldHint ?? fluidScoopHint ?? boatPlacementHint ?? blockActivationHint;
+    : consumableHoldHint ?? bottleDroppedHint ?? fluidScoopHint ?? boatPlacementHint ?? blockActivationHint;
   if (noEffectHint !== null) diagnostics.push(noEffectHint);
   let summary: string;
   if (eyeTrajectory !== null) {
@@ -9836,6 +9895,8 @@ export async function executeUseItem(
         : ` (dropEntityId=${dropEntityId} at ${coords(dropPosition)}, collectible via item.pickup)`);
   } else if (spawnedBoat !== null) {
     summary = `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`;
+  } else if (fluidInteraction?.kind === "fill_bottle" && changed) {
+    summary = `use_item ${request.item} filled water bottle (potion) from water at (${cellKey(fluidInteraction.observeCell)})`;
   } else if (!targetChanged && !fluidContainerSwapped && consumedOnBlock) {
     const consumedCount = Math.abs(requestedDelta?.delta ?? 0);
     const finalBlock = finalBlockRead?.status === "observed" ? finalBlockRead.block : null;

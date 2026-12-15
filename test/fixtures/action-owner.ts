@@ -46,6 +46,8 @@ export interface FakeWindow {
   trades?: unknown[];
   enchantments?: { level: number; expected?: { enchant: number; level: number } }[];
   progress?: number;
+  brewTime?: number;
+  fuel?: number;
 }
 
 export interface FakeRecipe {
@@ -206,6 +208,10 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
   removeEntityOnActivate = false;
   /** Test hook invoked after a successful equip. */
   afterEquip: (() => void) | null = null;
+  /** Optional test hooks for protocol/server simulation. */
+  onActivateItem: (() => void) | null = null;
+  onClickWindow: ((slot: number, button: number, mode: number, target: FakeWindow) => void) | null = null;
+  onOpenBlock: ((block: FakeBlock, window: FakeWindow) => void) | null = null;
   private placeReject: ((error: Error) => void) | null = null;
   private activateReject: ((error: Error) => void) | null = null;
   /** When true, setControlState throws while releasing. */
@@ -389,13 +395,26 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
       );
     }
     if (name === "enchanting_table") {
-      return this.openWindow(
+      const win = this.openWindow(
         "minecraft:enchanting_table",
         Array.from({ length: 2 }, () => null),
         {
           enchantments: [{ level: 1 }, { level: 5 }, { level: 15 }],
         }
       );
+      this.onOpenBlock?.(block, win);
+      return win;
+    }
+    if (name === "brewing_stand") {
+      const contents =
+        this.containerContents[key(block.position)] ??
+        Array.from({ length: 5 }, () => null);
+      const win = this.openWindow("minecraft:brewing_stand", contents, {
+        brewTime: 0,
+        fuel: 0,
+      });
+      this.onOpenBlock?.(block, win);
+      return win;
     }
     throw new Error(`unsupported block window: ${name}`);
   }
@@ -730,6 +749,7 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
     if (target.type === "minecraft:crafting" || target.type === "minecraft:inventory") {
       this.recomputeCrafting(target);
     }
+    this.onClickWindow?.(slot, button, mode, target);
   }
 
   end(reason?: string): void {
@@ -1015,6 +1035,10 @@ export class ActionFakeBot extends EventEmitter implements MinecraftBot {
 
   activateItem(): void {
     this.calls.push({ method: "activateItem", args: [] });
+    if (this.onActivateItem !== null) {
+      this.onActivateItem();
+      return;
+    }
     if (this.heldItem && this.useItemConsumes) this.heldItem.count -= 1;
     if (this.unrelatedItemOnUse !== null) {
       const change = this.unrelatedItemOnUse;

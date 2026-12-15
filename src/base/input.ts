@@ -48,6 +48,7 @@ export interface MinecraftItemConstraintInput {
   readonly nbtHash?: string;
   readonly durabilityUsed?: number;
   readonly customName?: string;
+  readonly potion?: string;
   readonly enchants?: readonly string[];
 }
 
@@ -395,6 +396,7 @@ export function readItemConstraint(
       "nbtHash",
       "durabilityUsed",
       "customName",
+      "potion",
       "enchants",
     ],
     ["name"]
@@ -430,6 +432,9 @@ export function readItemConstraint(
     ...(raw.customName === undefined
       ? {}
       : { customName: readRequiredString(raw.customName, `${field}.customName`) }),
+    ...(raw.potion === undefined
+      ? {}
+      : { potion: readRequiredString(raw.potion, `${field}.potion`) }),
     ...(enchants === undefined ? {} : { enchants }),
   };
 }

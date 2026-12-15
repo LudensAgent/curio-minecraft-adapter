@@ -977,6 +977,182 @@ function readFurnaceInput(
   };
 }
 
+/* ---------------------------------------------------------------- brewing */
+
+interface BrewingInput {
+  readonly position: MinecraftBasePosition;
+  readonly expectedBlock: "brewing_stand";
+  readonly steps: readonly Record<string, unknown>[];
+  readonly closeContainer?: boolean;
+  readonly timeoutMs?: number;
+}
+
+function readBrewingStep(
+  value: unknown,
+  field: string
+): Record<string, unknown> {
+  const raw = readObject(
+    value,
+    field,
+    ["kind", "slot", "source", "destination", "count", "item", "timeoutMs"],
+    ["kind"]
+  );
+  if (raw.kind === "inspect") {
+    return { kind: "inspect" };
+  }
+  if (raw.kind === "put_fuel" || raw.kind === "put_ingredient") {
+    if (
+      typeof raw.item !== "object" ||
+      raw.item === null ||
+      Array.isArray(raw.item)
+    ) {
+      return inputFail(
+        `${field}.item`,
+        raw.kind === "put_fuel"
+          ? 'must be an object like { name: "blaze_powder" } (with sibling field count and optional source: { namespace: "player", slot })'
+          : 'must be an object like { name: "nether_wart" } (with sibling field count and optional source: { namespace: "player", slot })'
+      );
+    }
+    const parsedItem = readItemConstraint(raw.item, `${field}.item`);
+    const count = readInteger(
+      raw.count !== undefined ? raw.count : parsedItem.count,
+      `${field}.count`,
+      1,
+      64
+    );
+    const item =
+      raw.count === undefined && parsedItem.count !== undefined
+        ? (({ count: _ignored, ...rest }) => rest)(parsedItem)
+        : parsedItem;
+    return {
+      kind: raw.kind,
+      ...(raw.source === undefined
+        ? {}
+        : { source: readSlotRef(raw.source, `${field}.source`) }),
+      count,
+      item,
+    };
+  }
+  if (raw.kind === "put_bottle") {
+    if (
+      typeof raw.item !== "object" ||
+      raw.item === null ||
+      Array.isArray(raw.item)
+    ) {
+      return inputFail(
+        `${field}.item`,
+        'must be an object like { name: "potion", potion: "water" }'
+      );
+    }
+    if (raw.count !== undefined) {
+      const bottleCount = readInteger(raw.count, `${field}.count`, 1, 64);
+      if (bottleCount !== 1) {
+        inputFail(
+          `${field}.count`,
+          "brewing_stand bottle slots hold at most 1 item per slot; omit count or pass 1"
+        );
+      }
+    }
+    const item = readItemConstraint(raw.item, `${field}.item`);
+    return {
+      kind: "put_bottle",
+      ...(raw.slot === undefined
+        ? {}
+        : { slot: readInteger(raw.slot, `${field}.slot`, 0, 2) }),
+      ...(raw.source === undefined
+        ? {}
+        : { source: readSlotRef(raw.source, `${field}.source`) }),
+      item,
+    };
+  }
+  if (raw.kind === "wait_brew") {
+    return {
+      kind: "wait_brew",
+      ...(raw.slot === undefined
+        ? {}
+        : { slot: readInteger(raw.slot, `${field}.slot`, 0, 2) }),
+      ...(raw.item === undefined
+        ? {}
+        : { item: readItemConstraint(raw.item, `${field}.item`) }),
+      ...(raw.timeoutMs === undefined
+        ? {}
+        : { timeoutMs: readInteger(raw.timeoutMs, `${field}.timeoutMs`, 1_000, 60_000) }),
+    };
+  }
+  if (raw.kind === "take_bottle") {
+    if (raw.count !== undefined) {
+      const bottleCount = readInteger(raw.count, `${field}.count`, 1, 64);
+      if (bottleCount !== 1) {
+        inputFail(
+          `${field}.count`,
+          "brewing_stand bottle slots hold at most 1 item per slot; omit count or pass 1"
+        );
+      }
+    }
+    return {
+      kind: "take_bottle",
+      ...(raw.slot === undefined
+        ? {}
+        : { slot: readInteger(raw.slot, `${field}.slot`, 0, 2) }),
+      ...(raw.destination === undefined
+        ? {}
+        : { destination: readSlotRef(raw.destination, `${field}.destination`) }),
+      ...(raw.item === undefined
+        ? {}
+        : { item: readItemConstraint(raw.item, `${field}.item`) }),
+    };
+  }
+  if (raw.kind === "take_ingredient" || raw.kind === "take_fuel") {
+    return {
+      kind: raw.kind,
+      ...(raw.destination === undefined
+        ? {}
+        : { destination: readSlotRef(raw.destination, `${field}.destination`) }),
+      ...(raw.count === undefined
+        ? {}
+        : { count: readInteger(raw.count, `${field}.count`, 1, 64) }),
+      ...(raw.item === undefined
+        ? {}
+        : { item: readItemConstraint(raw.item, `${field}.item`) }),
+    };
+  }
+  return inputFail(`${field}.kind`, "is not a supported brewing step");
+}
+
+function readBrewingInput(
+  inputs: Readonly<Record<string, unknown>>
+): BrewingInput {
+  const raw = readObject(
+    inputs,
+    "inputs",
+    ["position", "expectedBlock", "steps", "closeContainer", "timeoutMs"],
+    ["position", "steps"]
+  );
+  return {
+    position: readPosition(raw.position, "inputs.position"),
+    expectedBlock:
+      raw.expectedBlock === undefined
+        ? "brewing_stand"
+        : (readEnumString(raw.expectedBlock, "inputs.expectedBlock", [
+            "brewing_stand",
+          ]) as "brewing_stand"),
+    steps: readArray(raw.steps, "inputs.steps", 1, 32).map((entry, index) =>
+      readBrewingStep(entry, `inputs.steps[${index}]`)
+    ),
+    ...(raw.closeContainer === undefined
+      ? {}
+      : {
+          closeContainer: readOptionalBoolean(
+            raw.closeContainer,
+            "inputs.closeContainer"
+          )!,
+        }),
+    ...(raw.timeoutMs === undefined
+      ? {}
+      : { timeoutMs: readInteger(raw.timeoutMs, "inputs.timeoutMs", 1, 120_000) }),
+  };
+}
+
 /* ------------------------------------------------------------------ trade */
 
 const TRADE_OFFER_FIELDS = ["input", "second", "output", "price"];
@@ -2200,6 +2376,45 @@ export function createActionTemplates(
           ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
           ...signalOf(request),
         }),
+      output: (input) => ({ position: input.position }),
+    }),
+    actionTemplate(actions, {
+      bindingKey: "minecraft-mineflayer/base/brewing",
+      implementationId: "minecraft.base.brewing",
+      operationName: "Run caller-specified brewing stand steps",
+      noun: "brewing operation",
+      preconditions: [
+        "the exact brewing_stand block matches expectedBlock and is in reach",
+        "each step explicitly supplies the requested item, slot, count, or wait bound",
+      ],
+      inputConstraints: {
+        position: "integer x/y/z",
+        expectedBlock: "optional; brewing_stand (default)",
+        steps:
+          '1–32 steps: { kind: "inspect" } | { kind: "put_fuel"|"put_ingredient", item: { name, potion? }, count, source? } | { kind: "put_bottle", slot?: 0..2, item: { name, potion? }, source? } | { kind: "wait_brew", slot?: 0..2, item?: { name, potion? }, timeoutMs?: 1000..60000 } | { kind: "take_bottle", slot?: 0..2, item?, destination? } | { kind: "take_ingredient"|"take_fuel", item?, count?, destination? }',
+        closeContainer: "boolean",
+        timeoutMs: TIMEOUT(120_000),
+      },
+      evidence: [
+        "the B05 action receipt with brewing_stand window and progress telemetry per step",
+        "the durable B06 operation record keyed by the L4 operationId",
+      ],
+      read: readBrewingInput,
+      invoke: (input, request) => {
+        if (typeof actions.brewing !== "function") {
+          throw new Error("the action runtime does not expose brewing()");
+        }
+        return actions.brewing({
+          position: input.position,
+          expectedBlock: input.expectedBlock,
+          steps: input.steps as never,
+          ...(input.closeContainer === undefined
+            ? {}
+            : { closeContainer: input.closeContainer }),
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+          ...signalOf(request),
+        });
+      },
       output: (input) => ({ position: input.position }),
     }),
     actionTemplate(actions, {
