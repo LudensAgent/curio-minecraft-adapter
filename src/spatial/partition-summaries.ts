@@ -20,6 +20,7 @@ import type {
   SpatialScope,
 } from "@ludensagent/cognitive-resources/spatial/contracts";
 
+import type { MinecraftFootprintFact } from "./footprints.ts";
 import { partitionIdOf } from "./read.ts";
 
 const SECTION_SIZE = 16;
@@ -361,6 +362,174 @@ export const MINECRAFT_SPATIAL_RECALL_VOCABULARY: readonly MinecraftSpatialRecal
         includeTags: Object.freeze(["*_log", "*_leaves"]),
         minTagCount: 16,
       }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "warped_forest",
+      aliases: Object.freeze([
+        "warped_forest",
+        "warped forest",
+        "诡异森林",
+        "诡异林",
+        "扭曲森林",
+      ]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze([
+          "biome:warped_forest",
+          "warped_nylium",
+          "warped_stem",
+          "warped_wart_block",
+        ]),
+        tagMatch: "any" as const,
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["the_nether"]),
+    }),
+    Object.freeze({
+      concept: "crimson_forest",
+      aliases: Object.freeze([
+        "crimson_forest",
+        "crimson forest",
+        "绯红森林",
+        "绯红林",
+      ]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze([
+          "biome:crimson_forest",
+          "crimson_nylium",
+          "crimson_stem",
+          "nether_wart_block",
+        ]),
+        tagMatch: "any" as const,
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["the_nether"]),
+    }),
+    Object.freeze({
+      concept: "nether_wastes",
+      aliases: Object.freeze(["nether_wastes", "nether wastes", "下界荒地"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:nether_wastes"]),
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["the_nether"]),
+    }),
+    Object.freeze({
+      concept: "soul_sand_valley",
+      aliases: Object.freeze([
+        "soul_sand_valley",
+        "soul sand valley",
+        "灵魂沙峡谷",
+      ]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze([
+          "biome:soul_sand_valley",
+          "soul_soil",
+          "bone_block",
+        ]),
+        tagMatch: "any" as const,
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["the_nether"]),
+    }),
+    Object.freeze({
+      concept: "basalt_deltas",
+      aliases: Object.freeze(["basalt_deltas", "basalt deltas", "玄武岩三角洲"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:basalt_deltas"]),
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["the_nether"]),
+    }),
+    Object.freeze({
+      concept: "swamp_biome",
+      aliases: Object.freeze(["swamp", "mangrove_swamp", "沼泽", "红树林沼泽"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:swamp", "biome:mangrove_swamp"]),
+        tagMatch: "any" as const,
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "desert_biome",
+      aliases: Object.freeze(["desert", "沙漠"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:desert"]),
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "jungle_biome",
+      aliases: Object.freeze(["jungle", "丛林"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze([
+          "biome:jungle",
+          "biome:sparse_jungle",
+          "biome:bamboo_jungle",
+        ]),
+        tagMatch: "any" as const,
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "taiga_biome",
+      aliases: Object.freeze(["taiga", "针叶林"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:*taiga*"]),
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "savanna_biome",
+      aliases: Object.freeze(["savanna", "热带草原"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:*savanna*"]),
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "badlands_biome",
+      aliases: Object.freeze(["badlands", "恶地", "粘土山"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:*badlands*"]),
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "cherry_grove_biome",
+      aliases: Object.freeze(["cherry_grove", "cherry grove", "樱花林", "樱花树林"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:cherry_grove", "cherry_log", "cherry_leaves"]),
+        tagMatch: "any" as const,
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "snowy_biome",
+      aliases: Object.freeze(["snowy", "ice_spikes", "雪原", "冰刺", "雪地"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:snowy_*", "biome:ice_spikes", "biome:frozen_*"]),
+        tagMatch: "any" as const,
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
+    }),
+    Object.freeze({
+      concept: "mushroom_fields_biome",
+      aliases: Object.freeze(["mushroom_fields", "mushroom island", "蘑菇岛"]),
+      predicate: Object.freeze({
+        includeTags: Object.freeze(["biome:mushroom_fields", "mycelium"]),
+        tagMatch: "any" as const,
+        minTagCount: 1,
+      }),
+      spaceIds: Object.freeze(["overworld"]),
     }),
     Object.freeze({
       concept: "dripstone",
@@ -745,6 +914,7 @@ export interface PartitionSummaryIndex {
     readonly staleRestoredEvidence: boolean;
     readonly center?: readonly number[];
     readonly maxPartitions: number;
+    readonly footprints?: readonly MinecraftFootprintFact[];
   }): {
     readonly summaries: readonly MinecraftSpatialPartitionSummary[];
     readonly truncated: boolean;
@@ -909,6 +1079,26 @@ export function createPartitionSummaryIndex(): PartitionSummaryIndex {
       const totalPartitions = ordered.length;
       const limit = Math.max(1, input.maxPartitions);
       const sliced = ordered.slice(0, limit);
+      let biomeTagsBySection: Map<string, Map<string, number>> | undefined;
+      if (input.footprints !== undefined && input.footprints.length > 0) {
+        const targetDim = input.dim.trim().toLowerCase().replace(/^minecraft:/, "");
+        for (const fp of input.footprints) {
+          if (typeof fp.biome !== "string") continue;
+          const biomeName = fp.biome.trim().toLowerCase().replace(/^minecraft:/, "");
+          if (biomeName.length === 0) continue;
+          const fpDim = fp.dimension.trim().toLowerCase().replace(/^minecraft:/, "");
+          if (fpDim !== targetDim) continue;
+          const secKey = `${Math.floor(fp.position.x / SECTION_SIZE)},${Math.floor(fp.position.z / SECTION_SIZE)},${Math.floor(fp.position.y / SECTION_SIZE)}`;
+          biomeTagsBySection ??= new Map();
+          let counts = biomeTagsBySection.get(secKey);
+          if (counts === undefined) {
+            counts = new Map();
+            biomeTagsBySection.set(secKey, counts);
+          }
+          const tag = `biome:${biomeName}`;
+          counts.set(tag, (counts.get(tag) ?? 0) + 1);
+        }
+      }
       const summaries: MinecraftSpatialPartitionSummary[] = sliced.map((entry) => {
         const key: SectionKey = {
           worldId: "",
@@ -925,7 +1115,31 @@ export function createPartitionSummaryIndex(): PartitionSummaryIndex {
         const stale =
           entry.staleCells === entry.observedCells ||
           (input.staleRestoredEvidence && entry.sessionId !== input.currentSessionId);
-        const tagKeys = Object.keys(entry.tags);
+        const sectionBiomes = biomeTagsBySection?.get(`${entry.cx},${entry.cz},${entry.sy}`);
+        let mergedTags: Readonly<Record<string, number>> = entry.tags;
+        if (sectionBiomes !== undefined && sectionBiomes.size > 0) {
+          const biomeEntries = [...sectionBiomes.entries()]
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .slice(0, MAX_SUMMARY_TAGS);
+          const reserved = new Map<string, number>(biomeEntries);
+          if (entry.tags["light:artificial"] !== undefined && reserved.size < MAX_SUMMARY_TAGS) {
+            reserved.set("light:artificial", entry.tags["light:artificial"]);
+          }
+          const remainingBudget = MAX_SUMMARY_TAGS - reserved.size;
+          const nextTags: Record<string, number> = {};
+          let kept = 0;
+          for (const [tag, count] of Object.entries(entry.tags)) {
+            if (reserved.has(tag)) continue;
+            if (kept >= remainingBudget) break;
+            nextTags[tag] = count;
+            kept += 1;
+          }
+          for (const [tag, count] of reserved) {
+            nextTags[tag] = count;
+          }
+          mergedTags = nextTags;
+        }
+        const tagKeys = Object.keys(mergedTags);
         return Object.freeze({
           partitionId: partitionIdOf(key),
           bounds: Object.freeze({
@@ -971,7 +1185,7 @@ export function createPartitionSummaryIndex(): PartitionSummaryIndex {
               }
             : {}),
           ...(entry.terrainRelief !== null ? { terrainRelief: entry.terrainRelief } : {}),
-          ...(tagKeys.length > 0 ? { tags: Object.freeze({ ...entry.tags }) } : {}),
+          ...(tagKeys.length > 0 ? { tags: Object.freeze({ ...mergedTags }) } : {}),
           traversedRatio: roundRatio(entry.traversedCells / SECTION_CELLS),
           modifiedRatio: roundRatio(entry.modifiedCells / SECTION_CELLS),
           ...(entry.openCount > 0

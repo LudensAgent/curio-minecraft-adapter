@@ -10,7 +10,7 @@
 | Reviewed | 2026-11-11 |
 
 ## Search terms
-下界要塞、烈焰人和烈焰棒 · 下界要塞 · 找下界要塞 · 下界要塞位置 · 下界要塞分布 · 下界要塞生成 · 结构区域 · nether_complexes · 下界堡垒 · 要塞 · 猪灵堡垒 · 堡垒遗迹 · 烈焰人 · 烈焰棒 · 烈焰粉 · 烈焰人刷怪笼 · 抗火 · nether fortress · bastion remnant · blaze · blaze_rod · blaze_powder · spawner · 桥墩 · 支柱 · 砖栏 · 下界砖栅栏 · 走廊 · 刷怪笼平台 · 楼梯 · nether_bricks · nether_brick_fence · 下界 · 界要 · 烈焰 · 焰人 · 人和 · 和烈 · 焰棒 · 找下 · 塞位 · 位置 · 塞分 · 分布 · 塞生 · 生成 · 结构 · 构区 · 区域 · 界堡 · 堡垒 · 猪灵 · 灵堡 · 垒遗 · 遗迹 · 焰粉 · 人刷 · 刷怪 · 怪笼 · 界砖 · 砖栅 · 栅栏 · 笼平 · 平台
+下界要塞、烈焰人和烈焰棒 · 下界要塞 · 找下界要塞 · 下界要塞位置 · 下界要塞分布 · 下界要塞生成 · 结构区域 · nether_complexes · 下界堡垒 · 要塞 · 猪灵堡垒 · 堡垒遗迹 · 烈焰人 · 烈焰棒 · 烈焰粉 · 烈焰人刷怪笼 · 抗火 · nether fortress · bastion remnant · blaze · blaze_rod · blaze_powder · spawner · 桥墩 · 支柱 · 砖栏 · 下界砖栅栏 · 走廊 · 刷怪笼平台 · 楼梯 · nether_bricks · nether_brick_fence · 要塞箱子 · 要塞宝箱 · 战利品箱 · nether_bridge · fortress chest · chest loot · 马铠 · 鞍 · 肋骨纹饰 · ender_pearl · 末影珍珠 · 下界 · 界要 · 烈焰 · 焰人 · 人和 · 和烈 · 焰棒 · 找下 · 塞位 · 位置 · 塞分 · 分布 · 塞生 · 生成 · 结构 · 构区 · 区域 · 界堡 · 堡垒 · 猪灵 · 灵堡 · 垒遗 · 遗迹 · 焰粉 · 人刷 · 刷怪 · 怪笼 · 界砖 · 砖栅 · 栅栏 · 笼平 · 平台 · 塞箱 · 箱子 · 塞宝 · 宝箱 · 战利 · 利品 · 品箱 · 肋骨 · 骨纹 · 纹饰 · 末影 · 影珍 · 珍珠
 
 ## structures | 下界要塞与堡垒遗迹不同
 
@@ -38,6 +38,14 @@ Java 版把下界划分成 432×432 格（27×27 区块）的区域，每个区�
 - **烈焰人刷怪笼平台**：这一室外组件接在桥段或路口出口，入口的三层砖台阶通向高出相接桥面 3 格的露天下界砖平台。两侧和后缘有下界砖栅栏护栏，台阶一端开口。平台中央固定生成一个烈焰人刷怪笼（`spawner`）。
 - **下界疣楼梯房与熔岩井房**：下界疣楼梯房的下界砖楼梯连接高差 8 格的上下层走廊，楼梯底部两侧各有一块 2×5 格的灵魂沙种植床和其上的下界疣。熔岩井位于连接桥段与走廊的入口房中央，井口为 1×1 格，井口有一格熔岩源，下方为竖井。室内走廊的左转和右转组件各有 1/3 的概率在角落生成战利品箱。
 
+## chest-loot | 下界要塞战利品箱掉落表（`nether_bridge`）
+
+Java 1.20.1 下界要塞室内走廊角落箱子使用原版战利品表 `minecraft:chests/nether_bridge`：
+
+- **主奖池**（每次开箱随机抽取 `2–4` 次）：`diamond`（1–3）、`iron_ingot`（1–5）、`gold_ingot`（1–3）、`golden_sword`（1）、`golden_chestplate`（1）、`flint_and_steel`（1）、`nether_wart`（3–7）、`saddle`（1）、`golden_horse_armor`（1）、`iron_horse_armor`（1）、`diamond_horse_armor`（1）、`obsidian`（2–4）。
+- **锻造模板附加池**：`rib_armor_trim_smithing_template`（肋骨盔甲纹饰锻造模板，每箱 `1/15` 概率产出 1 个）。
+- **明确不含的物品**：`chests/nether_bridge` 战利品表**不包含** `ender_pearl`（末影珍珠）、`blaze_rod`（烈焰棒）或 `ancient_debris`（远古残骸）。末影珍珠的原版获取渠道见[末影珍珠、末影之眼与定位消耗](knowledge:ender-pearls-and-eyes)。
+
 ## Version Notes
 限定 Java 1.20.1 的常规要塞、烈焰人、刷怪笼与掉落规则；不引入试炼刷怪笼或后续新增生物。要塞可出现在所有下界群系，不能混同于堡垒遗迹的群系限制。未取得来源修订号。
 
@@ -52,5 +60,6 @@ Java 版把下界划分成 432×432 格（27×27 区块）的区域，每个区�
 - Minecraft.net: Meet the Blaze — https://www.minecraft.net/en-us/article/meet-blaze
 - Minecraft Wiki: Structure set — https://minecraft.wiki/w/Structure_set
 - Mojang Java 1.20.1 server: `NetherFortressPieces` and `StructurePiece` — https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar
+- Vanilla Java 1.20.1: chests/nether_bridge — https://github.com/misode/mcmeta/blob/1.20.1-data/data/minecraft/loot_tables/chests/nether_bridge.json
 
 Source revision: MinecraftLLM@1d5ded5464d6713103a57a053972053d6c58576f. Individual wiki page revisions were not recorded by the source documents; `verification` stays `unverified`.

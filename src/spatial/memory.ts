@@ -4702,10 +4702,55 @@ export function createMinecraftSpatialMemory(
           ...(note === undefined ? {} : { note }),
         }, scoreMatch(searchLabel, category, origin));
       }
+      let cachedFootprints: readonly MinecraftFootprintFact[] | undefined;
+      let footprintsLoaded = false;
+      const getFootprints = (): readonly MinecraftFootprintFact[] | undefined => {
+        if (!footprintsLoaded) {
+          footprintsLoaded = true;
+          cachedFootprints = config.readFootprints?.();
+        }
+        return cachedFootprints;
+      };
+      const nearestObservedBiomeFor = (coords: readonly number[]): string | null => {
+        if (coords.length < 3) return null;
+        const list = getFootprints();
+        if (list === undefined || list.length === 0) return null;
+        const targetDim = dim.trim().toLowerCase().replace(/^minecraft:/, "");
+        let bestDistSq = 24 * 24;
+        let bestBiome: string | null = null;
+        for (const fp of list) {
+          if (typeof fp.biome !== "string") continue;
+          const biomeName = fp.biome.trim().toLowerCase().replace(/^minecraft:/, "");
+          if (biomeName.length === 0) continue;
+          const fpDim = fp.dimension.trim().toLowerCase().replace(/^minecraft:/, "");
+          if (fpDim !== targetDim) continue;
+          const dx = fp.position.x - coords[0]!;
+          const dy = fp.position.y - coords[1]!;
+          const dz = fp.position.z - coords[2]!;
+          const distSq = dx * dx + dy * dy + dz * dz;
+          if (distSq <= bestDistSq) {
+            bestDistSq = distSq;
+            bestBiome = biomeName;
+          }
+        }
+        return bestBiome;
+      };
       if (matchesCategory("resource")) {
         for (const resource of resourcePatches.projectDimension(dim, center)) {
           const isStairLandmark = resource.label.endsWith("_stairs") || resource.label === "spawner";
           if (!(recallsStairLandmarks && isStairLandmark) && !matchesTokens(resource.label, "resource", "observed")) continue;
+          let note = resource.note;
+          if (
+            resource.label === "warped_fungus" ||
+            resource.label === "crimson_fungus"
+          ) {
+            const nearbyBiome = nearestObservedBiomeFor(resource.coordinates);
+            const fungusNote =
+              nearbyBiome !== null
+                ? `near observed biome ${nearbyBiome}; lone ${resource.label} can also grow outside its namesake forest`
+                : `lone ${resource.label} can also grow in the other Nether forest; confirm biome via nylium/stem or self.biome`;
+            note = note === undefined ? fungusNote : `${note}; ${fungusNote}`;
+          }
           const fact = {
             id: resource.id,
             category: "resource" as const,
@@ -4714,7 +4759,7 @@ export function createMinecraftSpatialMemory(
             observedAt: resource.observedAt,
             stale: resource.sessionId !== sessionId,
             origin: "observed" as const,
-            ...(resource.note === undefined ? {} : { note: resource.note }),
+            ...(note === undefined ? {} : { note }),
           };
           // L5 0.1.0 rejects enumerable keys outside the frozen anchor contract.
           for (const key of ["approximateRadius", "observedCount", "patchCount", "span"] as const) {
@@ -4731,7 +4776,7 @@ export function createMinecraftSpatialMemory(
       const recallsShafts = !hasQueryFilter || matchesSpatialShaftQuery(strippedQuery);
       const recallsDecks = !hasQueryFilter || recallsWaypoints || recallsFortress;
       const footprints = matchesCategory("place") && (recallsShafts || recallsDecks)
-        ? config.readFootprints?.()
+        ? getFootprints()
         : undefined;
       const footprintCenter = center === undefined ? undefined : { x: center[0]!, y: center[1]!, z: center[2]! };
       if (footprints !== undefined && recallsShafts) {
@@ -4922,12 +4967,14 @@ export function createMinecraftSpatialMemory(
           Math.floor(query.maxPartitions ?? SPATIAL_FACTS_LIMITS.maxPartitionsPerRead)
         )
       );
+      const footprints = config.readFootprints?.();
       const projected = partitionSummaries.projectDimension({
         dim,
         frameRef: query.scope.frameRef,
         currentSessionId: sessionId,
         staleRestoredEvidence: resolved.staleRestoredEvidence,
         ...(query.center === undefined ? {} : { center: query.center }),
+        ...(footprints === undefined ? {} : { footprints }),
         maxPartitions,
       });
       return Object.freeze({

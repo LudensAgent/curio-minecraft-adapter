@@ -555,12 +555,46 @@ function formatExposedBlock(
   return `${entry.block}@(${pos.x},${pos.y},${pos.z}) ${dist.toFixed(0)}m${rel.length > 0 ? ` ${rel}` : ""}`;
 }
 
+const MAX_EXCAVATION_TOOL_WEAR_LAG = 4;
+
+function matchesToolWearLag(
+  record: Record<string, unknown>,
+  previousTool: Record<string, unknown>
+): "exact" | "wear_lag" | "none" {
+  if (
+    record.maxDurability !== previousTool.maxDurability ||
+    record.enchanted !== previousTool.enchanted ||
+    record.customName !== previousTool.customName
+  ) {
+    return "none";
+  }
+  if (record.durabilityUsed === previousTool.durabilityUsed) {
+    return "exact";
+  }
+  const prevUsed = finiteNumber(previousTool.durabilityUsed);
+  const recUsed = finiteNumber(record.durabilityUsed);
+  if (
+    prevUsed === null ||
+    recUsed === null ||
+    recUsed <= prevUsed ||
+    recUsed > prevUsed + MAX_EXCAVATION_TOOL_WEAR_LAG
+  ) {
+    return "none";
+  }
+  const maxDur = finiteNumber(record.maxDurability);
+  if (maxDur !== null && maxDur > 0 && recUsed >= maxDur) {
+    return "none";
+  }
+  return "wear_lag";
+}
+
 function resolveExcavationSlot(
   snapshot: MinecraftObservationSnapshot,
   itemName: string,
   previousTool?: Record<string, unknown>
 ): number | undefined {
-  const matchingSlots: number[] = [];
+  const exactSlots: number[] = [];
+  const wearLagSlots: number[] = [];
   for (const observation of snapshot.observations) {
     const match = /^inventory\.slot\.(\d+)$/.exec(observation.key);
     if (match === null) continue;
@@ -584,12 +618,10 @@ function resolveExcavationSlot(
       continue;
     }
     if (previousTool !== undefined) {
-      if (
-        record.durabilityUsed !== previousTool.durabilityUsed ||
-        record.maxDurability !== previousTool.maxDurability ||
-        record.enchanted !== previousTool.enchanted ||
-        record.customName !== previousTool.customName
-      ) {
+      const wearMatch = matchesToolWearLag(record, previousTool);
+      if (wearMatch === "none") continue;
+      if (wearMatch === "wear_lag") {
+        wearLagSlots.push(slot);
         continue;
       }
     } else if (
@@ -600,20 +632,33 @@ function resolveExcavationSlot(
     ) {
       return undefined;
     }
-    matchingSlots.push(slot);
+    exactSlots.push(slot);
   }
-  if (matchingSlots.length === 0) return undefined;
+  if (exactSlots.length > 0) {
+    if (
+      previousTool !== undefined &&
+      typeof previousTool.slot === "number" &&
+      exactSlots.includes(previousTool.slot)
+    ) {
+      return previousTool.slot;
+    }
+    exactSlots.sort((a, b) => a - b);
+    return (
+      exactSlots.find((slot) => slot >= 36 && slot <= 44) ?? exactSlots[0]
+    );
+  }
+  if (wearLagSlots.length === 0) return undefined;
+  // Post-mine server container_set_slot durability updates can land a tick after
+  // block_change. Follow the delegated tool only when its slot matches or the
+  // wear-lagged candidate is unambiguous; fail closed on multiple candidates.
   if (
     previousTool !== undefined &&
     typeof previousTool.slot === "number" &&
-    matchingSlots.includes(previousTool.slot)
+    wearLagSlots.includes(previousTool.slot)
   ) {
     return previousTool.slot;
   }
-  matchingSlots.sort((a, b) => a - b);
-  return (
-    matchingSlots.find((slot) => slot >= 36 && slot <= 44) ?? matchingSlots[0]
-  );
+  return wearLagSlots.length === 1 ? wearLagSlots[0] : undefined;
 }
 
 function readSnapshotPickaxeCandidates(
@@ -1519,7 +1564,16 @@ export async function excavate(
           activeTool !== undefined
         ) {
           if (activeTool.inventorySlot !== undefined) {
-            activeTool = { item: activeTool.item };
+            const handAfterMove = observedBatchHand(
+              deps.body.captureSnapshot({ includeNotableBlocks: false })
+            );
+            activeTool =
+              handAfterMove !== undefined &&
+              handAfterMove !== null &&
+              handAfterMove.stack.name === activeTool.item &&
+              handAfterMove.hotbarSlot !== undefined
+                ? { item: activeTool.item, inventorySlot: handAfterMove.hotbarSlot }
+                : { item: activeTool.item };
           }
           mainInventoryToolMoved = true;
         }
@@ -2326,15 +2380,16 @@ export async function excavate(
             }
           }
         }
+        let afterMineSnap: MinecraftObservationSnapshot | undefined;
         if (displacedFloorCandidate !== undefined && activeFloorBlock !== undefined && digTool !== undefined) {
-          const afterMine = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          afterMineSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
           const afterFrom = jsonValue(
-            afterMine,
+            afterMineSnap,
             `inventory.slot.${displacedFloorCandidate.fromSlot}`,
             "minecraft.inventory_slot.v1"
           );
           const afterTo = jsonValue(
-            afterMine,
+            afterMineSnap,
             `inventory.slot.${displacedFloorCandidate.toSlot}`,
             "minecraft.inventory_slot.v1"
           );
@@ -2363,10 +2418,19 @@ export async function excavate(
           activeTool !== undefined
         ) {
           // Moving the delegated main-inventory tool into the hotbar equips it
-          // in hand; reuse the held tool on subsequent cells instead of
-          // re-querying the displaced main-inventory source slot.
+          // in hand; follow it to its new hotbar slot when observed so floor
+          // swaps and multi-copy inventories keep the delegated tool pinned.
           if (activeTool.inventorySlot !== undefined) {
-            activeTool = { item: activeTool.item };
+            const handAfterMove = observedBatchHand(
+              afterMineSnap ?? deps.body.captureSnapshot({ includeNotableBlocks: false })
+            );
+            activeTool =
+              handAfterMove !== undefined &&
+              handAfterMove !== null &&
+              handAfterMove.stack.name === activeTool.item &&
+              handAfterMove.hotbarSlot !== undefined
+                ? { item: activeTool.item, inventorySlot: handAfterMove.hotbarSlot }
+                : { item: activeTool.item };
           }
           mainInventoryToolMoved = true;
         }
@@ -2510,6 +2574,16 @@ export async function excavate(
           displacedTool = { ...held, name: held.name };
         }
         const resolvedFloorSlot = activeFloorBlock.inventorySlot ?? resolveExcavationSlot(beforeFloor, activeFloorBlock.item);
+        const displacedToolSwap =
+          displacedTool !== undefined &&
+          typeof displacedTool.slot === "number" &&
+          displacedTool.slot >= 36 &&
+          displacedTool.slot <= 44 &&
+          resolvedFloorSlot !== undefined &&
+          (resolvedFloorSlot < 36 || resolvedFloorSlot > 44) &&
+          displacedTool.name !== activeFloorBlock.item
+            ? { fromSlot: displacedTool.slot, toSlot: resolvedFloorSlot, stack: displacedTool }
+            : undefined;
         let wouldSealDescendingStair = false;
         if (request.mode === "stairs_up" && sealedStairPassage === null) {
           const sx = unit.x > 0.1 ? 1 : unit.x < -0.1 ? -1 : 0;
@@ -2611,13 +2685,14 @@ export async function excavate(
         if (wouldSealDescendingStair && sealedStairPassage === null) {
           sealedStairPassage = Object.freeze({ ...support });
         }
+        let afterFloorSnap: MinecraftObservationSnapshot | undefined;
         if (
           activeFloorBlock.inventorySlot !== undefined &&
           (activeFloorBlock.inventorySlot < 36 ||
             activeFloorBlock.inventorySlot > 44)
         ) {
-          const afterFloor = deps.body.captureSnapshot({ includeNotableBlocks: false });
-          const afterHand = observedBatchHand(afterFloor);
+          afterFloorSnap = deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const afterHand = observedBatchHand(afterFloorSnap);
           if (afterHand === null) {
             // The pinned floor stack just ran out; stop before touching any spare stack.
             floorBlockExhausted = true;
@@ -2655,7 +2730,7 @@ export async function excavate(
                 "minecraft.inventory_slot.v1"
               );
               const nextSlot = jsonValue(
-                afterFloor,
+                afterFloorSnap,
                 `inventory.slot.${hotbarSlot}`,
                 "minecraft.inventory_slot.v1"
               );
@@ -2685,7 +2760,7 @@ export async function excavate(
               };
             } else {
               const sourceAfter = jsonValue(
-                afterFloor,
+                afterFloorSnap,
                 `inventory.slot.${activeFloorBlock.inventorySlot}`,
                 "minecraft.inventory_slot.v1"
               );
@@ -2697,6 +2772,38 @@ export async function excavate(
               if (!stillInSource) {
                 floorBlockExhausted = true;
               }
+            }
+          }
+        }
+        if (displacedToolSwap !== undefined) {
+          const snapAfterFloor =
+            afterFloorSnap ?? deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const afterToTool = jsonValue(
+            snapAfterFloor,
+            `inventory.slot.${displacedToolSwap.toSlot}`,
+            "minecraft.inventory_slot.v1"
+          );
+          if (
+            isRecord(afterToTool) &&
+            afterToTool.name === displacedToolSwap.stack.name &&
+            typeof afterToTool.count === "number" &&
+            afterToTool.count > 0 &&
+            matchesToolWearLag(afterToTool, displacedToolSwap.stack) !== "none"
+          ) {
+            displacedTool = {
+              ...afterToTool,
+              name: displacedToolSwap.stack.name,
+              slot: displacedToolSwap.toSlot,
+            };
+            if (
+              activeTool !== undefined &&
+              activeTool.item === displacedToolSwap.stack.name &&
+              activeTool.inventorySlot !== undefined
+            ) {
+              activeTool = {
+                item: activeTool.item,
+                inventorySlot: displacedToolSwap.toSlot,
+              };
             }
           }
         }

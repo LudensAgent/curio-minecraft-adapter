@@ -212,3 +212,60 @@ test("adapter module exposes MINECRAFT_SPATIAL_RECALL_VOCABULARY through spatial
   assert.equal(bound.recallVocabulary, MINECRAFT_SPATIAL_RECALL_VOCABULARY);
   assert.ok(MINECRAFT_SPATIAL_RECALL_VOCABULARY.length >= 8);
 });
+
+test("partition summaries inject observed footprint biome tags within the 32-tag cap and expose Nether biome recall predicates", async (t) => {
+  const footprints = [
+    { dimension: "the_nether", position: { x: 4, y: 36, z: 4 }, visitedAt: 1_000, stale: false, fromPriorSession: false, biome: "crimson_forest" },
+    { dimension: "the_nether", position: { x: 8, y: 36, z: 6 }, visitedAt: 2_000, stale: false, fromPriorSession: false, biome: "crimson_forest" },
+    { dimension: "the_nether", position: { x: 36, y: 36, z: 4 }, visitedAt: 3_000, stale: false, fromPriorSession: false, biome: "warped_forest" },
+    { dimension: "overworld", position: { x: 4, y: 36, z: 4 }, visitedAt: 4_000, stale: false, fromPriorSession: false, biome: "plains" },
+  ];
+  const harness = await createSpatialHarness({ readFootprints: () => footprints });
+  await harness.memory.initialize();
+  t.after(async () => {
+    await harness.dispose();
+  });
+
+  const scope = harness.memory.createScope("the_nether");
+  const context = contextFor(harness.memory, "the_nether");
+
+  // Section (0,0,2): crimson_forest with 32 distinct block types + 1 lone warped_fungus (must NOT exceed 32 tags or match warped_forest!)
+  const distinctMaterials = Array.from({ length: 32 }, (_, idx) => `block_kind_${idx}`);
+  const observations = [
+    ...distinctMaterials.map((name, idx) =>
+      blockObservation({ x: idx % 16, y: 34 + Math.floor(idx / 16), z: 2 }, name)
+    ),
+    blockObservation({ x: 4, y: 36, z: 4 }, "warped_fungus"),
+    blockObservation({ x: 36, y: 35, z: 4 }, "warped_nylium"),
+    blockObservation({ x: 36, y: 36, z: 4 }, "air"),
+  ];
+  await harness.memory.ingestSnapshot(snapshotOf(observations, { dimension: "the_nether" }));
+
+  const res = await harness.memory.readPartitionSummaries({ scope }, context);
+  const byId = new Map(res.summaries.map((s) => [s.partitionId, s]));
+
+  const crimson = byId.get("section:0,0,2");
+  assert.ok(crimson !== undefined, "expected section:0,0,2");
+  assert.equal(crimson.tags?.["biome:crimson_forest"], 2);
+  assert.equal(crimson.tags?.["biome:plains"], undefined, "other dimension footprints must not leak");
+  assert.ok(
+    Object.keys(crimson.tags ?? {}).length <= 32,
+    `merged tags must respect maxTagsPerSummary=32, got ${Object.keys(crimson.tags ?? {}).length}`
+  );
+
+  const warped = byId.get("section:2,0,2");
+  assert.ok(warped !== undefined, "expected section:2,0,2");
+  assert.equal(warped.tags?.["biome:warped_forest"], 1);
+  assert.equal(warped.tags?.warped_nylium, 1);
+
+  const warpedConcept = MINECRAFT_SPATIAL_RECALL_VOCABULARY.find((c) => c.concept === "warped_forest");
+  assert.ok(warpedConcept !== undefined, "expected warped_forest recall concept");
+  assert.ok(warpedConcept.aliases.includes("诡异森林"));
+  assert.ok(warpedConcept.predicate.includeTags?.includes("biome:warped_forest"));
+  assert.ok(warpedConcept.predicate.includeTags?.includes("warped_nylium"));
+  assert.equal(
+    warpedConcept.predicate.includeTags?.includes("warped_fungus"),
+    false,
+    "lone warped_fungus must NOT be treated as a warped_forest biome confirmation tag"
+  );
+});

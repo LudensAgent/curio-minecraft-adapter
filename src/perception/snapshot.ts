@@ -368,6 +368,13 @@ export interface CaptureMinecraftSnapshotInput {
   readonly deflecting?: boolean | null;
   /** Why a non-online capture has no world view; defaults to offline. */
   readonly unavailableReason?: "starting" | "closing" | "offline";
+  /**
+   * True after a dimension switch (`game` packet) until the destination
+   * dimension's first `spawn`/`forcedMove` position packet settles.
+   * Suppresses previous-dimension pose readings so cross-dimension
+   * coordinates are never emitted under the new dimension.
+   */
+  readonly posePendingDimensionSync?: boolean;
   readonly options?: MinecraftSnapshotOptions;
 }
 
@@ -4448,9 +4455,26 @@ export function captureMinecraftSnapshot(
   const entity = selfEntityView(bot);
   const selfEntityId = input.selfEntityId ?? selfEntityIdOf(bot);
   const { leashHolders } = input;
-  const position = entity === null ? null : vec3OrNull(entity.position);
-  const eyeHeight = entity === null ? null : finiteNumberOrNull(entity.eyeHeight);
-  observations.push(selfVec3("self.position", "self.position", entity?.position, "bot.entity.position", observedAt));
+  const posePendingSync = input.posePendingDimensionSync === true;
+  const poseSyncDiagnostic = "waiting for post-dimension-change position sync";
+  const position = posePendingSync || entity === null ? null : vec3OrNull(entity.position);
+  const eyeHeight = posePendingSync || entity === null ? null : finiteNumberOrNull(entity.eyeHeight);
+  observations.push(
+    posePendingSync
+      ? observation(
+          {
+            key: "self.position",
+            subject: { kind: "self" },
+            propertyName: "self.position",
+            origin: "local_sensor",
+            method: "bot.entity.position",
+            status: "unknown",
+            diagnostic: poseSyncDiagnostic,
+          },
+          observedAt
+        )
+      : selfVec3("self.position", "self.position", entity?.position, "bot.entity.position", observedAt)
+  );
   if (position !== null && eyeHeight !== null) {
     const eye = Object.freeze({ x: position.x, y: position.y + eyeHeight, z: position.z });
     observations.push(
@@ -4476,20 +4500,75 @@ export function captureMinecraftSnapshot(
           origin: "local_sensor",
           method: "bot.entity.eyeHeight",
           status: "unknown",
+          ...(posePendingSync ? { diagnostic: poseSyncDiagnostic } : {}),
         },
         observedAt
       )
     );
   }
-  observations.push(selfVec3("self.velocity", "self.velocity", entity?.velocity, "bot.entity.velocity", observedAt));
   observations.push(
-    numberObservation("self.yaw", { kind: "self" }, "self.yaw", "local_sensor", "bot.entity.yaw", entity?.yaw, "radian", observedAt)
+    posePendingSync
+      ? observation(
+          {
+            key: "self.velocity",
+            subject: { kind: "self" },
+            propertyName: "self.velocity",
+            origin: "local_sensor",
+            method: "bot.entity.velocity",
+            status: "unknown",
+            diagnostic: poseSyncDiagnostic,
+          },
+          observedAt
+        )
+      : selfVec3("self.velocity", "self.velocity", entity?.velocity, "bot.entity.velocity", observedAt)
   );
   observations.push(
-    numberObservation("self.pitch", { kind: "self" }, "self.pitch", "local_sensor", "bot.entity.pitch", entity?.pitch, "radian", observedAt)
+    posePendingSync
+      ? observation(
+          {
+            key: "self.yaw",
+            subject: { kind: "self" },
+            propertyName: "self.yaw",
+            origin: "local_sensor",
+            method: "bot.entity.yaw",
+            status: "unknown",
+            diagnostic: poseSyncDiagnostic,
+          },
+          observedAt
+        )
+      : numberObservation("self.yaw", { kind: "self" }, "self.yaw", "local_sensor", "bot.entity.yaw", entity?.yaw, "radian", observedAt)
   );
   observations.push(
-    booleanObservation("self.on_ground", { kind: "self" }, "self.on_ground", "local_sensor", "bot.entity.onGround", entity?.onGround, observedAt)
+    posePendingSync
+      ? observation(
+          {
+            key: "self.pitch",
+            subject: { kind: "self" },
+            propertyName: "self.pitch",
+            origin: "local_sensor",
+            method: "bot.entity.pitch",
+            status: "unknown",
+            diagnostic: poseSyncDiagnostic,
+          },
+          observedAt
+        )
+      : numberObservation("self.pitch", { kind: "self" }, "self.pitch", "local_sensor", "bot.entity.pitch", entity?.pitch, "radian", observedAt)
+  );
+  observations.push(
+    posePendingSync
+      ? observation(
+          {
+            key: "self.on_ground",
+            subject: { kind: "self" },
+            propertyName: "self.on_ground",
+            origin: "local_sensor",
+            method: "bot.entity.onGround",
+            status: "unknown",
+            diagnostic: poseSyncDiagnostic,
+          },
+          observedAt
+        )
+      : booleanObservation("self.on_ground", { kind: "self" }, "self.on_ground", "local_sensor", "bot.entity.onGround", entity?.onGround, observedAt)
   );
   observations.push(
     numberObservation("self.health", { kind: "self" }, "self.health", "reported", "update_health", bot.health, undefined, observedAt)

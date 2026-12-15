@@ -6,6 +6,7 @@ import { openSpatialSession } from "@ludensagent/minecraft-3d-memory/storage/sql
 
 import { createSpatialFactsBridge } from "@ludensagent/cognitive-resources/spatial";
 
+import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { createMinecraftSpatialMemory } from "../src/spatial/index.ts";
 import { readSpatialVisionCell } from "../src/spatial/memory.ts";
 import { ResourcePatchIndex, packPatchOffsets, unpackPatchOffsets } from "../src/spatial/resource-patches.ts";
@@ -15,6 +16,7 @@ import {
   isResourceAnchorBlock,
   resourceMergeRadius,
 } from "../src/spatial/semantics.ts";
+import { createCapabilityBody } from "./fixtures/capability-body.ts";
 
 import {
   actionResult,
@@ -1391,5 +1393,47 @@ test("open_water anchors index 3x3+ DDA-visible water surfaces while ignoring 1x
   assert.deepEqual(
     findUnmatchedExplicitQueryTargets("water iron_ore", [{ label: "open_water" }, { label: "iron_ore" }], [{ label: "open_water", count: 1 }, { label: "iron_ore", count: 1 }]),
     []
+  );
+});
+
+test("warped_fungus and crimson_fungus anchors surface nearby observed biome and factual disambiguation in memory and spatial.query", async (t) => {
+  const footprints = [
+    { dimension: "the_nether", position: { x: -106, y: 51, z: -170 }, visitedAt: BASE_TIME, stale: false, fromPriorSession: false, biome: "crimson_forest" },
+  ];
+  const { memory, dispose } = await createSpatialHarness({ readFootprints: () => footprints });
+  t.after(dispose);
+  await memory.initialize();
+  const netherCtx = contextFor(memory, "the_nether");
+
+  await memory.ingestSnapshot(snapshotOf([
+    // Lone warped_fungus observed inside crimson_forest (within 24m of crimson_forest footprint).
+    blockObservation({ x: -106, y: 51, z: -174 }, "warped_fungus", { observedAt: BASE_TIME + 10 }),
+    // Distant crimson_fungus seen far from any footprint (>24m).
+    blockObservation({ x: 80, y: 51, z: 80 }, "crimson_fungus", { observedAt: BASE_TIME + 20 }),
+  ], { dimension: "the_nether", capturedAt: BASE_TIME + 20 }));
+
+  const warpedAnchors = await memory.searchAnchors({ scope: netherCtx.spatialScope, query: "warped" }, netherCtx);
+  assert.equal(warpedAnchors.anchors.length, 1);
+  assert.equal(warpedAnchors.anchors[0]?.label, "warped_fungus");
+  assert.match(warpedAnchors.anchors[0]?.note ?? "", /(?:^|;\s*)near observed biome crimson_forest; lone warped_fungus/);
+
+  const crimsonAnchors = await memory.searchAnchors({ scope: netherCtx.spatialScope, query: "crimson_fungus" }, netherCtx);
+  assert.equal(crimsonAnchors.anchors.length, 1);
+  assert.match(crimsonAnchors.anchors[0]?.note ?? "", /lone crimson_fungus can also grow in the other Nether forest/);
+
+  const body = createCapabilityBody({
+    dimension: "the_nether",
+    position: { x: -100.5, y: 51, z: -170.5 },
+  });
+  const caps = createMinecraftCapabilities({
+    body,
+    spatial: memory,
+  });
+  const queried = await caps.querySpatial({ mode: "anchors", query: "warped" });
+  assert.equal(queried.status, "completed", queried.summary);
+  assert.ok(queried.summary.includes("[biome~crimson_forest]"), queried.summary);
+  assert.ok(
+    queried.summary.includes("lone warped_fungus/crimson_fungus can spawn naturally in the other Nether forest"),
+    queried.summary
   );
 });

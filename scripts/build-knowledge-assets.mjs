@@ -206,6 +206,14 @@ const FORTRESS_ADDITIONS = `
 - **室内走廊与窗户**：标准直廊由下界砖围合，内部宽 3 格、净高 4 格。外宽 5 格，含两层地板和一层顶板共高 7 格。两侧墙上间隔排列宽 1 格、高 2 格的下界砖栅栏（\`nether_brick_fence\`）窗格，窗格底边与地板表面之间相隔 1 格。带栅栏装饰的入口房连接室外桥段与室内走廊，楼梯组件连接不同高度的通道。
 - **烈焰人刷怪笼平台**：这一室外组件接在桥段或路口出口，入口的三层砖台阶通向高出相接桥面 3 格的露天下界砖平台。两侧和后缘有下界砖栅栏护栏，台阶一端开口。平台中央固定生成一个烈焰人刷怪笼（\`spawner\`）。
 - **下界疣楼梯房与熔岩井房**：下界疣楼梯房的下界砖楼梯连接高差 8 格的上下层走廊，楼梯底部两侧各有一块 2×5 格的灵魂沙种植床和其上的下界疣。熔岩井位于连接桥段与走廊的入口房中央，井口为 1×1 格，井口有一格熔岩源，下方为竖井。室内走廊的左转和右转组件各有 1/3 的概率在角落生成战利品箱。
+
+## chest-loot | 下界要塞战利品箱掉落表（\`nether_bridge\`）
+
+Java 1.20.1 下界要塞室内走廊角落箱子使用原版战利品表 \`minecraft:chests/nether_bridge\`：
+
+- **主奖池**（每次开箱随机抽取 \`2–4\` 次）：\`diamond\`（1–3）、\`iron_ingot\`（1–5）、\`gold_ingot\`（1–3）、\`golden_sword\`（1）、\`golden_chestplate\`（1）、\`flint_and_steel\`（1）、\`nether_wart\`（3–7）、\`saddle\`（1）、\`golden_horse_armor\`（1）、\`iron_horse_armor\`（1）、\`diamond_horse_armor\`（1）、\`obsidian\`（2–4）。
+- **锻造模板附加池**：\`rib_armor_trim_smithing_template\`（肋骨盔甲纹饰锻造模板，每箱 \`1/15\` 概率产出 1 个）。
+- **明确不含的物品**：\`chests/nether_bridge\` 战利品表**不包含** \`ender_pearl\`（末影珍珠）、\`blaze_rod\`（烈焰棒）或 \`ancient_debris\`（远古残骸）。末影珍珠的原版获取渠道见[末影珍珠、末影之眼与定位消耗](knowledge:ender-pearls-and-eyes)。
 `;
 
 /**
@@ -256,9 +264,16 @@ function renderAsset({ file, metadata, body }) {
   });
 
   if (metadata.id === "blazes-and-fortresses") {
-    aliases.push("桥墩", "支柱", "砖栏", "下界砖栅栏", "走廊", "刷怪笼平台", "楼梯", "nether_bricks", "nether_brick_fence");
+    aliases.push(
+      "桥墩", "支柱", "砖栏", "下界砖栅栏", "走廊", "刷怪笼平台", "楼梯", "nether_bricks", "nether_brick_fence",
+      "要塞箱子", "要塞宝箱", "战利品箱", "nether_bridge", "fortress chest", "chest loot", "马铠", "鞍", "肋骨纹饰",
+      "ender_pearl", "末影珍珠"
+    );
     mechanism = `${mechanism}\n${FORTRESS_ADDITIONS.trimEnd()}`;
-    sourceLines.push("- Mojang Java 1.20.1 server: `NetherFortressPieces` and `StructurePiece` — https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar");
+    sourceLines.push(
+      "- Mojang Java 1.20.1 server: `NetherFortressPieces` and `StructurePiece` — https://piston-data.mojang.com/v1/objects/84194a2f286ef7c14ed7ce0090dba59902951553/server.jar",
+      "- Vanilla Java 1.20.1: chests/nether_bridge — https://github.com/misode/mcmeta/blob/1.20.1-data/data/minecraft/loot_tables/chests/nether_bridge.json"
+    );
   }
   if (metadata.id === "tree-planting") {
     aliases.push("苹果", "木棍", "剪刀", "apple", "stick", "shears", "oak_leaves", "dark_oak_leaves");

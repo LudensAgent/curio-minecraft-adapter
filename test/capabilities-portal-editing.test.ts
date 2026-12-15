@@ -2873,3 +2873,230 @@ test("excavate protects suspended elevated walkways over open drops and classifi
     });
   }
 });
+
+test("excavate tracks pinned main-inventory tool across floorBlock swaps and delayed post-mine durability updates without touching spare copies", async (t) => {
+  type SlotEntry = { name: string; count: number; durabilityUsed?: number; maxDurability?: number };
+  const attachInventoryOverlay = (
+    body: ReturnType<typeof createCapabilityBody>,
+    slots: Map<number, SlotEntry>,
+    getHeldSlot: () => number
+  ) => {
+    const origCapture = body.captureSnapshot.bind(body);
+    body.captureSnapshot = (options) => {
+      const snap = origCapture(options);
+      const filtered = snap.observations.filter(
+        (obs) => obs.key !== "self.held_item" && !/^inventory\.slot\.\d+$/.test(obs.key)
+      );
+      const heldSlot = getHeldSlot();
+      const held = slots.get(heldSlot);
+      filtered.push({
+        key: "self.held_item",
+        subject: { kind: "self" as const },
+        property: { namespace: "minecraft" as const, name: "self.held_item" },
+        origin: "local_sensor" as const,
+        method: "test.overlay",
+        status: "observed" as const,
+        observedAt: snap.capturedAt,
+        evidenceRef: "self.held_item",
+        value: {
+          type: "json" as const,
+          schemaId: "minecraft.inventory_slot.v1",
+          value: held === undefined ? null : { ...held, slot: heldSlot },
+        },
+      });
+      for (let s = 9; s <= 44; s += 1) {
+        const entry = slots.get(s);
+        filtered.push({
+          key: `inventory.slot.${s}`,
+          subject: { kind: "self" as const },
+          property: { namespace: "minecraft" as const, name: `inventory.slot.${s}` },
+          origin: "local_sensor" as const,
+          method: "test.overlay",
+          status: "observed" as const,
+          observedAt: snap.capturedAt,
+          evidenceRef: `inventory.slot.${s}`,
+          value: {
+            type: "json" as const,
+            schemaId: "minecraft.inventory_slot.v1",
+            value: entry === undefined ? null : { ...entry, slot: s },
+          },
+        });
+      }
+      return { ...snap, observations: Object.freeze(filtered) };
+    };
+  };
+
+  await t.test("two iron_pickaxes + main-inventory tool + floorBlock + delayed +1 durability lag completes all steps cleanly", async () => {
+    const slots = new Map<number, SlotEntry>([
+      [18, { name: "iron_pickaxe", count: 1, durabilityUsed: 10, maxDurability: 250 }],
+      [41, { name: "iron_pickaxe", count: 1, durabilityUsed: 120, maxDurability: 250 }],
+      [43, { name: "cobblestone", count: 32 }],
+    ]);
+    let heldSlot = 43;
+    const blocks = new Map<string, string>();
+    const keyOf = (x: number, y: number, z: number) => `${x},${y},${z}`;
+    const readBlock = (x: number, y: number, z: number): string => {
+      const override = blocks.get(keyOf(x, y, z));
+      if (override !== undefined) return override;
+      if (x === 0 && z === 0 && y === 63) return "netherrack";
+      if ((z === -1 || z === -2) && x === 0 && y === 63) return "air";
+      if ((z === -1 || z === -2) && x === 0 && (y === 64 || y === 65)) return "netherrack";
+      if ((z === -1 || z === -2) && x === 0 && y === 66) return "netherrack";
+      if (y <= 62) return "netherrack";
+      return "air";
+    };
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blockAt: readBlock,
+    });
+    attachInventoryOverlay(body, slots, () => heldSlot);
+
+    const mineToolRequests: Array<{ item: string; inventorySlot?: number }> = [];
+    const origMine = body.actions.mineCell.bind(body.actions);
+    let pendingDurabilityLag = 0;
+    body.actions.mineCell = async (req) => {
+      if (req.tool !== undefined) {
+        mineToolRequests.push({ item: req.tool.item, inventorySlot: req.tool.inventorySlot });
+        // Reject unpinned tool when two iron_pickaxes exist, reproducing primitives.ts inventory_slot_required.
+        if (req.tool.inventorySlot === undefined) {
+          return {
+            actionId: "mine-reject",
+            actionType: "mine_cell",
+            status: "rejected",
+            stopReason: "inventory_slot_required",
+            sdkOutcome: "not_invoked",
+            summary: "multiple matching stacks exist; pass inventorySlot",
+            beforeCaptureId: "b",
+            afterCaptureId: "a",
+            startedAt: 1,
+            completedAt: 2,
+          };
+        }
+        const src = req.tool.inventorySlot;
+        assert.notEqual(src, 41, "must never switch to the spare pickaxe in slot 41");
+        if (src < 36) {
+          const moving = slots.get(src);
+          const displaced = slots.get(heldSlot);
+          if (moving !== undefined) slots.set(heldSlot, moving);
+          else slots.delete(heldSlot);
+          if (displaced !== undefined) slots.set(src, displaced);
+          else slots.delete(src);
+        } else {
+          heldSlot = src;
+        }
+        // Simulate server set_slot durability lag: do NOT increment immediately;
+        // increment will land during the subsequent floor placement / step move.
+        pendingDurabilityLag += 1;
+      }
+      blocks.set(keyOf(req.position.x, req.position.y, req.position.z), "air");
+      return origMine(req);
+    };
+    const origPlace = body.actions.placeCell.bind(body.actions);
+    body.actions.placeCell = async (req) => {
+      assert.ok(req.inventorySlot !== undefined, "floorBlock placement must stay pinned");
+      const src = req.inventorySlot;
+      if (src < 36) {
+        const moving = slots.get(src);
+        const displaced = slots.get(heldSlot);
+        if (moving !== undefined) slots.set(heldSlot, moving);
+        else slots.delete(heldSlot);
+        if (displaced !== undefined) slots.set(src, displaced);
+        else slots.delete(src);
+      } else {
+        heldSlot = src;
+      }
+      const floor = slots.get(heldSlot);
+      if (floor !== undefined) {
+        floor.count -= 1;
+      }
+      // Deliver the delayed server set_slot durability tick to the delegated pickaxe during placeCell!
+      if (pendingDurabilityLag > 0) {
+        for (const [slot, item] of slots) {
+          if (slot !== 41 && item.name === "iron_pickaxe" && item.durabilityUsed !== undefined) {
+            item.durabilityUsed += pendingDurabilityLag;
+            pendingDurabilityLag = 0;
+            break;
+          }
+        }
+      }
+      blocks.set(keyOf(req.position.x, req.position.y, req.position.z), req.item);
+      return origPlace(req);
+    };
+    const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+    body.actions.walkWaypoints = async ({ waypoints }) => {
+      for (const point of waypoints) body.setPosition(point);
+      return { ...movementReceipt, actionType: "walk_waypoints" };
+    };
+
+    const result = await capabilities(body).excavate({
+      direction: "N",
+      mode: "tunnel",
+      length: 2,
+      authorization: { edit: true, maxActions: 16 },
+      tool: { item: "iron_pickaxe", inventorySlot: 18 },
+      floorBlock: { item: "cobblestone", inventorySlot: 43 },
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.stepsCompleted, 2);
+    assert.equal(mineToolRequests.length, 4);
+    assert.ok(
+      mineToolRequests.every((req) => req.inventorySlot !== undefined && req.inventorySlot !== 41),
+      `every mineCell call must stay pinned to the delegated pickaxe: ${JSON.stringify(mineToolRequests)}`
+    );
+  });
+
+  await t.test("ambiguous wear-lagged duplicate pickaxes without a matching slot fail closed", async () => {
+    const slots = new Map<number, SlotEntry>([
+      [36, { name: "iron_pickaxe", count: 1, durabilityUsed: 10, maxDurability: 250 }],
+      [38, { name: "iron_pickaxe", count: 1, durabilityUsed: 11, maxDurability: 250 }],
+      [37, { name: "cobblestone", count: 32 }],
+    ]);
+    let heldSlot = 36;
+    const blocks = new Map<string, string>();
+    const keyOf = (x: number, y: number, z: number) => `${x},${y},${z}`;
+    const body = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      blockAt: (x, y, z) => {
+        const override = blocks.get(keyOf(x, y, z));
+        if (override !== undefined) return override;
+        if (x === 0 && z === 0 && y === 63) return "netherrack";
+        if ((z === -1 || z === -2) && x === 0 && y === 63) return "air";
+        if ((z === -1 || z === -2) && x === 0 && (y === 64 || y === 65)) return "netherrack";
+        if ((z === -1 || z === -2) && x === 0 && y === 66) return "netherrack";
+        if (y <= 62) return "netherrack";
+        return "air";
+      },
+    });
+    attachInventoryOverlay(body, slots, () => heldSlot);
+    const origMine = body.actions.mineCell.bind(body.actions);
+    body.actions.mineCell = async (req) => {
+      blocks.set(keyOf(req.position.x, req.position.y, req.position.z), "air");
+      return origMine(req);
+    };
+    const origPlace = body.actions.placeCell.bind(body.actions);
+    body.actions.placeCell = async (req) => {
+      heldSlot = 37;
+      // Move the previously held pickaxe off slot 36 into slot 20 AND drift its durability
+      // so both slot 20 and slot 38 look like +1 wear-lag candidates with neither at slot 36.
+      const moved = slots.get(36)!;
+      slots.delete(36);
+      slots.set(20, { ...moved, durabilityUsed: 11 });
+      blocks.set(keyOf(req.position.x, req.position.y, req.position.z), req.item);
+      return origPlace(req);
+    };
+    const movementReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+    body.actions.walkWaypoints = async ({ waypoints }) => {
+      for (const point of waypoints) body.setPosition(point);
+      return { ...movementReceipt, actionType: "walk_waypoints" };
+    };
+    const result = await capabilities(body).excavate({
+      direction: "N",
+      mode: "tunnel",
+      length: 2,
+      authorization: { edit: true, maxActions: 16 },
+      floorBlock: { item: "cobblestone", inventorySlot: 37 },
+    });
+    assert.equal(result.status, "partial", result.summary);
+    assert.equal(result.stopReason, "tool_no_longer_held", result.summary);
+  });
+});

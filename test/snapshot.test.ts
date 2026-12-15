@@ -4669,3 +4669,83 @@ test("status_summary surfaces last_death within 5-minute TTL and clears on disco
   assert.equal(whileOffline.onlineState, "offline");
   assert.equal(byKey(whileOffline).get("self.status_summary"), undefined);
 });
+
+test("dimension transition suppresses stale previous-dimension pose until forcedMove or spawn settles destination pose", async () => {
+  let clockMs = NOW;
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => clockMs });
+  await start(adapter, transport);
+  const bot = transport.bots[0]!;
+  Object.assign(bot, {
+    health: 20,
+    food: 20,
+    isAlive: true,
+    game: { dimension: "overworld" },
+    entity: {
+      id: 1,
+      position: { x: -131.5, y: 72, z: 111.5 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 1.2,
+      pitch: 0.1,
+      eyeHeight: 1.62,
+      onGround: true,
+    },
+    blockAt: () => ({ name: "grass_block", biome: { name: "plains" } }),
+  });
+
+  // Baseline in overworld observes position and biome normally.
+  const inOverworld = byKey(adapter.captureSnapshot());
+  assert.equal(inOverworld.get("self.position")?.status, "observed");
+  assert.equal(inOverworld.get("self.biome")?.value?.type, "string");
+
+  // Same-dimension death must NOT hide self.position.
+  clockMs += 1_000;
+  bot.health = 0;
+  bot.emit("death");
+  const whileDeadSameDim = byKey(adapter.captureSnapshot());
+  assert.equal(whileDeadSameDim.get("self.position")?.status, "observed");
+  bot.health = 20;
+  bot.emit("spawn");
+
+  // Portal dimension switch: Mineflayer switches bot.game.dimension BEFORE destination position arrives.
+  clockMs += 1_000;
+  bot.game = { dimension: "the_nether" };
+  bot.emit("game");
+  const duringTransition = adapter.captureSnapshot();
+  assert.equal(duringTransition.dimension, "the_nether");
+  const duringMap = byKey(duringTransition);
+  for (const key of ["self.position", "self.eye_position", "self.velocity", "self.yaw", "self.pitch", "self.on_ground"] as const) {
+    assert.equal(duringMap.get(key)?.status, "unknown", `expected ${key} unknown during dimension transition`);
+  }
+  assert.equal(duringMap.get("self.biome"), undefined, "stale overworld biome must not emit under the_nether");
+  const transitionSummary = duringMap.get("self.status_summary")?.value;
+  assert.equal(transitionSummary?.type, "string");
+  assert.equal(transitionSummary.value.includes("-131"), false, transitionSummary.value);
+
+  // Destination position arrives via forcedMove -> pose settles cleanly in the_nether.
+  clockMs += 500;
+  bot.entity = {
+    id: 1,
+    position: { x: -11.5, y: 34, z: 28.5 },
+    velocity: { x: 0, y: 0, z: 0 },
+    yaw: 0,
+    pitch: 0,
+    eyeHeight: 1.62,
+    onGround: true,
+  };
+  bot.blockAt = () => ({ name: "netherrack", biome: { name: "crimson_forest" } });
+  bot.emit("forcedMove");
+  const afterSettle = adapter.captureSnapshot();
+  assert.equal(afterSettle.dimension, "the_nether");
+  const settledMap = byKey(afterSettle);
+  assert.equal(settledMap.get("self.position")?.status, "observed");
+  assert.deepEqual(settledMap.get("self.position")?.value, {
+    type: "json",
+    schemaId: "minecraft.vec3.v1",
+    value: { x: -11.5, y: 34, z: 28.5 },
+  });
+  assert.equal(settledMap.get("self.on_ground")?.status, "observed");
+  assert.deepEqual(settledMap.get("self.biome")?.value, { type: "string", value: "crimson_forest" });
+
+  bot.emit("end", "done");
+});

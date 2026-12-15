@@ -2004,8 +2004,10 @@ export async function querySpatial(
               return ` [${countPrefix}seen ${ageLabel}]`;
             })()
           : "";
+        const biomeMatch = anchor.note?.match(/(?:^|;\s*)near observed biome ([a-z0-9_]+)/i);
+        const biomeTag = biomeMatch !== null && biomeMatch !== undefined ? ` [biome~${biomeMatch[1]}]` : "";
         if (anchor.position !== undefined) {
-          return `${anchor.label}@(${x},${y},${z})${distText}${mobAgeText}${frontierText}${originText}${ledgerText}${staleText}${corridorText}`;
+          return `${anchor.label}@(${x},${y},${z})${distText}${mobAgeText}${biomeTag}${frontierText}${originText}${ledgerText}${staleText}${corridorText}`;
         }
         const radius = anchor.approximateRadius!;
         const count = anchor.observedCount ?? anchor.patchCount ?? 1;
@@ -2013,7 +2015,7 @@ export async function querySpatial(
         const kind = radius >= 16 ? "patch" : "vein";
         const spanText = span === undefined ? "" : `, span ${span.x}x${span.y}x${span.z}m`;
         const scaleTag = count === 1 ? "[single=1, 1x1x1m]" : `[${kind}=${count}${spanText}]`;
-        return `${anchor.label}~near(${x},${y},${z})±${radius}m${scaleTag}${distText}${frontierText}${originText}${staleText}${corridorText}`;
+        return `${anchor.label}~near(${x},${y},${z})±${radius}m${scaleTag}${biomeTag}${distText}${frontierText}${originText}${staleText}${corridorText}`;
       })
       .join(", ");
     const moreAnchors = anchors.length > shownAnchors.length
@@ -2040,6 +2042,11 @@ export async function querySpatial(
         : totalMatched > 0
           ? `${matchesText}, no anchors in preview`
           : `no observed anchors found in ${currentDim}${truncated ? " (truncated)" : ""}${shaftHint}`;
+    const fungusBiomeHint = shownAnchors.some(
+      (anchor) => anchor.label === "warped_fungus" || anchor.label === "crimson_fungus"
+    )
+      ? "; note: lone warped_fungus/crimson_fungus can spawn naturally in the other Nether forest (confirm forest biome via warped_nylium/crimson_nylium, *_stem, or self.biome)"
+      : "";
     const approximateHint = anchors.some((anchor) => anchor.precision === "approximate")
       ? "; note: ~near(x,y,z)±Rm shows samplePosition=(x,y,z) (closest remembered member block in that area — do NOT pass approximateCenter to block.mine/container.open without live verification; target samplePosition with move.travel_to using reach-block or arrival.allowFrontier: true, then verify live; [single=1] = isolated single block, [patch=N]/[vein=N] = multi-block cluster)"
       : "";
@@ -2057,7 +2064,7 @@ export async function querySpatial(
     // Lead with corridor recall so downstream summary truncation cannot clip the
     // measured shaft bottoms behind a long anchor list.
     const corridorLead = corridorRecallText === "" ? "" : `${corridorRecallText.slice(2)}; `;
-    const summary = `spatial.query (${filterLabel}): ${corridorLead}${preview}${countsText === "" ? "" : `, counts: ${countsText}`}${trackedMobHint}${approximateHint}`;
+    const summary = `spatial.query (${filterLabel}): ${corridorLead}${preview}${countsText === "" ? "" : `, counts: ${countsText}`}${trackedMobHint}${fungusBiomeHint}${approximateHint}`;
 
     return Object.freeze({
       ...capabilityResultBase(context, {

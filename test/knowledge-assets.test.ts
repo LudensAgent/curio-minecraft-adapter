@@ -545,6 +545,21 @@ test("Java 1.20.1 P0 and P1 wiki knowledge assets are factual, version-scoped, a
       ],
       aliases: ["岩浆湖", "熔岩湖", "lava"],
     },
+    {
+      assetId: "blazes-and-fortresses",
+      sectionId: "chest-loot",
+      facts: [
+        [
+          "Java 1.20.1 chests/nether_bridge pool items",
+          /minecraft:chests\/nether_bridge[\s\S]*diamond[\s\S]*nether_wart[\s\S]*saddle[\s\S]*rib_armor_trim_smithing_template/,
+        ],
+        [
+          "explicitly excludes ender_pearl from nether_bridge fortress chest loot",
+          /不包含[\s\S]*ender_pearl/,
+        ],
+      ],
+      aliases: ["要塞箱子", "nether_bridge", "fortress chest", "ender_pearl"],
+    },
   ];
 
   for (const { assetId, sectionId, facts, aliases } of specs) {

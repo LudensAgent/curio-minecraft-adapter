@@ -750,6 +750,7 @@ interface Connection {
   readonly handlers: ConnectionHandlers;
   detachEquipment?: () => void;
   dimensionPoseSettled: boolean;
+  dimensionTransitionPendingPose: boolean;
 }
 
 function normalizedOxygenOf(bot: unknown): number | null {
@@ -1934,6 +1935,7 @@ export function createMinecraftAdapter(
     };
     const settleDimensionPose = () => {
       if (!isActive(connection) || state !== "ready") return;
+      connection.dimensionTransitionPendingPose = false;
       connection.dimensionPoseSettled =
         observedDimension !== UNKNOWN_DIMENSION && (finiteOrNull(bot.health) ?? 20) > 0;
     };
@@ -1941,6 +1943,7 @@ export function createMinecraftAdapter(
       token,
       bot,
       dimensionPoseSettled: false,
+      dimensionTransitionPendingPose: false,
       handlers: {
         spawn: () => {
           if (!isActive(connection) || eventsClosing) return;
@@ -1974,6 +1977,7 @@ export function createMinecraftAdapter(
           ) {
             // Mineflayer keeps the old grounded pose until the destination position arrives.
             connection.dimensionPoseSettled = false;
+            connection.dimensionTransitionPendingPose = true;
             lastItemBreakSoundAt = -Infinity;
             clearProximityTracking();
             actionRuntime.abortActive(
@@ -2688,6 +2692,9 @@ export function createMinecraftAdapter(
       ...(bot === null ? {} : { floating: actionRuntime.port.floating, deflecting: actionRuntime.port.deflecting }),
       ...(bot === null ? {} : { leashHolders: leashTracker.snapshot() }),
       ...(bot === null ? {} : { personalRespawn, lastDeath: lastDeathFact }),
+      ...(active?.dimensionTransitionPendingPose === true
+        ? { posePendingDimensionSync: true }
+        : {}),
       ...(onlineState === "online" ? {} : { unavailableReason }),
       ...(options === undefined ? {} : { options }),
     };
