@@ -6594,6 +6594,17 @@ export function createMinecraftNavigation(
           state.lastStopDetail = searchStopDetail(search, feet);
           if (intent.kind === "explore") {
             if (search.status === "BUDGET_EXHAUSTED") {
+              const frontierFailure = await handleExploreNoPath(
+                state,
+                intent,
+                search.status,
+                signal
+              );
+              if (frontierFailure === null) {
+                state.lastStopDetail = null;
+                state.lastEditDiagnostic = null;
+                continue;
+              }
               if (
                 exhaustedSearchField(state.limits, state.used) === null &&
                 scheduleRemaining(state) > 0 &&
@@ -6738,6 +6749,7 @@ export function createMinecraftNavigation(
               throw new NavigationStop(failure.status, failure.reason);
             }
             state.lastStopDetail = null;
+            state.lastEditDiagnostic = null;
             continue;
           }
           if (shaftWaypoint === undefined && (targetBlocker != null || exactFeet) &&
@@ -8660,11 +8672,9 @@ export function createMinecraftNavigation(
           const { x: ux, y: uy, z: uz } = probeResult.direction;
           const editAction = intent.kind === "travel" ? "move.travel_to" : "move.explore_toward";
           const diag =
-            `solid_terrain_ahead: observed >=${probeResult.observedSolidDepth} blocks of continuous solid rock ` +
-            `along (${ux},${uy},${uz}) with no open cavity behind it ` +
-            `(remaining horiz=${remainingHoriz}m, dy=${remainingDy}); ` +
-            `${editAction} editAuthorization clears thin obstacles (<=${THIN_BARRIER_MAX_DEPTH} blocks) ` +
-            `or bridges gaps; continuous rock excavation is outside ${editAction} scope (block.excavate)`;
+            `solid_terrain_ahead: >=${probeResult.observedSolidDepth} blocks solid rock along (${ux},${uy},${uz}) ` +
+            `(horiz=${remainingHoriz}m, dy=${remainingDy}); ` +
+            `${editAction} editAuthorization clears thin obstacles (<=${THIN_BARRIER_MAX_DEPTH}b) only — use block.excavate`;
           state.diagnostics.push(diag);
           if (
             state.lastEditDiagnostic === null ||

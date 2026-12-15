@@ -1075,16 +1075,16 @@ test("self.status_summary reports armor points, toughness and occupied slots aft
       "armor=20/20 (toughness=8) [head:diamond_helmet,torso:diamond_chestplate,legs:diamond_leggings,feet:diamond_boots]"],
     ["full netherite", ["netherite_helmet", "netherite_chestplate", "netherite_leggings", "netherite_boots"],
       "armor=20/20 (toughness=12) [head:netherite_helmet,torso:netherite_chestplate,legs:netherite_leggings,feet:netherite_boots]"],
-    ["turtle shell", ["turtle_helmet"], "armor=2/20 (toughness=0) [head:turtle_helmet]"],
+    ["turtle shell", ["turtle_helmet"], "armor=2/20 (toughness=0) [head:turtle_helmet,torso:empty,legs:empty,feet:empty]"],
     ["partial equipment", [null, { name: "elytra" }, { name: " " }, slotItem("leather_boots", 1)],
-      "armor=1/20 (toughness=0) [torso:elytra,feet:leather_boots]"],
-    ["elytra only", [null, "elytra"], "armor=0/20 (toughness=0) [torso:elytra]"],
-    ["chestplate in head slot", ["diamond_chestplate"], "armor=0/20 (toughness=0) [head:diamond_chestplate]"],
+      "armor=1/20 (toughness=0) [head:empty,torso:elytra,legs:empty,feet:leather_boots], carried_unequipped_armor=[head:iron_helmet@s9]"],
+    ["elytra only", [null, "elytra"], "armor=0/20 (toughness=0) [head:empty,torso:elytra,legs:empty,feet:empty], carried_unequipped_armor=[head:iron_helmet@s9]"],
+    ["chestplate in head slot", ["diamond_chestplate"], "armor=0/20 (toughness=0) [head:diamond_chestplate,torso:empty,legs:empty,feet:empty]"],
     ["decorative and unknown items", ["carved_pumpkin", "custom_chestplate"],
-      "armor=0/20 (toughness=0) [head:carved_pumpkin,torso:custom_chestplate]"],
-    ["empty slots", [null, null, null, null], null],
-    ["malformed slots", [7, { name: "" }, { name: 5 }, {}], null],
-    ["live modifiers in mixed order", diamondBoots, "armor=14.5/20 (toughness=6.56) [feet:diamond_boots]", {
+      "armor=0/20 (toughness=0) [head:carved_pumpkin,torso:custom_chestplate,legs:empty,feet:empty]"],
+    ["empty slots", [null, null, null, null], "carried_unequipped_armor=[head:iron_helmet@s9]"],
+    ["malformed slots", [7, { name: "" }, { name: 5 }, {}], "carried_unequipped_armor=[head:iron_helmet@s9]"],
+    ["live modifiers in mixed order", diamondBoots, "armor=14.5/20 (toughness=6.56) [head:empty,torso:empty,legs:empty,feet:diamond_boots], carried_unequipped_armor=[head:iron_helmet@s9]", {
       "minecraft:generic.armor": { value: 8, modifiers: [
         { operation: 2, amount: 0.16 }, { operation: 1, amount: 0.25 }, { operation: 0, amount: 2 },
       ] },
@@ -1094,32 +1094,32 @@ test("self.status_summary reports armor points, toughness and occupied slots aft
         { operation: 2, amount: 0.25 }, { operation: 1, amount: 0.25 },
       ] },
     }],
-    ["upper defense and lower toughness limits", diamondBoots, "armor=30/20 (toughness=0) [feet:diamond_boots]", {
+    ["upper defense and lower toughness limits", diamondBoots, "armor=30/20 (toughness=0) [head:empty,torso:empty,legs:empty,feet:diamond_boots], carried_unequipped_armor=[head:iron_helmet@s9]", {
       "generic.armor": { value: 25, modifiers: [{ operation: 0, amount: 10 }] },
       "minecraft:generic.armor_toughness": { value: 1, modifiers: [{ operation: 0, amount: -2 }] },
     }],
-    ["lower defense and upper toughness limits with empty slots", [], "armor=0/20 (toughness=20)", {
+    ["lower defense and upper toughness limits with empty slots", [], "armor=0/20 (toughness=20), carried_unequipped_armor=[head:iron_helmet@s9]", {
       "generic.armor": { value: 3, modifiers: [{ operation: 0, amount: -4 }] },
       "generic.armor_toughness": { value: 12, modifiers: [{ operation: 2, amount: 1 }] },
     }],
     ["live defense without inventory or toughness", null, "armor=4.5/20 (toughness=0)", {
       "generic.armor": { value: 4.5, modifiers: [] },
     }],
-    ["zero live attributes and empty slots", [], null, {
+    ["zero live attributes and empty slots", [], "carried_unequipped_armor=[head:iron_helmet@s9]", {
       "generic.armor": { value: 0, modifiers: [] }, "generic.armor_toughness": { value: 0, modifiers: [] },
     }],
-    ["invalid defense falls back independently", diamondBoots, "armor=3/20 (toughness=4) [feet:diamond_boots]", {
+    ["invalid defense falls back independently", diamondBoots, "armor=3/20 (toughness=4) [head:empty,torso:empty,legs:empty,feet:diamond_boots], carried_unequipped_armor=[head:iron_helmet@s9]", {
       "generic.armor": { value: "12", modifiers: [] }, "generic.armor_toughness": { value: 4, modifiers: [] },
     }],
-    ["invalid operation discards earlier modifiers", diamondBoots, "armor=0/20 (toughness=2) [feet:diamond_boots]", {
+    ["invalid operation discards earlier modifiers", diamondBoots, "armor=0/20 (toughness=2) [head:empty,torso:empty,legs:empty,feet:diamond_boots], carried_unequipped_armor=[head:iron_helmet@s9]", {
       "generic.armor": { value: 0, modifiers: [] },
       "generic.armor_toughness": { value: 1, modifiers: [{ operation: 0, amount: 3 }, { operation: 3, amount: 1 }] },
     }],
-    ["non-finite amount and missing modifiers", diamondBoots, "armor=3/20 (toughness=2) [feet:diamond_boots]", {
+    ["non-finite amount and missing modifiers", diamondBoots, "armor=3/20 (toughness=2) [head:empty,torso:empty,legs:empty,feet:diamond_boots], carried_unequipped_armor=[head:iron_helmet@s9]", {
       "generic.armor": { value: 12, modifiers: [{ operation: 0, amount: NaN }] },
       "generic.armor_toughness": { value: 5 },
     }],
-    ["malformed modifiers and empty slots", [], null, {
+    ["malformed modifiers and empty slots", [], "carried_unequipped_armor=[head:iron_helmet@s9]", {
       "generic.armor": { value: 12, modifiers: [null] }, "generic.armor_toughness": { value: 5, modifiers: {} },
     }],
   ] as const) {
@@ -1140,6 +1140,60 @@ test("self.status_summary reports armor points, toughness and occupied slots aft
       assert.equal(summary.value, expected === null ? vitals : `${vitals}, ${expected}`);
     });
   }
+
+  // Dedicated carried_unequipped_armor ranking, durability, crafting-slot exclusion, and full-armor suppression.
+  await t.test("carried_unequipped_armor surfaces best piece per empty slot with durability and ignores crafting slots", () => {
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly setup: (slots: unknown[]) => void;
+      readonly expected: string;
+      readonly absent?: RegExp;
+    }> = [
+      {
+        label: "empty feet with carried full-durability iron_boots in hotbar s43 (prefers higher defense & durability)",
+        setup: (slots) => {
+          slots[5] = slotItem("iron_helmet", 1);
+          slots[6] = slotItem("iron_chestplate", 1);
+          slots[7] = slotItem("iron_leggings", 1);
+          slots[10] = { ...slotItem("leather_boots", 1), maxDurability: 65, durabilityUsed: 0 };
+          slots[12] = { ...slotItem("iron_boots", 1), maxDurability: 195, durabilityUsed: 150 };
+          slots[43] = { ...slotItem("iron_boots", 1), maxDurability: 195, durabilityUsed: 0 };
+        },
+        expected:
+          "armor=13/20 (toughness=0) [head:iron_helmet,torso:iron_chestplate,legs:iron_leggings,feet:empty], carried_unequipped_armor=[feet:iron_boots(195/195)@s43]",
+      },
+      {
+        label: "crafting grid slot 4 is ignored and does not trigger carried_unequipped_armor",
+        setup: (slots) => {
+          slots[4] = slotItem("diamond_boots", 1);
+        },
+        expected: "health=10/20, food=17/20, sat=1.5",
+        absent: /carried_unequipped_armor|armor=/,
+      },
+      {
+        label: "full 4-slot armor suppresses carried_unequipped_armor even when spare armor is carried",
+        setup: (slots) => {
+          slots[5] = slotItem("iron_helmet", 1);
+          slots[6] = slotItem("iron_chestplate", 1);
+          slots[7] = slotItem("iron_leggings", 1);
+          slots[8] = slotItem("iron_boots", 1);
+          slots[43] = { ...slotItem("diamond_boots", 1), maxDurability: 429, durabilityUsed: 0 };
+        },
+        expected:
+          "armor=15/20 (toughness=0) [head:iron_helmet,torso:iron_chestplate,legs:iron_leggings,feet:iron_boots]",
+        absent: /carried_unequipped_armor|empty/,
+      },
+    ];
+    for (const c of cases) {
+      const slots = inventorySlots();
+      c.setup(slots);
+      Object.assign(bot, { health: 10, food: 17, foodSaturation: 1.5, entity: {}, inventory: { slots } });
+      const summary = byKey(adapter.captureSnapshot()).get("self.status_summary")?.value;
+      assert.ok(summary?.type === "string", c.label);
+      assert.ok(summary.value.includes(c.expected), `${c.label}: expected "${c.expected}" in "${summary.value}"`);
+      if (c.absent) assert.doesNotMatch(summary.value, c.absent, c.label);
+    }
+  });
 });
 
 test("self.max_health keeps the health-specific range and unknown status for malformed attributes", async (t) => {

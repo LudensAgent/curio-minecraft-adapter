@@ -1098,3 +1098,43 @@ test("cancellation preserves every confirmed asset and marks the next one", asyn
   );
   assert.equal(calls, 2);
 });
+
+test("Java 1.20.1 ender-pearls-and-eyes documents nighttime spawn window, 70 mob cap, and warped_forest vs isolated warped_fungus without strategy text", async () => {
+  const plan = await loadKnowledgePlan({ onlyAssetId: "ender-pearls-and-eyes" });
+  const entry = plan.entries[0];
+  assert.ok(entry);
+  assert.deepEqual(entry.input.applicability, { gameVersion: "1.20.1", edition: "java" });
+
+  const sections = entry.input.content.split(/\n(?=## )/);
+  const section = sections.find((part) => part.startsWith("## pearl-sources |"));
+  assert.ok(section, "ender-pearls-and-eyes#pearl-sources");
+
+  const facts: readonly (readonly [string, RegExp])[] = [
+    [
+      "overworld clear-sky hostile spawn window is ~13188 to ~22812 ticks",
+      /~13188[\s\S]*~22812[\s\S]*<13188/,
+    ],
+    [
+      "overworld hostile mob cap is 70 shared within 128 blocks with unlit caves",
+      /70 只全局上限[\s\S]*128 格[\s\S]*洞穴/,
+    ],
+    [
+      "crimson_forest spawns isolated warped_fungus while warped_forest has warped_nylium, warped_stem, and 100+ block scale",
+      /`crimson_forest`[\s\S]*`warped_fungus`[\s\S]*不代表处于 `warped_forest`[\s\S]*`warped_nylium`[\s\S]*`warped_stem`[\s\S]*100 至数百格/,
+    ],
+  ];
+  for (const [label, pattern] of facts) {
+    assert.match(section, pattern, `ender-pearls-and-eyes#pearl-sources: ${label}`);
+  }
+  assert.doesNotMatch(
+    section,
+    /建议|推荐|优先选择|最佳路线|攻略|战术|准备清单/,
+    "ender-pearls-and-eyes#pearl-sources: strategy text"
+  );
+
+  const searchTerms = sections.find((part) => part.startsWith("## Search terms\n"));
+  const terms = searchTerms?.split("\n")[1]?.split(" · ");
+  for (const alias of ["夜晚刷怪", "洞穴上限", "诡异菌", "warped_fungus", "crimson_forest", "mob cap"]) {
+    assert.ok(terms?.includes(alias), `ender-pearls-and-eyes: missing search alias ${alias}`);
+  }
+});

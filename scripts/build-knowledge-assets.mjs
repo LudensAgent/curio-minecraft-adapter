@@ -328,7 +328,13 @@ function renderAsset({ file, metadata, body }) {
     );
   }
   if (metadata.id === "ender-pearls-and-eyes") {
-    aliases.push(...PIGLIN_BARTER_ALIASES, "猪灵交换");
+    aliases.push(...PIGLIN_BARTER_ALIASES, "猪灵交换", "夜晚刷怪", "刷新时间", "洞穴上限", "生物上限", "诡异菌", "warped_fungus", "crimson_forest", "mob cap");
+    mechanism = overlaySection(
+      mechanism,
+      "## pearl-sources | 末影珍珠的掉落与交易来源",
+      (section) =>
+        `${section}\n\n- **主世界夜晚生成窗口与洞穴上限**：主世界晴天露天敌对生物自然生成约自游戏刻 \`~13188\` 起至 \`~22812\` 止（每昼夜约 8 分钟）；白天及入夜前的黄昏时段（\`<13188\`）露天光照高于 0，不会自然刷新地表末影人。主世界敌对生物共享 70 只全局上限（半径 128 格内所有黑暗空间共同占用），地表下方未照明的天然洞穴会大量分摊敌对生成上限。\n- **诡异森林群系识别与尺度边界**：\`crimson_forest\`（绯红森林）内会天然零星生成少量孤立的 \`warped_fungus\`（诡异菌），仅见孤立 \`warped_fungus\` 不代表处于 \`warped_forest\`；真正的 \`warped_forest\` 以青蓝色 \`warped_nylium\` 地表与 \`warped_stem\` 巨型菌为特征，且下界单个群系水平跨度通常在约 100 至数百格量级（详见[下界群系与尺度](knowledge:nether-exploration#terrain-and-biomes)）。`
+    );
     mechanism = overlaySection(
       mechanism,
       "## piglin-bartering | 谁能交换、给什么以及金甲的边界",

@@ -2189,13 +2189,23 @@ function selfStatusSummaryObservation(
     }
   }
   const armor: string[] = [];
+  const equippedSlotDetails: string[] = [];
+  const emptyArmorSlots: Array<{
+    readonly slot: (typeof ARMOR_SLOTS)[number][0];
+    readonly items: (typeof ARMOR_SLOTS)[number][1];
+  }> = [];
   let slotDefense = 0;
   let slotToughness = 0;
   if (Array.isArray(slots)) {
     ARMOR_SLOTS.forEach(([slot, items], index) => {
       const name = nonEmptyStringOrNull(recordOf(slots[5 + index])?.name);
-      if (name === null) return;
+      if (name === null) {
+        emptyArmorSlots.push({ slot, items });
+        equippedSlotDetails.push(`${slot}:empty`);
+        return;
+      }
       armor.push(`${slot}:${name}`);
+      equippedSlotDetails.push(`${slot}:${name}`);
       const [defense, toughness] = items.get(name) ?? [0, 0];
       slotDefense += defense;
       slotToughness += toughness;
@@ -2204,8 +2214,61 @@ function selfStatusSummaryObservation(
   const points = effectiveEntityAttribute(entity, "armor", 0, 30) ?? slotDefense;
   const toughness = effectiveEntityAttribute(entity, "armor_toughness", 0, 20) ?? slotToughness;
   if (armor.length > 0 || points > 0 || toughness > 0) {
-    const equipped = armor.length > 0 ? ` [${armor.join(",")}]` : "";
+    const equipped = armor.length > 0 ? ` [${equippedSlotDetails.join(",")}]` : "";
     parts.push(`armor=${Number(points.toFixed(2))}/20 (toughness=${Number(toughness.toFixed(2))})${equipped}`);
+  }
+  if (Array.isArray(slots) && emptyArmorSlots.length > 0) {
+    const sampleCount = Math.min(slots.length, MAX_INVENTORY_SLOTS);
+    const carriedForEmpty: string[] = [];
+    for (const { slot, items } of emptyArmorSlots) {
+      let best:
+        | {
+            readonly name: string;
+            readonly defense: number;
+            readonly remainingDurability: number;
+            readonly maxDurability: number | null;
+            readonly slotIndex: number;
+          }
+        | null = null;
+      for (let index = 9; index < sampleCount; index += 1) {
+        const raw = recordOf(slots[index]);
+        if (raw === null) continue;
+        const name = nonEmptyStringOrNull(raw.name);
+        if (name === null) continue;
+        const stats = items.get(name);
+        if (stats === undefined) continue;
+        const maxDurability = finiteNumberOrNull(raw.maxDurability);
+        const durabilityUsed = finiteNumberOrNull(raw.durabilityUsed);
+        const remainingDurability =
+          maxDurability !== null && maxDurability > 0
+            ? Math.max(0, Math.trunc(maxDurability - (durabilityUsed ?? 0)))
+            : -1;
+        const defense = stats[0];
+        if (
+          best === null ||
+          defense > best.defense ||
+          (defense === best.defense && remainingDurability > best.remainingDurability)
+        ) {
+          best = {
+            name,
+            defense,
+            remainingDurability,
+            maxDurability: maxDurability !== null && maxDurability > 0 ? Math.trunc(maxDurability) : null,
+            slotIndex: index,
+          };
+        }
+      }
+      if (best !== null) {
+        const durTag =
+          best.maxDurability !== null && best.remainingDurability >= 0
+            ? `(${best.remainingDurability}/${best.maxDurability})`
+            : "";
+        carriedForEmpty.push(`${slot}:${best.name}${durTag}@s${best.slotIndex}`);
+      }
+    }
+    if (carriedForEmpty.length > 0) {
+      parts.push(`carried_unequipped_armor=[${carriedForEmpty.join(",")}]`);
+    }
   }
   if (position !== null) {
     let carriedBed = false;

@@ -528,6 +528,11 @@ test("Route A explore: continuous solid rock ahead stops with solid_terrain_ahea
     /move\.explore_toward editAuthorization clears thin obstacles/,
     result.summary
   );
+  assert.match(
+    result.summary,
+    /block\.excavate/,
+    `solid_terrain_ahead detail must not truncate block.excavate: ${result.summary}`
+  );
 });
 
 test("Route A explore: a thin 1-block wall with open air behind it still digs through and explores", async (t) => {
@@ -595,6 +600,11 @@ test("Route A explore: occluded solid rock caps at THIN_BARRIER_MAX_DEPTH consec
     /move\.explore_toward editAuthorization clears thin obstacles/,
     result.summary
   );
+  assert.match(
+    result.summary,
+    /block\.excavate/,
+    `solid_terrain_ahead detail must not truncate block.excavate: ${result.summary}`
+  );
 });
 
 test("Route A: protected block in front of continuous solid rock still classifies as protected_block", async (t) => {
@@ -621,4 +631,35 @@ test("Route A: protected block in front of continuous solid rock still classifie
   assert.equal(result.blockerKind, "protected_block", result.summary);
   assert.notEqual(result.stopReason, "solid_terrain_ahead", result.summary);
   assert.equal(mined.length, 0, "protected chest must never be mined");
+});
+
+test("Route A explore: solid rock directly ahead with an open lateral passage within maxLateral routes around instead of aborting with solid_terrain_ahead", async (t) => {
+  const world = createMutableWorld("netherrack");
+  // Chamber at x=0, z=0..4; solid netherrack straight ahead at x=1..8, z=0;
+  // open lateral corridor along z=3 (within maxLateral=6) continuing east to x=10.
+  world.fill(0, 64, 0, 0, 65, 3, "air");
+  world.fill(0, 64, 3, 10, 65, 3, "air");
+
+  const { navigation, mined } = await createRouteAHarness(t, {
+    world,
+    start: { x: 0.5, y: 64, z: 0.5 },
+    observeBox: [-1, 63, -1, 11, 66, 5],
+  });
+
+  const result = await navigation.exploreToward({
+    delegationId: "route-a-explore-lateral-around-solid-wall",
+    direction: "E",
+    distance: 8,
+    maxLateral: 6,
+    allowedModes: ["walk", "step", "drop"],
+    editAuthorization: { dig: true, maxEdits: 32, tool: { item: "iron_pickaxe" } },
+  });
+
+  assert.notEqual(result.stopReason, "solid_terrain_ahead", result.summary);
+  assert.ok(
+    result.status === "EXPLORED" ||
+      (result.status === "STOPPED" && result.stopReason === "distance_met"),
+    `expected lateral exploration around solid wall, got: ${result.summary}`
+  );
+  assert.equal(mined.length, 0, `expected 0 blocks mined when open lateral passage exists, got ${JSON.stringify(mined)}`);
 });
