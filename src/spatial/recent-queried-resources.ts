@@ -1,4 +1,5 @@
 import type { MinecraftBlockPosition } from "../index.ts";
+import { CROP_MAX_AGE } from "../perception/blocks.ts";
 
 export const MAX_RECENT_QUERIED_RESOURCES = 5;
 
@@ -311,8 +312,11 @@ export function formatRecentlyQueriedResourcesObservation(
 ): string | null {
   if (entries.length === 0) return null;
   const formatted = entries.map(
-    ({ label, dim, position: { x, y, z }, observedCount }) =>
-      `${label} [${dim}]@(${x},${y},${z})[${observedCount}]`
+    ({ label, dim, position: { x, y, z }, observedCount }) => {
+      const bare = label.toLowerCase().replace(/^minecraft:/, "");
+      const cropNote = Object.hasOwn(CROP_MAX_AGE, bare) ? ", crop; maturity unverified" : "";
+      return `${label} [${dim}]@(${x},${y},${z}) (x${observedCount}${cropNote})`;
+    }
   );
   return `Recently queried resources (newest first, max ${MAX_RECENT_QUERIED_RESOURCES}): ${formatted.join("; ")}`;
 }

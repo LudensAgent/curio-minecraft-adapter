@@ -168,10 +168,10 @@ test("RecentQueriedResourceStore maintains a 5-slot LRU across dimensions with l
   const stable = store.reconcileAndRead((dim) => liveByDim[dim] ?? []);
   assert.equal(stable.changed, false);
 
-  // Format includes dimension tags and coordinates.
+  // Format includes dimension tags, coordinates, and unambiguous count labels (not [N] block-state syntax).
   assert.equal(
     formatRecentlyQueriedResourcesObservation(stable.entries),
-    "Recently queried resources (newest first, max 5): gravel [overworld]@(111,23,172)[6]; obsidian [overworld]@(84,-55,174)[31]; dark_oak_log [overworld]@(127,67,162)[154]; gravel [the_nether]@(20,32,-10)[9]"
+    "Recently queried resources (newest first, max 5): gravel [overworld]@(111,23,172) (x6); obsidian [overworld]@(84,-55,174) (x31); dark_oak_log [overworld]@(127,67,162) (x154); gravel [the_nether]@(20,32,-10) (x9)"
   );
 
   // Serialization round-trip and foreign/malformed/invalid-entry rejection.
@@ -347,7 +347,7 @@ test("MinecraftSpatialMemory tracks recently queried resources across dimensions
       assert.ok(obs1, "expected minecraft:recent_queried_resources observation");
       assert.equal(
         obs1.summary,
-        "Recently queried resources (newest first, max 5): lava [overworld]@(75,-55,160)[1]"
+        "Recently queried resources (newest first, max 5): lava [overworld]@(75,-55,160) (x1)"
       );
 
       // Subsequent read without new queries produces byte-identical summary & observedAt (cache-friendly).
@@ -360,5 +360,68 @@ test("MinecraftSpatialMemory tracks recently queried resources across dimensions
     await memory?.close().catch(() => undefined);
     await reopened?.close().catch(() => undefined);
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("formatRecentlyQueriedResourcesObservation disambiguates count from crop age and flags unverified crop maturity", () => {
+  const cases = [
+    {
+      label: "7 wheat blocks cannot be misread as wheat[7] / age=7 mature",
+      entry: {
+        dim: "overworld",
+        label: "wheat",
+        id: "r:wheat:1",
+        position: { x: -140, y: 71, z: 127 },
+        observedCount: 7,
+        queriedAt: 1000,
+      },
+      expected: "Recently queried resources (newest first, max 5): wheat [overworld]@(-140,71,127) (x7, crop; maturity unverified)",
+      forbidden: "[7]",
+    },
+    {
+      label: "namespaced carrots crop carries unverified maturity note",
+      entry: {
+        dim: "overworld",
+        label: "minecraft:carrots",
+        id: "r:carrots:1",
+        position: { x: 10, y: 64, z: 20 },
+        observedCount: 4,
+        queriedAt: 1001,
+      },
+      expected: "Recently queried resources (newest first, max 5): minecraft:carrots [overworld]@(10,64,20) (x4, crop; maturity unverified)",
+      forbidden: "[4]",
+    },
+    {
+      label: "nether_wart in the_nether carries unverified maturity note",
+      entry: {
+        dim: "the_nether",
+        label: "nether_wart",
+        id: "r:wart:1",
+        position: { x: -7, y: 34, z: 24 },
+        observedCount: 3,
+        queriedAt: 1002,
+      },
+      expected: "Recently queried resources (newest first, max 5): nether_wart [the_nether]@(-7,34,24) (x3, crop; maturity unverified)",
+      forbidden: "[3]",
+    },
+    {
+      label: "non-crop ore omits crop maturity note while still using xN count",
+      entry: {
+        dim: "overworld",
+        label: "iron_ore",
+        id: "r:iron:1",
+        position: { x: -189, y: 38, z: 135 },
+        observedCount: 7,
+        queriedAt: 1003,
+      },
+      expected: "Recently queried resources (newest first, max 5): iron_ore [overworld]@(-189,38,135) (x7)",
+      forbidden: "crop",
+    },
+  ] as const;
+
+  for (const row of cases) {
+    const rendered = formatRecentlyQueriedResourcesObservation([row.entry]);
+    assert.equal(rendered, row.expected, row.label);
+    assert.equal(rendered?.includes(row.forbidden), false, `${row.label}: must not include ${row.forbidden}`);
   }
 });

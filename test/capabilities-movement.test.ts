@@ -2064,3 +2064,163 @@ test("descend fallback loop applies airborne back braking when momentum passes t
   assert.equal(pressedKeys[0]?.forward, true);
   assert.equal(pressedKeys[1]?.back, true);
 });
+
+test("approach widens entity snapshot capture up to 64m so observed distant mobs are approachable", async (t) => {
+  const cases = [
+    {
+      label: "17.8m chicken with budget.maxDistance=40",
+      target: { kind: "entity" as const, entityId: 396423, expectedName: "chicken" },
+      entityPos: { x: 18.3, y: 64, z: 0.5 },
+      budget: { maxDistance: 40 },
+      moveTo: { x: 18.3, y: 64, z: 0.5 },
+      afterPos: undefined as { x: number; y: number; z: number } | undefined,
+      expectStatus: "completed" as const,
+      expectStopReason: "arrived",
+      expectRadius: 40,
+      expectMaxEntities: 128,
+    },
+    {
+      label: "43.8m cow with budget.maxDistance=80 clamped to 64m capture cap",
+      target: { kind: "entity" as const, entityId: 385877, expectedName: "cow" },
+      entityPos: { x: 44.3, y: 64, z: 0.5 },
+      budget: { maxDistance: 80 },
+      moveTo: { x: 44.3, y: 64, z: 0.5 },
+      afterPos: undefined,
+      expectStatus: "completed" as const,
+      expectStopReason: "arrived",
+      expectRadius: 64,
+      expectMaxEntities: 128,
+    },
+    {
+      label: "30m pig with omitted budget defaults entity capture radius to 64m",
+      target: { kind: "entity" as const, entityId: 111, expectedName: "pig" },
+      entityPos: { x: 30.5, y: 64, z: 0.5 },
+      budget: undefined,
+      moveTo: { x: 30.5, y: 64, z: 0.5 },
+      afterPos: undefined,
+      expectStatus: "completed" as const,
+      expectStopReason: "arrived",
+      expectRadius: 64,
+      expectMaxEntities: 128,
+    },
+    {
+      label: "70m sheep beyond 64m live capture cap remains target_not_observed",
+      target: { kind: "entity" as const, entityId: 222, expectedName: "sheep" },
+      entityPos: { x: 70.5, y: 64, z: 0.5 },
+      budget: { maxDistance: 80 },
+      moveTo: { x: 70.5, y: 64, z: 0.5 },
+      afterPos: undefined,
+      expectStatus: "blocked" as const,
+      expectStopReason: "target_not_observed",
+      expectRadius: 64,
+      expectMaxEntities: 128,
+    },
+    {
+      label: "24m cow that flees 20m past frozen cell reports target_out_of_reach instead of target_not_observed_after",
+      target: { kind: "entity" as const, entityId: 333, expectedName: "cow" },
+      entityPos: { x: 24.5, y: 64, z: 0.5 },
+      budget: { maxDistance: 40 },
+      moveTo: { x: 24.5, y: 64, z: 0.5 },
+      afterPos: { x: 44.5, y: 64, z: 0.5 },
+      expectStatus: "partial" as const,
+      expectStopReason: "target_out_of_reach",
+      expectRadius: 40,
+      expectMaxEntities: 128,
+    },
+    {
+      label: "non-entity cell target keeps default captureSnapshot options undefined",
+      target: { kind: "cell" as const, position: { x: 5, y: 64, z: 0 } },
+      entityPos: { x: 25.5, y: 64, z: 0.5 },
+      budget: { maxDistance: 40 },
+      moveTo: { x: 5.5, y: 64, z: 0.5 },
+      afterPos: undefined,
+      expectStatus: "completed" as const,
+      expectStopReason: "arrived",
+      expectRadius: undefined,
+      expectMaxEntities: undefined,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const entity = {
+        id: row.target.kind === "entity" ? row.target.entityId : 999,
+        name: row.target.kind === "entity" ? row.target.expectedName : "cow",
+        type: "passive",
+        position: { ...row.entityPos },
+      };
+      const baseBody = createCapabilityBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        entities: [entity],
+      });
+      let fledAfterArrival = false;
+      const seenOptions: Array<{ radius?: number; maxEntities?: number } | undefined> = [];
+      const radiusFilteredBody: CapabilityBody = {
+        ...baseBody,
+        captureSnapshot(opts) {
+          seenOptions.push(opts === undefined ? undefined : { radius: opts.radius, maxEntities: opts.maxEntities });
+          const raw = baseBody.captureSnapshot(opts);
+          const effectiveRadius = opts?.radius ?? 16;
+          const selfPosObs = raw.observations.find((o) => o.property.name === "self.position");
+          const selfPos = (selfPosObs?.value as { value?: { x: number; y: number; z: number } } | undefined)?.value ?? {
+            x: 0.5,
+            y: 64,
+            z: 0.5,
+          };
+          const adjustedObservations =
+            fledAfterArrival && row.afterPos !== undefined
+              ? raw.observations.map((obs) =>
+                  obs.subject.kind === "entity" &&
+                  obs.subject.entityId === String(entity.id) &&
+                  obs.property.name === "entity.position"
+                    ? Object.freeze({
+                        ...obs,
+                        value: Object.freeze({
+                          ...(obs.value as { type: "json"; schemaId: string }),
+                          value: Object.freeze({ ...row.afterPos! }),
+                        }),
+                      })
+                    : obs
+                )
+              : raw.observations;
+          const outOfRangeIds = new Set<string>();
+          for (const obs of adjustedObservations) {
+            if (obs.subject.kind !== "entity" || obs.property.name !== "entity.position") continue;
+            const pos = (obs.value as { value?: { x: number; y: number; z: number } } | undefined)?.value;
+            if (!pos) continue;
+            const dist = Math.hypot(pos.x - selfPos.x, pos.y - selfPos.y, pos.z - selfPos.z);
+            if (dist > effectiveRadius) outOfRangeIds.add(obs.subject.entityId);
+          }
+          if (outOfRangeIds.size === 0 && !fledAfterArrival) return raw;
+          return Object.freeze({
+            ...raw,
+            observations: Object.freeze(
+              adjustedObservations.filter(
+                (obs) => obs.subject.kind !== "entity" || !outOfRangeIds.has(obs.subject.entityId)
+              )
+            ),
+          });
+        },
+      };
+      const navigation = stubNavigation(baseBody, {
+        moveTo: row.moveTo,
+        ...(row.afterPos === undefined
+          ? {}
+          : {
+              after: () => {
+                fledAfterArrival = true;
+              },
+            }),
+      });
+      const result = await capabilities(radiusFilteredBody, { navigation }).approach({
+        delegationId: `approach-${row.label}`,
+        target: row.target,
+        ...(row.budget === undefined ? {} : { budget: row.budget }),
+      });
+      assert.equal(result.status, row.expectStatus, `${row.label}: ${result.summary}`);
+      assert.equal(result.stopReason, row.expectStopReason, `${row.label}: ${result.summary}`);
+      assert.equal(seenOptions[0]?.radius, row.expectRadius, `${row.label}: before capture radius`);
+      assert.equal(seenOptions[0]?.maxEntities, row.expectMaxEntities, `${row.label}: before capture maxEntities`);
+    });
+  }
+});

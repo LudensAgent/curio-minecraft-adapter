@@ -7,7 +7,11 @@
  * a destination, a drop route, a shore or a rescue.
  */
 
-import type { MinecraftBlockPosition, MinecraftObservationSnapshot } from "../perception/snapshot.ts";
+import type {
+  MinecraftBlockPosition,
+  MinecraftObservationSnapshot,
+  MinecraftSnapshotOptions,
+} from "../perception/snapshot.ts";
 import type { MinecraftBlockReadFact } from "../perception/blocks.ts";
 import { minecraftCollisionShapeProvider } from "../navigation/rules.ts";
 import type { MinecraftTravelResult } from "../navigation/types.ts";
@@ -71,6 +75,24 @@ import {
 const DEFAULT_APPROACH_RADIUS = 1;
 const MAX_APPROACH_RADIUS = 8;
 const ENTITY_REACH_SLACK = 1;
+const APPROACH_ENTITY_MIN_CAPTURE_RADIUS = 16;
+const APPROACH_ENTITY_MAX_CAPTURE_RADIUS = 64;
+const APPROACH_ENTITY_MAX_ENTITIES = 128;
+
+function approachEntitySnapshotOptions(
+  request: MinecraftApproachRequest
+): MinecraftSnapshotOptions | undefined {
+  if (request?.target?.kind !== "entity") return undefined;
+  const maxDistance = request.budget?.maxDistance;
+  const radius =
+    typeof maxDistance === "number" && Number.isFinite(maxDistance) && maxDistance > 0
+      ? Math.min(
+          APPROACH_ENTITY_MAX_CAPTURE_RADIUS,
+          Math.max(APPROACH_ENTITY_MIN_CAPTURE_RADIUS, Math.ceil(maxDistance))
+        )
+      : APPROACH_ENTITY_MAX_CAPTURE_RADIUS;
+  return { radius, maxEntities: APPROACH_ENTITY_MAX_ENTITIES };
+}
 
 /**
  * Approach with the current-view contract. It accepts only an entity target
@@ -134,7 +156,11 @@ export async function approach(
   let beforeId: string | null = null;
   let navigationCalled = false;
   try {
-    before = deps.body.captureSnapshot();
+    const entitySnapshotOptions = approachEntitySnapshotOptions(request);
+    before =
+      entitySnapshotOptions === undefined
+        ? deps.body.captureSnapshot()
+        : deps.body.captureSnapshot(entitySnapshotOptions);
     beforeId = before.captureId;
     const delegationId = nonEmptyString(request.delegationId, "delegationId");
     const target = request.target;
@@ -335,7 +361,10 @@ export async function approach(
 
     let after: MinecraftObservationSnapshot | null = null;
     try {
-      after = deps.body.captureSnapshot();
+      after =
+        entitySnapshotOptions === undefined
+          ? deps.body.captureSnapshot()
+          : deps.body.captureSnapshot(entitySnapshotOptions);
     } catch {
       after = null;
     }

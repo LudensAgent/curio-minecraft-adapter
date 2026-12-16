@@ -633,7 +633,7 @@ test("block.gather can target only mature crops", async (t) => {
         assert.equal(result.stopReason, "no_observed_target");
         assert.equal(
           result.summary,
-          "no mature wheat within 3 blocks (2 immature wheat block(s) observed within radius, ages: 3/7 x1, 0/7 x1, skipped by matureOnly=true; immature wheat (age < 7) drops only wheat_seeds and 0 wheat when broken; natural random-tick growth averages several minutes per age stage and only advances while the chunk stays within 128 blocks of the player)"
+          "no mature wheat within 3 blocks (2 immature wheat block(s) observed within radius, ages: 3/7 x1, 0/7 x1, skipped by matureOnly=true; immature wheat (age < 7) drops only wheat_seeds and 0 wheat when broken; natural random-tick growth averages several minutes per age stage and only advances while the chunk stays within 128 blocks of the player in the same dimension)"
         );
         assert.doesNotMatch(result.summary, /direct line of sight|clear occlusion|max age/);
       }
@@ -709,7 +709,7 @@ test("block.gather matureOnly reports exact immature crop age distribution inste
       assert.match(result.summary, row.expectedPattern, `${row.label}: ${result.summary}`);
       assert.match(
         result.summary,
-        /natural random-tick growth averages several minutes per age stage and only advances while the chunk stays within 128 blocks of the player/,
+        /natural random-tick growth averages several minutes per age stage and only advances while the chunk stays within 128 blocks of the player in the same dimension/,
         `${row.label}: ${result.summary}`
       );
       assert.doesNotMatch(result.summary, /max age/, `${row.label}: ${result.summary}`);

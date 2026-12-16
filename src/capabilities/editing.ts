@@ -5054,7 +5054,7 @@ export async function gather(
         const immatureDropFact = IMMATURE_CROP_DROP_FACT.get(bareBlock);
         const immatureGrowthFact =
           maxAge !== undefined && immatureCount > 0
-            ? "; natural random-tick growth averages several minutes per age stage and only advances while the chunk stays within 128 blocks of the player"
+            ? "; natural random-tick growth averages several minutes per age stage and only advances while the chunk stays within 128 blocks of the player in the same dimension"
             : "";
         const immatureDropSuffix =
           (immatureDropFact === undefined ? "" : `; ${immatureDropFact}`) + immatureGrowthFact;
