@@ -4685,6 +4685,7 @@ export function createMinecraftSpatialMemory(
         ? [...new Set(
             strippedQuery.toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter((term) =>
               term.length >= 2 &&
+              term !== "or" && term !== "and" && term !== "not" &&
               term !== "place" && term !== "container" && term !== "waypoint" &&
               term !== "all" && term !== "observed" && term !== "self_placed" &&
               term !== "self" && term !== "placed" && term !== "near" &&

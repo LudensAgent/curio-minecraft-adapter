@@ -995,8 +995,15 @@ export type MinecraftSpatialQueryCategory =
   | "resource"
   | "place";
 
+export type MinecraftSpatialQueryDimension =
+  | "overworld"
+  | "the_nether"
+  | "the_end";
+
 export interface MinecraftSpatialQueryRequest {
   readonly mode?: MinecraftSpatialQueryMode;
+  /** Optional target dimension to query (defaults to current dimension). */
+  readonly dimension?: MinecraftSpatialQueryDimension;
   readonly category?: MinecraftSpatialQueryCategory;
   readonly query?: string;
   /** Optional minimum observed block count per anchor (integer, 1–4096). */

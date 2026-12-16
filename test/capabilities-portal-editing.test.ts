@@ -3100,3 +3100,167 @@ test("excavate tracks pinned main-inventory tool across floorBlock swaps and del
     assert.equal(result.stopReason, "tool_no_longer_held", result.summary);
   });
 });
+
+test("excavate handles magma_block floor safely with caller-authorized floorBlock and stops cleanly when unauthorized", async (t) => {
+  const cases = [
+    {
+      label: "authorized floorBlock replaces magma_block floor (even beside lava at y-1) before advancing",
+      floorBlock: { item: "netherrack" },
+      stopOnBlocks: undefined,
+      maxActions: 12,
+      netherrackCount: 16,
+      isolateMagmaOverLava: false,
+      expectedStatus: "completed",
+      expectedStopReason: null,
+      expectedSteps: 2,
+      expectMagmaReplaced: true,
+    },
+    {
+      label: "without floorBlock stops before mining with support_hazard",
+      floorBlock: undefined,
+      stopOnBlocks: undefined,
+      maxActions: 12,
+      netherrackCount: 16,
+      isolateMagmaOverLava: false,
+      expectedStatus: "blocked",
+      expectedStopReason: "support_hazard",
+      expectedSteps: 0,
+      expectMagmaReplaced: false,
+    },
+    {
+      label: "magma_block in stopOnBlocks is never auto-replaced",
+      floorBlock: { item: "netherrack" },
+      stopOnBlocks: ["magma_block"],
+      maxActions: 12,
+      netherrackCount: 16,
+      isolateMagmaOverLava: false,
+      expectedStatus: "partial",
+      expectedStopReason: "observed_stop_block",
+      expectedSteps: 1,
+      expectMagmaReplaced: false,
+    },
+    {
+      label: "exhausted floorBlock inventory refuses before mining magma_block",
+      floorBlock: { item: "netherrack" },
+      stopOnBlocks: undefined,
+      maxActions: 12,
+      netherrackCount: 0,
+      isolateMagmaOverLava: false,
+      expectedStatus: "blocked",
+      expectedStopReason: "inventory_slot_empty",
+      expectedSteps: 0,
+      expectMagmaReplaced: false,
+    },
+    {
+      label: "tight action budget refuses before digging magma_block without room to place replacement",
+      floorBlock: { item: "netherrack" },
+      stopOnBlocks: undefined,
+      maxActions: 3,
+      netherrackCount: 16,
+      isolateMagmaOverLava: false,
+      expectedStatus: "partial",
+      expectedStopReason: "action_budget",
+      expectedSteps: 0,
+      expectMagmaReplaced: false,
+    },
+    {
+      label: "isolated magma_block with solid rock only at y+1 (cleared cell) refuses before mining",
+      floorBlock: { item: "netherrack" },
+      stopOnBlocks: undefined,
+      maxActions: 12,
+      netherrackCount: 16,
+      isolateMagmaOverLava: true,
+      expectedStatus: "partial",
+      expectedStopReason: "support_hazard",
+      expectedSteps: 0,
+      expectMagmaReplaced: false,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const blocks = new Map<string, string>();
+      const keyOf = (x: number, y: number, z: number) => `${x},${y},${z}`;
+      blocks.set(keyOf(0, 31, 0), tc.isolateMagmaOverLava ? "lava" : "netherrack");
+      blocks.set(keyOf(0, 31, -1), "magma_block");
+      blocks.set(keyOf(1, 31, -1), "lava"); // lava shoreline adjacent at y-1
+      blocks.set(keyOf(-1, 31, -1), "lava");
+      blocks.set(keyOf(0, 30, -1), "lava"); // lava below magma_block
+      blocks.set(keyOf(0, 31, -2), tc.isolateMagmaOverLava ? "lava" : "netherrack");
+      if (tc.isolateMagmaOverLava) {
+        // Player stands one level higher for stairs_down; support (0,30,-1) is magma_block surrounded by lava on all 5 remaining faces.
+        blocks.set(keyOf(0, 31, 0), "netherrack");
+        blocks.set(keyOf(0, 30, -1), "magma_block");
+        blocks.set(keyOf(1, 30, -1), "lava");
+        blocks.set(keyOf(-1, 30, -1), "lava");
+        blocks.set(keyOf(0, 30, 0), "lava");
+        blocks.set(keyOf(0, 30, -2), "lava");
+        blocks.set(keyOf(0, 29, -1), "lava");
+        blocks.set(keyOf(0, 31, -1), "netherrack");
+      }
+      blocks.set(keyOf(0, 32, -1), "netherrack");
+      blocks.set(keyOf(0, 33, -1), "netherrack");
+      blocks.set(keyOf(0, 34, -1), "netherrack");
+      blocks.set(keyOf(0, 32, -2), "netherrack");
+      blocks.set(keyOf(0, 33, -2), "netherrack");
+      blocks.set(keyOf(0, 34, -2), "netherrack");
+
+      const minedFloor: string[] = [];
+      const placedFloor: string[] = [];
+      const slots: Array<{ slot: number; name: string; count: number }> = [
+        { slot: 36, name: "iron_pickaxe", count: 1 },
+      ];
+      if (tc.netherrackCount > 0) {
+        slots.push({ slot: 37, name: "netherrack", count: tc.netherrackCount });
+      }
+      const body = createCapabilityBody({
+        dimension: "the_nether",
+        position: { x: 0.5, y: 32, z: 0.5 },
+        slots,
+        blockAt: (x, y, z) => blocks.get(keyOf(x, y, z)) ?? (y <= 30 ? "netherrack" : "air"),
+      });
+      const magmaKey = tc.isolateMagmaOverLava ? "0,30,-1" : "0,31,-1";
+      const origMine = body.actions.mineCell.bind(body.actions);
+      body.actions.mineCell = async (req) => {
+        const k = keyOf(req.position.x, req.position.y, req.position.z);
+        if (k === magmaKey) minedFloor.push(k);
+        blocks.set(k, "air");
+        return origMine(req);
+      };
+      const origPlace = body.actions.placeCell.bind(body.actions);
+      body.actions.placeCell = async (req) => {
+        const k = keyOf(req.position.x, req.position.y, req.position.z);
+        if (k === magmaKey) placedFloor.push(req.item);
+        blocks.set(k, req.item);
+        return origPlace(req);
+      };
+      const moveReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+      body.actions.walkWaypoints = async ({ waypoints }) => {
+        for (const pt of waypoints) body.setPosition(pt);
+        return { ...moveReceipt, actionType: "walk_waypoints" };
+      };
+
+      const res = await capabilities(body).excavate({
+        direction: "N",
+        mode: tc.isolateMagmaOverLava ? "stairs_down" : "tunnel",
+        length: 2,
+        authorization: { edit: true, maxActions: tc.maxActions },
+        tool: { item: "iron_pickaxe" },
+        ...(tc.floorBlock === undefined ? {} : { floorBlock: tc.floorBlock }),
+        ...(tc.stopOnBlocks === undefined ? {} : { stopOnBlocks: [...tc.stopOnBlocks] }),
+      });
+
+      assert.equal(res.status, tc.expectedStatus, res.summary);
+      assert.equal(res.stopReason, tc.expectedStopReason, res.summary);
+      assert.equal(res.stepsCompleted, tc.expectedSteps, res.summary);
+      if (tc.expectMagmaReplaced) {
+        assert.deepEqual(minedFloor, [magmaKey]);
+        assert.deepEqual(placedFloor, ["netherrack"]);
+        assert.equal(blocks.get(magmaKey), "netherrack");
+      } else {
+        assert.deepEqual(minedFloor, [], "magma_block must not be mined when replacement is unauthorized or blocked");
+        assert.equal(blocks.get(magmaKey), "magma_block");
+      }
+    });
+  }
+});

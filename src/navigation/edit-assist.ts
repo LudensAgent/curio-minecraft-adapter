@@ -45,6 +45,13 @@ const DROP_ENTRY_HAZARD_BLOCKS: ReadonlySet<string> = new Set([
   "cactus",
   "powder_snow",
 ]);
+const REPLACEABLE_FLOOR_HAZARD_BLOCKS: ReadonlySet<string> = new Set([
+  "magma_block",
+]);
+
+export function isReplaceableFloorHazardBlock(name: string): boolean {
+  return REPLACEABLE_FLOOR_HAZARD_BLOCKS.has(name.replace(/^minecraft:/, "").toLowerCase());
+}
 
 /**
  * Blocks that navigation edit assistance must never break (unbreakables,
@@ -188,6 +195,7 @@ const PICKAXE_REQUIRED_BLOCKS = new Set([
   "raw_gold_block",
   "nether_bricks",
   "red_nether_bricks",
+  "magma_block",
 ]);
 
 const PICKAXE_REQUIRED_SUFFIXES = [
@@ -507,6 +515,8 @@ export function localEditEditCost(
     } else if (cell.role === "floor") {
       if (REPLACEABLE_BLOCKS.has(block) || FLUID_BLOCKS.has(block)) {
         cost += OBSERVED_EDIT_CELL_COST;
+      } else if (isReplaceableFloorHazardBlock(block)) {
+        cost += OBSERVED_EDIT_CELL_COST * 2;
       }
     } else if (FLUID_BLOCKS.has(block)) {
       cost += FLUID_EDIT_CELL_COST;
@@ -1525,8 +1535,26 @@ export async function attemptAuthorizedLocalEdit(input: {
     }
   }
 
-  // 2. Check if floor needs bridging.
+  // 2. Check if floor needs bridging or authorized single-cell hazard replacement.
+  const isHazardFloorReplace =
+    !jump &&
+    span === 1 &&
+    stepDy === 0 &&
+    isReplaceableFloorHazardBlock(floorFact.block);
+  if (isHazardFloorReplace) {
+    const noEdit = { applied: false, editsSpent: 0, actions: Object.freeze([]), budgetExhausted: false };
+    if (!auth.dig || !auth.place) {
+      return Object.freeze({
+        ...noEdit,
+        diagnostic: `hazardous floor ${floorFact.block} at (${toFloor.x},${toFloor.y},${toFloor.z}) requires both dig and place authorization to replace`,
+      });
+    }
+    // Clear blocking clearance cells first so line-of-sight down to `toFloor` is unobstructed,
+    // then mine `toFloor` and immediately place the authorized bridge item in step 3.
+    digTargets.push({ pos: toFloor, block: floorFact.block });
+  }
   const rawNeedsBridge =
+    isHazardFloorReplace ||
     (REPLACEABLE_BLOCKS.has(floorFact.block) && !FLUID_BLOCKS.has(floorFact.block)) ||
     (FLUID_BLOCKS.has(floorFact.block) &&
       (auth.placeItem === undefined || (stepDy === 0 && !jump) || (jump && span === 2) || safeDrop));
@@ -1538,7 +1566,7 @@ export async function attemptAuthorizedLocalEdit(input: {
   //   and execute only `digTargets` so the planner steps/drops onto the natural floor.
   // - Otherwise refuse the unnecessary bridge without mutating terrain.
   const stepDownLanding =
-    rawNeedsBridge && !jump && (stepDy === 0 || stepDy === -1)
+    rawNeedsBridge && !isHazardFloorReplace && !jump && (stepDy === 0 || stepDy === -1)
       ? findWalkableStepDownLanding({
           readBlocks: body.readBlocks.bind(body),
           feet,
@@ -1598,6 +1626,7 @@ export async function attemptAuthorizedLocalEdit(input: {
     const isWaterLanding = bareBlockName(floorFact.block) === "water";
     const dryWideGapEligible =
       !isFluidLanding &&
+      !isHazardFloorReplace &&
       auth.maxEdits - remainingEdits >= 3 &&
       (remainingDelegatedDistance === undefined || remainingDelegatedDistance > remainingEdits);
     if (
@@ -1844,7 +1873,19 @@ export async function attemptAuthorizedLocalEdit(input: {
         });
       }
       if (auth.avoidHazards) {
-        const neighbors = body.readBlocks(sixNeighbors(target.pos)).facts;
+        const isFloorReplacementTarget =
+          isHazardFloorReplace &&
+          target.pos.x === toFloor.x &&
+          target.pos.y === toFloor.y &&
+          target.pos.z === toFloor.z;
+        // For a flat-step floor replacement (e.g. magma_block along a lava shoreline),
+        // horizontal/lower fluid neighbors at y <= toFloor.y cannot flow upward to
+        // player feet at y = toFloor.y + 1, and placeBridge immediately plugs toFloor.
+        // Still refuse if fluid sits directly above toFloor.
+        const hazardProbe = isFloorReplacementTarget
+          ? [{ x: target.pos.x, y: target.pos.y + 1, z: target.pos.z }]
+          : sixNeighbors(target.pos);
+        const neighbors = body.readBlocks(hazardProbe).facts;
         const fluidNeighbor = neighbors.find(
           (n) => n.status === "observed" && n.block !== null && FLUID_BLOCKS.has(n.block)
         );

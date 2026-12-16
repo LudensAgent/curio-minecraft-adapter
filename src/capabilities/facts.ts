@@ -75,6 +75,7 @@ import {
   formatUndergroundVisitedSummary,
   queryDeepestFootprints,
   queryFarthestFootprints,
+  summarizeVisitedExtent,
   type MinecraftFootprintDirection,
 } from "../spatial/footprints.ts";
 import {
@@ -974,6 +975,7 @@ export async function findItem(
 }
 
 const SPATIAL_QUERY_MODES = new Set(["anchors", "deepest", "farthest", "coverage"]);
+const SPATIAL_QUERY_DIMENSIONS = new Set(["overworld", "the_nether", "the_end"]);
 /**
  * Terms that mean the caller is asking about a worked shaft or tunnel. Covers
  * both English and Chinese wording so a purely Chinese query still triggers
@@ -1075,6 +1077,13 @@ export async function querySpatial(
     if (!SPATIAL_QUERY_MODES.has(mode)) {
       throw new TypeError("mode must be anchors, deepest, farthest or coverage");
     }
+    const requestedDimension = request.dimension;
+    if (
+      requestedDimension !== undefined &&
+      !SPATIAL_QUERY_DIMENSIONS.has(requestedDimension)
+    ) {
+      throw new TypeError("dimension must be overworld, the_nether or the_end");
+    }
     const category: MinecraftSpatialQueryCategory =
       request.category === undefined ? "all" : request.category;
     if (!SPATIAL_QUERY_CATEGORIES.has(category)) {
@@ -1108,7 +1117,10 @@ export async function querySpatial(
 
     snapshot = deps.body.captureSnapshot({ includeNotableBlocks: false });
     const currentDim = snapshot.dimension;
+    const targetDim = requestedDimension ?? currentDim;
+    const isCrossDimension = targetDim !== currentDim;
     const feet = feetOf(snapshot);
+    const effectiveFeet = isCrossDimension ? null : feet;
 
     if (mode === "coverage") {
       if (typeof deps.spatial?.hasObservedChunk !== "function") {
@@ -1124,7 +1136,7 @@ export async function querySpatial(
           mode,
           category,
           query,
-          dimension: currentDim,
+          dimension: targetDim,
           truncated: false,
           anchors: Object.freeze([]),
         });
@@ -1134,6 +1146,10 @@ export async function querySpatial(
           ? DEFAULT_COVERAGE_CELL_SIZE
           : boundedInteger(request.cellSize, "cellSize", 16, 256, DEFAULT_COVERAGE_CELL_SIZE);
       const coverageLimit = Math.min(limit, 16);
+      const footprints =
+        typeof deps.body.readFootprints === "function"
+          ? deps.body.readFootprints()
+          : [];
       let bounds: MinecraftSpatialCoverageBounds;
       if (request.bounds !== undefined) {
         if (typeof request.bounds !== "object" || request.bounds === null) {
@@ -1158,51 +1174,79 @@ export async function querySpatial(
         }
         bounds = { minX, maxX, minZ, maxZ };
       } else {
-        const refPoint = explicitCenter ?? feet;
-        if (refPoint === null) {
-          return Object.freeze({
-            ...capabilityResultBase(context, {
-              status: "blocked",
-              stopReason: "position_unreadable",
-              summary:
-                "spatial.query (coverage): player position is unreadable and neither bounds nor center was provided",
-              beforeCaptureId: snapshot.captureId,
-              afterCaptureId: snapshot.captureId,
-              actions: [],
-            }),
-            mode,
-            category,
-            query,
-            dimension: currentDim,
-            truncated: false,
-            anchors: Object.freeze([]),
-          });
+        const refPoint = explicitCenter ?? effectiveFeet;
+        if (refPoint !== null) {
+          const halfSpan = boundedNumber(
+            request.maxHorizontalDistance,
+            "maxHorizontalDistance",
+            1,
+            MAX_COVERAGE_SPAN_BLOCKS / 2,
+            DEFAULT_COVERAGE_RADIUS_BLOCKS
+          );
+          bounds = {
+            minX: Math.floor(refPoint.x - halfSpan),
+            maxX: Math.floor(refPoint.x + halfSpan),
+            minZ: Math.floor(refPoint.z - halfSpan),
+            maxZ: Math.floor(refPoint.z + halfSpan),
+          };
+        } else {
+          const visitedExtent = isCrossDimension
+            ? summarizeVisitedExtent(footprints, { dimension: targetDim })
+            : null;
+          if (visitedExtent === null) {
+            return Object.freeze({
+              ...capabilityResultBase(context, {
+                status: "blocked",
+                stopReason: isCrossDimension ? "no_reference_for_dimension" : "position_unreadable",
+                summary: isCrossDimension
+                  ? `spatial.query (coverage ${targetDim}): no visited positions recorded in ${targetDim} and neither bounds nor center was provided`
+                  : "spatial.query (coverage): player position is unreadable and neither bounds nor center was provided",
+                beforeCaptureId: snapshot.captureId,
+                afterCaptureId: snapshot.captureId,
+                actions: [],
+              }),
+              mode,
+              category,
+              query,
+              dimension: targetDim,
+              truncated: false,
+              anchors: Object.freeze([]),
+            });
+          }
+          const midX = Math.floor((visitedExtent.minX + visitedExtent.maxX) / 2);
+          const midZ = Math.floor((visitedExtent.minZ + visitedExtent.maxZ) / 2);
+          const extentHalf = Math.ceil(
+            Math.max(
+              visitedExtent.maxX - visitedExtent.minX,
+              visitedExtent.maxZ - visitedExtent.minZ
+            ) / 2
+          ) + 64;
+          const defaultHalfSpan = Math.min(
+            MAX_COVERAGE_SPAN_BLOCKS / 2,
+            Math.max(DEFAULT_COVERAGE_RADIUS_BLOCKS, extentHalf)
+          );
+          const halfSpan = boundedNumber(
+            request.maxHorizontalDistance,
+            "maxHorizontalDistance",
+            1,
+            MAX_COVERAGE_SPAN_BLOCKS / 2,
+            defaultHalfSpan
+          );
+          bounds = {
+            minX: Math.floor(midX - halfSpan),
+            maxX: Math.floor(midX + halfSpan),
+            minZ: Math.floor(midZ - halfSpan),
+            maxZ: Math.floor(midZ + halfSpan),
+          };
         }
-        const halfSpan = boundedNumber(
-          request.maxHorizontalDistance,
-          "maxHorizontalDistance",
-          1,
-          MAX_COVERAGE_SPAN_BLOCKS / 2,
-          DEFAULT_COVERAGE_RADIUS_BLOCKS
-        );
-        bounds = {
-          minX: Math.floor(refPoint.x - halfSpan),
-          maxX: Math.floor(refPoint.x + halfSpan),
-          minZ: Math.floor(refPoint.z - halfSpan),
-          maxZ: Math.floor(refPoint.z + halfSpan),
-        };
       }
-      const footprints =
-        typeof deps.body.readFootprints === "function"
-          ? deps.body.readFootprints()
-          : [];
       const spatialPort = deps.spatial;
       const coverage = queryObservedCoverage({
-        dimension: currentDim,
+        dimension: targetDim,
         bounds,
-        hasObservedChunk: (cx, cz) => spatialPort.hasObservedChunk!(currentDim, cx, cz),
+        hasObservedChunk: (cx, cz) => spatialPort.hasObservedChunk!(targetDim, cx, cz),
         footprints,
-        referencePosition: feet,
+        referencePosition: effectiveFeet,
         cellSize,
         limit: coverageLimit,
       });
@@ -1210,7 +1254,9 @@ export async function querySpatial(
         ...capabilityResultBase(context, {
           status: "completed",
           stopReason: null,
-          summary: formatObservedCoverageSummary(coverage, currentDim),
+          summary: formatObservedCoverageSummary(coverage, targetDim, {
+            currentDimension: currentDim,
+          }),
           beforeCaptureId: snapshot.captureId,
           afterCaptureId: snapshot.captureId,
           actions: [],
@@ -1218,7 +1264,7 @@ export async function querySpatial(
         mode,
         category,
         query,
-        dimension: currentDim,
+        dimension: targetDim,
         truncated: coverage.truncated,
         anchors: Object.freeze([]),
         coverage,
@@ -1236,14 +1282,16 @@ export async function querySpatial(
           : [];
       const refPoint =
         mode === "deepest"
-          ? (explicitCenter ?? feet)
-          : (explicitOrigin ?? feet);
+          ? (explicitCenter ?? effectiveFeet)
+          : (explicitOrigin ?? effectiveFeet);
       if (refPoint === null) {
         return Object.freeze({
           ...capabilityResultBase(context, {
             status: "blocked",
-            stopReason: "position_unreadable",
-            summary: `spatial.query (${mode}): player position is unreadable and no ${mode === "deepest" ? "center" : "origin"} was provided`,
+            stopReason: isCrossDimension ? "no_reference_for_dimension" : "position_unreadable",
+            summary: isCrossDimension
+              ? `spatial.query (${mode} ${targetDim}): cross-dimension query requires explicit ${mode === "deepest" ? "center" : "origin"} while in ${currentDim}`
+              : `spatial.query (${mode}): player position is unreadable and no ${mode === "deepest" ? "center" : "origin"} was provided`,
             beforeCaptureId: snapshot.captureId,
             afterCaptureId: snapshot.captureId,
             actions: [],
@@ -1251,7 +1299,7 @@ export async function querySpatial(
           mode,
           category,
           query,
-          dimension: currentDim,
+          dimension: targetDim,
           truncated: false,
           anchors: Object.freeze([]),
           points: Object.freeze([]),
@@ -1270,21 +1318,21 @@ export async function querySpatial(
             ? undefined
             : boundedNumber(request.maxY, "maxY", -64, 320, 320);
         const res = queryDeepestFootprints(footprints, {
-          dimension: currentDim,
+          dimension: targetDim,
           center: refPoint,
           maxHorizontalDistance,
           ...(maxY === undefined ? {} : { maxY }),
           excludeFluids,
           limit,
-          readBlocks: (positions) => deps.body.readBlocks(positions),
+          ...(isCrossDimension ? {} : { readBlocks: (positions) => deps.body.readBlocks(positions) }),
         });
-        const corridorEntries = corridorEntriesNear(deps, currentDim, refPoint, feet);
+        const corridorEntries = corridorEntriesNear(deps, targetDim, refPoint, effectiveFeet);
         let deepestReachable: MinecraftSpatialDeepestReachable | null = null;
         let reachabilityPrefix = "";
         const diagnostics: string[] = [];
         if (
           typeof deps.spatial?.searchRouteCandidate === "function" &&
-          feet !== null
+          effectiveFeet !== null
         ) {
           const DEPTH_PROBE_TOTAL_BUDGET_MS = 450;
           const DEPTH_PROBE_MIN_SECONDARY_MS = 25;
@@ -1292,16 +1340,16 @@ export async function querySpatial(
           const DEPTH_PROBE_MAX_PREPARE_SECTIONS = 64;
           const probeClock = deps.now ?? Date.now;
           const probeDeadlineMs = probeClock() + DEPTH_PROBE_TOTAL_BUDGET_MS;
-          const deepestVisited = res.points.find((pt) => pt.y < feet.y - 0.5) ?? null;
+          const deepestVisited = res.points.find((pt) => pt.y < effectiveFeet.y - 0.5) ?? null;
           const runDepthProbe = (
             target: { readonly x: number; readonly y: number; readonly z: number },
             maxPrepareSections: number
           ) => {
             const remainingMs = Math.max(1, probeDeadlineMs - probeClock());
             return deps.spatial!.searchRouteCandidate!({
-              dim: currentDim,
+              dim: targetDim,
               body: {
-                feet: { x: feet.x, y: feet.y, z: feet.z },
+                feet: { x: effectiveFeet.x, y: effectiveFeet.y, z: effectiveFeet.z },
                 width: 0.6,
                 height: 1.8,
                 pose: "standing",
@@ -1348,9 +1396,9 @@ export async function querySpatial(
             }
           };
           const verticalTarget = {
-            x: Math.floor(feet.x) + 0.5,
+            x: Math.floor(effectiveFeet.x) + 0.5,
             y: -64,
-            z: Math.floor(feet.z) + 0.5,
+            z: Math.floor(effectiveFeet.z) + 0.5,
           };
           const primaryTarget =
             deepestVisited !== null
@@ -1375,7 +1423,7 @@ export async function querySpatial(
                 mode,
                 category,
                 query,
-                dimension: currentDim,
+                dimension: targetDim,
                 truncated: res.truncated,
                 anchors: Object.freeze([]),
                 points: res.points,
@@ -1434,7 +1482,7 @@ export async function querySpatial(
                   best = verticalBest;
                 }
               }
-              if (best !== null && best.y < feet.y - 0.5) {
+              if (best !== null && best.y < effectiveFeet.y - 0.5) {
                 const pos = Object.freeze({
                   x: Math.floor(best.x),
                   y: Math.floor(best.y),
@@ -1452,7 +1500,7 @@ export async function querySpatial(
                     : `; deepest visited (${deepestVisited.position.x},${deepestVisited.position.y},${deepestVisited.position.z}) unreachable (${probeStatus})`;
                 reachabilityPrefix = `deepest_reachable=(${pos.x},${pos.y},${pos.z}) y=${pos.y} [reachable in remembered map via move.travel_to${visitedNote}]; `;
               } else if (deepestVisited !== null) {
-                reachabilityPrefix = `deepest_reachable=none_below_current_y(${Math.floor(feet.y)}) [deepest visited (${deepestVisited.position.x},${deepestVisited.position.y},${deepestVisited.position.z}) unreachable: ${probeStatus}]; `;
+                reachabilityPrefix = `deepest_reachable=none_below_current_y(${Math.floor(effectiveFeet.y)}) [deepest visited (${deepestVisited.position.x},${deepestVisited.position.y},${deepestVisited.position.z}) unreachable: ${probeStatus}]; `;
               }
             }
           } catch (error) {
@@ -1469,7 +1517,7 @@ export async function querySpatial(
                 mode,
                 category,
                 query,
-                dimension: currentDim,
+                dimension: targetDim,
                 truncated: res.truncated,
                 anchors: Object.freeze([]),
                 points: res.points,
@@ -1501,15 +1549,16 @@ export async function querySpatial(
           .join(", ");
         const corridorText = formatCorridorEntries(corridorEntries);
         const undergroundSummary = formatUndergroundVisitedSummary(footprints, {
-          dimension: currentDim,
+          dimension: targetDim,
         });
         const undergroundText = undergroundSummary === null ? "" : `; ${undergroundSummary}`;
+        const dimTag = isCrossDimension ? `${targetDim}, ` : "";
         const summary =
           res.points.length > 0
-            ? `spatial.query (deepest, radius=${maxHorizontalDistance}m${maxY === undefined ? "" : `, maxY=${maxY}`}): ${reachabilityPrefix}${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]${corridorText}${undergroundText}`
+            ? `spatial.query (deepest, ${dimTag}radius=${maxHorizontalDistance}m${maxY === undefined ? "" : `, maxY=${maxY}`}): ${reachabilityPrefix}${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]${corridorText}${undergroundText}`
             : reachabilityPrefix.length > 0
-              ? `spatial.query (deepest, radius=${maxHorizontalDistance}m): ${reachabilityPrefix}no visited grounded points found in ${currentDim}${corridorText}${undergroundText}`
-              : `spatial.query (deepest, radius=${maxHorizontalDistance}m): no visited grounded points found in ${currentDim}${corridorText}${undergroundText}`;
+              ? `spatial.query (deepest, ${dimTag}radius=${maxHorizontalDistance}m): ${reachabilityPrefix}no visited grounded points found in ${targetDim}${corridorText}${undergroundText}`
+              : `spatial.query (deepest, ${dimTag}radius=${maxHorizontalDistance}m): no visited grounded points found in ${targetDim}${corridorText}${undergroundText}`;
         return Object.freeze({
           ...capabilityResultBase(context, {
             status: "completed",
@@ -1523,7 +1572,7 @@ export async function querySpatial(
           mode,
           category,
           query,
-          dimension: currentDim,
+          dimension: targetDim,
           truncated: res.truncated,
           anchors: Object.freeze([]),
           points: res.points,
@@ -1569,14 +1618,14 @@ export async function querySpatial(
         };
       }
       const res = queryFarthestFootprints(footprints, {
-        dimension: currentDim,
+        dimension: targetDim,
         origin: refPoint,
         direction,
         coneHalfAngleDeg,
         ...(yBand === undefined ? {} : { yBand }),
         excludeFluids,
         limit,
-        readBlocks: (positions) => deps.body.readBlocks(positions),
+        ...(isCrossDimension ? {} : { readBlocks: (positions) => deps.body.readBlocks(positions) }),
       });
       const shown = res.points
         .map((pt) => {
@@ -1589,10 +1638,11 @@ export async function querySpatial(
           return `(${pt.position.x},${pt.position.y},${pt.position.z}) along=${pt.along}m lat=${pt.lateral}m [${pt.surfaceState}${frontierTag}]${staleTag}`;
         })
         .join(", ");
+      const dimTag = isCrossDimension ? `${targetDim} ` : "";
       const summary =
         res.points.length > 0
-          ? `spatial.query (farthest ${direction}): ${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]`
-          : `spatial.query (farthest ${direction}): no visited grounded points found in ${currentDim}`;
+          ? `spatial.query (farthest ${dimTag}${direction}): ${res.points.length} visited point(s)${res.truncated ? " (truncated)" : ""} [${shown}]`
+          : `spatial.query (farthest ${dimTag}${direction}): no visited grounded points found in ${targetDim}`;
       return Object.freeze({
         ...capabilityResultBase(context, {
           status: "completed",
@@ -1605,7 +1655,7 @@ export async function querySpatial(
         mode,
         category,
         query,
-        dimension: currentDim,
+        dimension: targetDim,
         truncated: res.truncated,
         anchors: Object.freeze([]),
         points: res.points,
@@ -1628,14 +1678,14 @@ export async function querySpatial(
         mode,
         category,
         query,
-        dimension: currentDim,
+        dimension: targetDim,
         truncated: false,
         anchors: Object.freeze([]),
       });
     }
 
-    const scope = deps.spatial.createScope(currentDim);
-    const anchorCenter = explicitCenter ?? feet;
+    const scope = deps.spatial.createScope(targetDim);
+    const anchorCenter = explicitCenter ?? effectiveFeet;
     const searchQuery = query ?? (category !== "all" ? category : undefined);
     const raw = await deps.spatial.searchAnchors(
       {
@@ -1795,20 +1845,20 @@ export async function querySpatial(
     const anchors = anchorPreview.slice(0, limit);
     const spatial = deps.spatial;
     let cancelled = request.signal?.aborted === true;
-    if (!cancelled && (query !== null || category !== "all") && feet !== null &&
+    if (!cancelled && (query !== null || category !== "all") && effectiveFeet !== null &&
       typeof spatial?.searchRouteCandidate === "function" &&
-      (request.center === undefined || distance(feet, request.center) <= 2) && anchors.length > 0) {
+      (request.center === undefined || distance(effectiveFeet, request.center) <= 2) && anchors.length > 0) {
       const searchRouteCandidate = spatial.searchRouteCandidate.bind(spatial);
       const probeClock = deps.now ?? Date.now;
       const probeDeadlineMs = probeClock() + 350;
-      const body = { feet: { x: feet.x, y: feet.y, z: feet.z }, width: 0.6, height: 1.8, pose: "standing" as const };
+      const body = { feet: { x: effectiveFeet.x, y: effectiveFeet.y, z: effectiveFeet.z }, width: 0.6, height: 1.8, pose: "standing" as const };
       const rules = createMinecraftNavigationRules();
       for (const [index, anchor] of anchors.slice(0, 4).entries()) {
         if (probeDeadlineMs - probeClock() < 15) break;
         const block = anchor.position ?? anchor.samplePosition ?? anchor.approximateCenter!;
         const target = { x: block.x + 0.5, y: block.y, z: block.z + 0.5 };
         const runProbe = async (maxPrepareSections: number) => searchRouteCandidate({
-          dim: currentDim,
+          dim: targetDim,
           body,
           target,
           rules,
@@ -1836,7 +1886,7 @@ export async function querySpatial(
         if (probe === undefined) continue;
         const reachable = probe.status === "FOUND";
         const prefix = probe.prefix;
-        const end = reachable ? probe.points?.at(-1) ?? feet : prefix != null && !prefix.atStart ? prefix.endpoint : undefined;
+        const end = reachable ? probe.points?.at(-1) ?? effectiveFeet : prefix != null && !prefix.atStart ? prefix.endpoint : undefined;
         if (end === undefined) continue;
         anchors[index] = Object.freeze({
           ...anchor,
@@ -1861,7 +1911,7 @@ export async function querySpatial(
         mode,
         category,
         query,
-        dimension: currentDim,
+        dimension: targetDim,
         truncated,
         anchors: Object.freeze([]),
       });
@@ -1875,17 +1925,17 @@ export async function querySpatial(
       NonNullable<MinecraftSpatialQueryAnchor["nearestCorridor"]>
     >();
     if (typeof deps.spatial?.queryNearestCorridor === "function") {
-      const reference = feet === null
+      const reference = effectiveFeet === null
         ? undefined
-        : { x: Math.floor(feet.x), y: Math.floor(feet.y), z: Math.floor(feet.z) };
+        : { x: Math.floor(effectiveFeet.x), y: Math.floor(effectiveFeet.y), z: Math.floor(effectiveFeet.z) };
       for (const anchor of shownAnchors) {
         const position = anchor.position ?? anchor.samplePosition ?? anchor.approximateCenter;
         if (position === undefined) continue;
-        if (anchor.category !== "resource" && (feet === null || position.y >= feet.y - 4)) {
+        if (anchor.category !== "resource" && (effectiveFeet === null || position.y >= effectiveFeet.y - 4)) {
           continue;
         }
         const proximity = deps.spatial.queryNearestCorridor({
-          dim: currentDim,
+          dim: targetDim,
           target: position,
           ...(reference === undefined ? {} : { reference }),
           maxRadius: 16,
@@ -1938,11 +1988,11 @@ export async function querySpatial(
           .readContainerFacts()
           .filter(
             (fact) =>
-              fact.dimension === currentDim &&
+              fact.dimension === targetDim &&
               shownContainerKeys.has(`${fact.position.x},${fact.position.y},${fact.position.z}`)
           );
         const removedKeys = new Set<string>();
-        if (matchingFacts.length > 0 && typeof deps.body.readBlocks === "function") {
+        if (!isCrossDimension && matchingFacts.length > 0 && typeof deps.body.readBlocks === "function") {
           const read = deps.body.readBlocks(matchingFacts.map((fact) => fact.position)).facts;
           for (let index = 0; index < matchingFacts.length; index += 1) {
             const observed = read[index];
@@ -1990,8 +2040,8 @@ export async function querySpatial(
     const corridorKeywords =
       query !== null && CORRIDOR_QUERY_KEYWORDS.test(query);
     const anchorCorridorEntries =
-      corridorKeywords && feet !== null
-        ? corridorEntriesNear(deps, currentDim, feet)
+      corridorKeywords && effectiveFeet !== null
+        ? corridorEntriesNear(deps, targetDim, effectiveFeet)
         : [];
     const corridorRecallText = formatCorridorEntries(anchorCorridorEntries);
     const snapshotCapturedAt = snapshot.capturedAt;
@@ -2048,7 +2098,7 @@ export async function querySpatial(
     const moreAnchors = anchors.length > shownAnchors.length
       ? `, +${anchors.length - shownAnchors.length} more`
       : "";
-    const filterLabel = `${category}${query === null ? "" : `, "${query}"`}`;
+    const filterLabel = `${isCrossDimension ? `${targetDim}, ` : ""}${category}${query === null ? "" : `, "${query}"`}`;
     const shaftHint =
       anchors.length === 0 &&
       query !== null &&
@@ -2068,7 +2118,7 @@ export async function querySpatial(
         ? `${unmatchedPrefix}${anchors.length} observed anchor(s), ${matchesText} [${shown}${moreAnchors}]`
         : totalMatched > 0
           ? `${matchesText}, no anchors in preview`
-          : `no observed anchors found in ${currentDim}${truncated ? " (truncated)" : ""}${shaftHint}`;
+          : `no observed anchors found in ${targetDim}${truncated ? " (truncated)" : ""}${shaftHint}`;
     const fungusBiomeHint = shownAnchors.some(
       (anchor) => anchor.label === "warped_fungus" || anchor.label === "crimson_fungus"
     )
@@ -2079,7 +2129,7 @@ export async function querySpatial(
       : "";
     const trackedMobOverview =
       query === null && category === "all" && typeof deps.spatial?.summarizeTrackedMobs === "function"
-        ? deps.spatial.summarizeTrackedMobs(currentDim)
+        ? deps.spatial.summarizeTrackedMobs(targetDim)
         : [];
     const trackedMobHint =
       trackedMobOverview.length > 0
@@ -2105,7 +2155,7 @@ export async function querySpatial(
       mode,
       category,
       query,
-      dimension: currentDim,
+      dimension: targetDim,
       truncated,
       anchors: Object.freeze(enrichedAnchors),
       ...(anchorCorridorEntries.length === 0

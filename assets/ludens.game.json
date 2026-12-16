@@ -1165,12 +1165,12 @@
       },
       {
         "id": "ludens.minecraft.java.contract.spatial.query.input",
-        "version": "1",
+        "version": "2",
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json"
       },
       {
         "id": "ludens.minecraft.java.contract.spatial.query.output",
-        "version": "1",
+        "version": "2",
         "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json"
       },
       {
@@ -1635,7 +1635,7 @@
         {
           "path": "skills/base/spatial-query.skill.json",
           "skillId": "spatial.query",
-          "version": "1.0.5",
+          "version": "1.0.6",
           "bindingKey": "minecraft-mineflayer/base/spatial_query",
           "implementationId": "minecraft.base.spatial_query",
           "implementationVersion": "1.0.0"
@@ -2176,13 +2176,13 @@
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.input.contract.json",
-        "sha256": "sha256:4a2d4dedc890aa197465957d9e3a84c00dac66bc3fe4bd2e117e6eb22e5e6935",
-        "bytes": 5081
+        "sha256": "sha256:60f533bd9375561764ab04807c25b7d6e545b3fe34716a9d583c563e1aefcbfe",
+        "bytes": 5410
       },
       {
         "path": "contracts/minecraft-java-1.20.1/spatial-query.output.contract.json",
-        "sha256": "sha256:8811cb1561419b0a9b80cf249571f726b21a4440924b239516a2084483905286",
-        "bytes": 9360
+        "sha256": "sha256:552e1a5f59cf256d6fca57553ba82ac6236d8f60792f5838c02186f6450b8a4f",
+        "bytes": 9524
       },
       {
         "path": "contracts/minecraft-java-1.20.1/swim.input.contract.json",
@@ -2731,8 +2731,8 @@
       },
       {
         "path": "skills/base/spatial-query.skill.json",
-        "sha256": "sha256:f574de98fe2440c534f847b028a5d42299dfc6e4894e0de76b17ca654b9f74eb",
-        "bytes": 1328
+        "sha256": "sha256:530062e71a564512c61e5a6214534760faad4a0640b44c023432d0de28f52202",
+        "bytes": 1440
       },
       {
         "path": "skills/base/swim.skill.json",

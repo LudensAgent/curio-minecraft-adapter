@@ -210,6 +210,30 @@ test("tracks animals, villagers, and iron golems by UUID without TTL expiry, kee
   assert.equal(expandSpatialAnchorTokens("马铃薯").includes("horse"), false);
   assert.equal(expandSpatialAnchorTokens("猪灵").includes("pig"), false);
 
+  // Boolean connectors (OR / AND / NOT) must not survive as anchor tokens and false-match substrings like "ore".
+  for (const [label, query, expectedTokens] of [
+    ["OR between block names", "warped_nylium OR warped_stem", ["warped_nylium", "warped_stem"]],
+    ["AND / NOT connectors", "chest AND barrel NOT coal_ore", ["chest", "barrel", "coal_ore"]],
+    ["standalone OR yields no tokens", "OR", []],
+  ] as const) {
+    assert.deepEqual(expandSpatialAnchorTokens(query), [...expectedTokens], label);
+  }
+  const netherCtx = contextFor(harness.memory, "the_nether");
+  await harness.memory.ingestSnapshot(
+    makeSnapshot(
+      [
+        selfPosObs({ x: 0.5, y: 64, z: 0.5 }, t0),
+        blockObservation("nether_quartz_ore", { x: 2, y: 64, z: 0 }, { observedAt: t0 }),
+      ],
+      { dimension: "the_nether", capturedAt: t0 }
+    )
+  );
+  const orMiss = await harness.memory.searchAnchors(
+    { scope: netherCtx.spatialScope, query: "warped_nylium OR warped_stem" },
+    netherCtx
+  );
+  assert.equal(orMiss.anchors.length, 0, `OR must not match nether_quartz_ore: ${JSON.stringify(orMiss.anchors)}`);
+
   // querySpatial empty overview surfaces remembered mobs summary without polluting anchors.
   const body = createCapabilityBody({ position: { x: 0.5, y: 64, z: 0.5 } });
   const spatialOverview = await createMinecraftCapabilities({

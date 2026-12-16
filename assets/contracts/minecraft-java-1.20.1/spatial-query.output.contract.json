@@ -1,7 +1,7 @@
 {
   "ref": {
     "id": "ludens.minecraft.java.contract.spatial.query.output",
-    "version": "1"
+    "version": "2"
   },
   "input": {
     "type": "null"
@@ -334,8 +334,12 @@
                         "z": { "type": "number" }
                       }
                     },
-                    "distance": { "type": "number" }
-                  }
+                    "distance": { "type": "number" },
+                    "distanceFromReference": { "type": "number" }
+                  },
+                  "optional": [
+                    "distanceFromReference"
+                  ]
                 }
               },
               "optional": [

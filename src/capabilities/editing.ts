@@ -157,6 +157,7 @@ const GRAVITY_BLOCKS: ReadonlySet<string> = new Set([
 ]);
 
 const LIQUID_BLOCKS: ReadonlySet<string> = new Set(["water", "lava", "bubble_column"]);
+const REPLACEABLE_HAZARD_FLOOR_BLOCKS: ReadonlySet<string> = new Set(["magma_block"]);
 
 function compassLabelOf(dx: number, dz: number): string {
   const ns = dz < 0 ? "N" : dz > 0 ? "S" : "";
@@ -1959,6 +1960,7 @@ export async function excavate(
         }
       }
       let needsFloorPlacement = false;
+      const hazardFloorState: { fact: MinecraftBlockReadFact | null } = { fact: null };
       let isOpenCavernStep = false;
       const evaluateStepSupport = async (
         supFact: MinecraftBlockReadFact,
@@ -1971,6 +1973,114 @@ export async function excavate(
           return finish(stopStatus, "support_not_observed", "the cell below the target is not currently loaded", {
             startCell, planned: length, lastBlock,
           }, snap);
+        }
+        if (
+          supFact.block !== null &&
+          REPLACEABLE_HAZARD_FLOOR_BLOCKS.has(stripBlockNamespace(supFact.block)) &&
+          !matchesStopBlock(supFact.block)
+        ) {
+          if (activeFloorBlock === undefined) {
+            await flushSpatial();
+            return finish(
+              stopStatus,
+              "support_hazard",
+              `the ${request.mode} target (${cell.x},${cell.y},${cell.z}) has hazardous floor ${supFact.block} at (${support.x},${support.y},${support.z}) (pass floorBlock: { item } to authorize replacing ${supFact.block} floor or change excavation direction)`,
+              { startCell, planned: length, lastBlock: supFact.block },
+              snap
+            );
+          }
+          if (floorBlockExhausted) {
+            await flushSpatial();
+            return finish(
+              cells.length + floorBlocksPlaced > 0 ? "partial" : stopStatus,
+              "inventory_slot_empty",
+              `excavate stopped at step ${step}: pinned ${activeFloorBlock.item} floor stack was exhausted before replacing ${supFact.block} floor`,
+              { startCell, planned: length, lastBlock: supFact.block },
+              snap
+            );
+          }
+          if (cells.length + floorBlocksPlaced + 2 > maxActions) {
+            await flushSpatial();
+            return finish(
+              "partial",
+              "action_budget",
+              `excavate stopped at its action budget before replacing ${supFact.block} floor support`,
+              { startCell, planned: length, lastBlock: supFact.block },
+              snap
+            );
+          }
+          if (
+            distance(eye, {
+              x: support.x + 0.5,
+              y: support.y + 0.5,
+              z: support.z + 0.5,
+            }) > EDIT_REACH
+          ) {
+            await flushSpatial();
+            return finish(
+              stopStatus,
+              "out_of_reach",
+              `hazardous floor cell (${support.x},${support.y},${support.z}) is outside reach`,
+              { startCell, planned: length, lastBlock: supFact.block },
+              snap
+            );
+          }
+          // Exclude support.y + 1 (`cell`), which is cleared before floor placement.
+          const hasAdjacentSolidFace = deps.body
+            .readBlocks([
+              { x: support.x + 1, y: support.y, z: support.z },
+              { x: support.x - 1, y: support.y, z: support.z },
+              { x: support.x, y: support.y - 1, z: support.z },
+              { x: support.x, y: support.y, z: support.z + 1 },
+              { x: support.x, y: support.y, z: support.z - 1 },
+            ])
+            .facts.some((neighbor) => isSupportBlock(neighbor));
+          if (!hasAdjacentSolidFace) {
+            await flushSpatial();
+            return finish(
+              stopStatus,
+              "support_hazard",
+              `hazardous floor ${supFact.block} at (${support.x},${support.y},${support.z}) has no observed adjacent solid face to attach replacement ${activeFloorBlock.item}`,
+              { startCell, planned: length, lastBlock: supFact.block },
+              snap
+            );
+          }
+          const checkSnap = snap ?? deps.body.captureSnapshot({ includeNotableBlocks: false });
+          const floorInv = inventoryCounts(checkSnap);
+          if (floorInv !== null && (floorInv.get(activeFloorBlock.item) ?? 0) <= 0) {
+            await flushSpatial();
+            return finish(
+              cells.length + floorBlocksPlaced > 0 ? "partial" : stopStatus,
+              "inventory_slot_empty",
+              `excavate stopped at step ${step}: no ${activeFloorBlock.item} available to replace ${supFact.block} floor at (${support.x},${support.y},${support.z})`,
+              { startCell, planned: length, lastBlock: supFact.block },
+              checkSnap
+            );
+          }
+          const floorTierStop = await checkHarvestTierStop(
+            [{ position: support, fact: supFact }],
+            checkSnap
+          );
+          if (floorTierStop !== null) return floorTierStop;
+          const blockedBeforeFloorReplace = dispatchBlocker(
+            context,
+            request.signal,
+            undefined,
+            actions.length > 0
+          );
+          if (blockedBeforeFloorReplace !== null) {
+            await flushSpatial();
+            return finish(
+              blockedBeforeFloorReplace.status,
+              blockedBeforeFloorReplace.stopReason,
+              "excavate stopped before replacing hazardous floor support",
+              { startCell, planned: length, lastBlock: supFact.block },
+              snap
+            );
+          }
+          hazardFloorState.fact = supFact;
+          needsFloorPlacement = true;
+          return null;
         }
         if (!isSupportBlock(supFact)) {
           const replaceableFloor =
@@ -2529,7 +2639,119 @@ export async function excavate(
         }
       }
       // Clear occluding blocks while standing on the current support, then
-      // place and verify the delegated floor before advancing.
+      // replace any authorized hazard floor (e.g. magma_block) and place/verify
+      // the delegated floor before advancing.
+      const replaceHazardFloor = hazardFloorState.fact;
+      if (replaceHazardFloor !== null && activeFloorBlock !== undefined) {
+        if (request.signal?.aborted) {
+          await flushSpatial();
+          return finish("cancelled", "aborted", "excavate was cancelled before replacing hazardous floor", {
+            startCell, planned: length, lastBlock,
+          }, deps.body.captureSnapshot());
+        }
+        if (cells.length + floorBlocksPlaced + 2 > maxActions) {
+          await flushSpatial();
+          return finish(
+            "partial",
+            "action_budget",
+            `excavate stopped at its action budget before replacing ${replaceHazardFloor.block ?? "hazardous"} floor support`,
+            { startCell, planned: length, lastBlock },
+            deps.body.captureSnapshot()
+          );
+        }
+        const beforeHazardDig = deps.body.captureSnapshot({ includeNotableBlocks: false });
+        const hazardFloorInv = inventoryCounts(beforeHazardDig);
+        if (
+          floorBlockExhausted ||
+          (hazardFloorInv !== null && (hazardFloorInv.get(activeFloorBlock.item) ?? 0) <= 0)
+        ) {
+          await flushSpatial();
+          return finish(
+            cells.length + floorBlocksPlaced > 0 ? "partial" : "blocked",
+            "inventory_slot_empty",
+            `excavate stopped at step ${step}: no ${activeFloorBlock.item} left to replace ${replaceHazardFloor.block ?? "hazardous"} floor at (${support.x},${support.y},${support.z})`,
+            { startCell, planned: length, lastBlock },
+            beforeHazardDig
+          );
+        }
+        const blockedBeforeHazardDig = dispatchBlocker(
+          context,
+          request.signal,
+          undefined,
+          actions.length > 0
+        );
+        if (blockedBeforeHazardDig !== null) {
+          await flushSpatial();
+          return finish(
+            blockedBeforeHazardDig.status,
+            blockedBeforeHazardDig.stopReason,
+            "excavate stopped before mining hazardous floor support",
+            { startCell, planned: length, lastBlock },
+            blockedBeforeHazardDig.status === "unknown" ? null : beforeHazardDig
+          );
+        }
+        let hazardDigTool = activeTool;
+        if (unpinnedToolItem !== null) {
+          const plainCandidates = resolvePlainDurableToolSlots(beforeHazardDig, unpinnedToolItem);
+          if (plainCandidates !== null && plainCandidates.length > 0) {
+            const picked = plainCandidates[0]!;
+            if (
+              lastUnpinnedToolCount !== null &&
+              plainCandidates.length < lastUnpinnedToolCount
+            ) {
+              toolRolloverNotes.push(
+                `rolled over depleted ${unpinnedToolItem} -> s${picked.slot} (${picked.remainingDurability}/${picked.maxDurability})`
+              );
+            }
+            lastUnpinnedToolCount = plainCandidates.length;
+            hazardDigTool = { item: unpinnedToolItem, inventorySlot: picked.slot };
+          }
+        } else if (displacedTool !== undefined) {
+          const slot = resolveExcavationSlot(beforeHazardDig, displacedTool.name, displacedTool);
+          if (slot === undefined && activeTool === undefined) {
+            await flushSpatial();
+            return finish(
+              "partial",
+              "tool_no_longer_held",
+              "the previously held digging tool could not be located before replacing the hazardous floor",
+              { startCell, planned: length, lastBlock },
+              beforeHazardDig
+            );
+          }
+          if (slot !== undefined) {
+            hazardDigTool = { item: displacedTool.name, inventorySlot: slot };
+            if (activeTool?.inventorySlot !== undefined) {
+              activeTool = { item: displacedTool.name, inventorySlot: slot };
+            }
+          }
+        }
+        lastBlock = replaceHazardFloor.block;
+        const hazardMineReceipt = await deps.body.actions.mineCell({
+          position: support,
+          ...(replaceHazardFloor.block === null ? {} : { expectedBlock: replaceHazardFloor.block }),
+          ...(hazardDigTool === undefined ? {} : { tool: hazardDigTool }),
+          ...(request.signal === undefined ? {} : { signal: request.signal }),
+        });
+        actions.push(actionRef(hazardMineReceipt));
+        const mappedHazardMine = mapActionReceiptStatus(hazardMineReceipt);
+        if (mappedHazardMine.status !== "completed") {
+          await flushSpatial();
+          const detail = hazardMineReceipt.summary ? ` (${hazardMineReceipt.summary})` : "";
+          return finish(
+            cells.length + floorBlocksPlaced > 0 ? "partial" : mappedHazardMine.status,
+            mappedHazardMine.stopReason,
+            `excavate stopped at step ${step}: could not mine ${replaceHazardFloor.block ?? "hazardous"} floor at (${support.x},${support.y},${support.z}): ${mappedHazardMine.stopReason}${detail}`,
+            { startCell, planned: length, lastBlock },
+            hazardMineReceipt.status === "unknown" ? null : deps.body.captureSnapshot()
+          );
+        }
+        displacedTool = undefined;
+        cells.push(support);
+        minedThisStep.push(support);
+        if (deps.spatial !== undefined) {
+          spatialCells.push(support);
+        }
+      }
       if (needsFloorPlacement && activeFloorBlock !== undefined) {
         const blockedBeforeFloor = dispatchBlocker(
           context,

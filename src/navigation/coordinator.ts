@@ -88,6 +88,7 @@ import {
   attemptAuthorizedLocalEdit,
   findLocalPillarReconnect,
   isProtectedEditBlock,
+  isReplaceableFloorHazardBlock,
   isWalkableStepDownBridgeCell,
   localEditCellKey,
   localEditProbeCells,
@@ -5082,7 +5083,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.insertedCells}; segments=${state.segments.length}${doorway === undefined ? "" : `; nearbyDoorway=${doorway}`}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${detail}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.insertedCells}${state.insertedCells === 0 && (projection.along >= 8 || state.segments.length >= 2) ? " (route stayed within previously observed area)" : ""}; segments=${state.segments.length}${doorway === undefined ? "" : `; nearbyDoorway=${doorway}`}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${detail}`,
     });
   }
 
@@ -6656,24 +6657,21 @@ export function createMinecraftNavigation(
               state.lastStopDetail = null;
               continue;
             }
-            if (
-              intent.editAuthorization !== null &&
-              (search.status === "NO_PATH_IN_MEMORY" ||
-                search.status === "INSUFFICIENT_EVIDENCE" ||
-                search.status === "UNSUPPORTED") &&
-              (await tryAuthorizedLocalEdit(
-                state,
-                intent,
-                search,
-                feet,
-                measured.snapshot,
-                signal
-              ))
-            ) {
-              state.lastStopDetail = null;
-              continue;
-            }
             if (search.status === "UNSUPPORTED") {
+              if (
+                intent.editAuthorization !== null &&
+                (await tryAuthorizedLocalEdit(
+                  state,
+                  intent,
+                  search,
+                  feet,
+                  measured.snapshot,
+                  signal
+                ))
+              ) {
+                state.lastStopDetail = null;
+                continue;
+              }
               if (state.lastStopDetail !== null) {
                 state.diagnostics.push(
                   `explore blocked by unsupported movement: ${state.lastStopDetail}`
@@ -6717,8 +6715,31 @@ export function createMinecraftNavigation(
               );
               throw new NavigationStop("blocked", "unexpected_found");
             }
+            // Probe open lateral frontiers before spending local edits or declaring solid_terrain_ahead,
+            // matching the BUDGET_EXHAUSTED branch so corridors beside solid walls are reused first.
             const failure = await handleExploreNoPath(state, intent, search.status, signal);
-            if (failure !== null) {
+            if (failure === null) {
+              state.lastStopDetail = null;
+              state.lastEditDiagnostic = null;
+              continue;
+            }
+            if (
+              intent.editAuthorization !== null &&
+              (search.status === "NO_PATH_IN_MEMORY" ||
+                search.status === "INSUFFICIENT_EVIDENCE") &&
+              (await tryAuthorizedLocalEdit(
+                state,
+                intent,
+                search,
+                feet,
+                measured.snapshot,
+                signal
+              ))
+            ) {
+              state.lastStopDetail = null;
+              continue;
+            }
+            {
               const rejected = search.elevationRejected;
               if (rejected !== undefined) {
                 const notes: string[] = [];
@@ -6754,9 +6775,6 @@ export function createMinecraftNavigation(
               }
               throw new NavigationStop(failure.status, failure.reason);
             }
-            state.lastStopDetail = null;
-            state.lastEditDiagnostic = null;
-            continue;
           }
           if (shaftWaypoint === undefined && (targetBlocker != null || exactFeet) &&
               (search.status === "BUDGET_EXHAUSTED" || search.status === "NO_PATH_IN_MEMORY" ||
@@ -8481,30 +8499,41 @@ export function createMinecraftNavigation(
         // support is checked. Preserve place authorization when the landing floor
         // itself also needs bridging (unless it is a passable descending step).
         let combinedDigAndBridge = false;
+        let floorHazardReplace = false;
         if (
           !floorGap &&
           auth.dig &&
-          hasCollision &&
           Number.isInteger(boundary.to.y) &&
           mode === "walk" &&
           ty === fy &&
           typeof body.readBlocks === "function"
         ) {
           const floor = body.readBlocks([{ x: tx, y: ty - 1, z: tz }]).facts[0];
-          combinedDigAndBridge =
+          if (hasCollision) {
+            combinedDigAndBridge =
+              floor?.status === "observed" &&
+              floor.block !== null &&
+              (REPLACEABLE_BLOCKS.has(floor.block) || FLUID_BLOCKS.has(floor.block)) &&
+              !(descendingTarget && passableDropColumns.has(columnKey));
+          }
+          if (
+            auth.place &&
+            Math.abs(tx - fx) + Math.abs(tz - fz) === 1 &&
             floor?.status === "observed" &&
             floor.block !== null &&
-            (REPLACEABLE_BLOCKS.has(floor.block) || FLUID_BLOCKS.has(floor.block)) &&
-            !(descendingTarget && passableDropColumns.has(columnKey));
+            isReplaceableFloorHazardBlock(floor.block)
+          ) {
+            floorHazardReplace = true;
+          }
         }
         if (floorGap && mode === "walk" && ty === fy && descendingTarget && passableDropColumns.has(columnKey)) {
           floorGap = false;
         }
-        if (!floorGap && !combinedDigAndBridge && !ascendingTarget && !auth.dig) continue;
+        if (!floorGap && !combinedDigAndBridge && !floorHazardReplace && !ascendingTarget && !auth.dig) continue;
         editAuth = {
           ...auth,
-          place: floorGap || combinedDigAndBridge || (ascendingTarget && auth.place),
-          dig: (!floorGap || combinedDigAndBridge) && auth.dig,
+          place: floorGap || combinedDigAndBridge || floorHazardReplace || (ascendingTarget && auth.place),
+          dig: (!floorGap || combinedDigAndBridge || floorHazardReplace) && auth.dig,
         };
       }
       if (

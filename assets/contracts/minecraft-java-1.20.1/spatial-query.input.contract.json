@@ -1,7 +1,7 @@
 {
   "ref": {
     "id": "ludens.minecraft.java.contract.spatial.query.input",
-    "version": "1"
+    "version": "2"
   },
   "input": {
     "type": "object",
@@ -33,6 +33,15 @@
           }
         },
         "description": "optional horizontal block box to inspect in coverage mode (max 1024 blocks per axis; e.g. 0..431)"
+      },
+      "dimension": {
+        "type": "string",
+        "enum": [
+          "overworld",
+          "the_nether",
+          "the_end"
+        ],
+        "description": "optional target dimension to inspect (defaults to current dimension; e.g. inspect the_nether coverage or anchors while in overworld)"
       },
       "category": {
         "type": "string",
@@ -165,6 +174,7 @@
     },
     "optional": [
       "mode",
+      "dimension",
       "category",
       "query",
       "minCount",

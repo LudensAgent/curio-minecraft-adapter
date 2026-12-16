@@ -9,6 +9,7 @@ import {
 
 import { createMinecraftCapabilities } from "../src/capabilities/index.ts";
 import { createMinecraftBaseTemplates } from "../src/base/index.ts";
+import { minecraftAdapterModule } from "../src/module.ts";
 import {
   COVERAGE_GRID_LEGEND,
   formatObservedCoverageSummary,
@@ -81,6 +82,7 @@ test("queryObservedCoverage reports exact 432x432 coverage, interior gap center,
   assert.equal(gap.bearing, "SE");
   assert.ok(gap.distance !== undefined && gap.distance > 200);
   assert.deepEqual(gap.nearestVisited?.position, { x: 42, y: 41, z: 44 });
+  assert.equal(gap.nearestVisited?.distanceFromReference, 32.6);
 
   // Top-left cell contains referencePosition (20, 20) -> '@' marker; bottom-right is blank '.'.
   assert.ok(result.gridRows[0]!.includes("@"), result.gridRows[0]);
@@ -89,7 +91,7 @@ test("queryObservedCoverage reports exact 432x432 coverage, interior gap center,
   const summary = formatObservedCoverageSummary(result, "the_nether");
   assert.match(summary, /observed 153\/729 chunks \(21%\)/);
   assert.match(summary, /largest unobserved gaps: #1/);
-  assert.match(summary, /nearest visited @\(42,41,44\)/);
+  assert.match(summary, /nearest visited @\(42,41,44\) \(32\.6m from you, \d+(?:\.\d+)?m from gap edge\)/);
   assert.match(summary, /2D map \(cell=64m/);
   assert.ok(
     summary.indexOf("2D map") < summary.indexOf("largest unobserved gaps"),
@@ -279,7 +281,7 @@ test("querySpatial coverage seam enforces fail-closed unavailability, explicit/d
   const out = tplRes.output as Record<string, unknown>;
   const outputContract = readContractDefinition(
     await readJson("assets/contracts/minecraft-java-1.20.1/spatial-query.output.contract.json"),
-    { id: "ludens.minecraft.java.contract.spatial.query.output", version: "1" }
+    { id: "ludens.minecraft.java.contract.spatial.query.output", version: "2" }
   );
   validateDataValue(outputContract.output, out, "output");
   assert.equal(out.status, "completed");
@@ -348,7 +350,7 @@ test("MinecraftSpatialMemory.hasObservedChunk tracks observed chunks per dimensi
   }
 });
 
-test("spatial.query surfaces coverage (2D blank map) in the 95-char preview and bounds in the top 7 input fields", async () => {
+test("spatial.query surfaces coverage (2D blank map) in the 95-char preview and bounds/dimension in the top 7 input fields", async () => {
   const skill = (await readJson("assets/skills/base/spatial-query.skill.json")) as {
     definition: { version: string; description: string };
   };
@@ -358,11 +360,12 @@ test("spatial.query surfaces coverage (2D blank map) in the 95-char preview and 
     input: { fields: Record<string, unknown> };
   };
 
-  assert.equal(skill.definition.version, "1.0.5");
+  assert.equal(skill.definition.version, "1.0.6");
   const preview = skill.definition.description.slice(0, 95);
   assert.match(preview, /coverage \(2D blank map\)/, `preview was: ${preview}`);
   const topFields = Object.keys(inputContract.input.fields).slice(0, 7);
   assert.ok(topFields.includes("bounds"), `expected bounds in top 7 fields, got ${topFields.join(", ")}`);
+  assert.ok(topFields.includes("dimension"), `expected dimension in top 7 fields, got ${topFields.join(", ")}`);
 });
 
 test("queryObservedCoverage splits wrapping blank rings by quadrant and reports quadrant coverage percentages", () => {
@@ -455,6 +458,141 @@ test("queryObservedCoverage splits wrapping blank rings by quadrant and reports 
     hasObservedChunk: () => false,
     cellSize: 64,
   });
+  assert.equal(allBlank.coveragePct, 0);
   assert.equal(allBlank.largestGaps.length, 1);
   assert.equal(allBlank.largestGaps[0]?.chunks, 576);
+});
+
+test("querySpatial supports cross-dimension coverage/anchors/deepest without mixing Overworld coordinates or live block reads", async (t) => {
+  let liveBlockReads = 0;
+  let routeProbes = 0;
+  const scopedDims: string[] = [];
+  const baseBody = createCapabilityBody({
+    dimension: "overworld",
+    position: { x: 1000, y: 70, z: 1000 },
+  });
+  const body = {
+    ...baseBody,
+    readBlocks(positions: readonly { x: number; y: number; z: number }[]) {
+      liveBlockReads += 1;
+      return baseBody.readBlocks(positions);
+    },
+    readFootprints: () => [
+      fp("overworld", 1000, 70, 1000, 1000),
+      fp("the_nether", 24, 41, 24, 500),
+      fp("the_nether", 40, 34, 24, 600),
+    ],
+  };
+  const spatial = {
+    async ingestSnapshot() {
+      return { ok: true };
+    },
+    hasObservedChunk(dim: string, cx: number, cz: number): boolean {
+      return dim === "the_nether" && cx === 1 && cz === 1;
+    },
+    createScope(dim: string) {
+      scopedDims.push(dim);
+      return {
+        providerId: "test",
+        worldId: "w",
+        spaceId: dim,
+        representation: "voxel-3d" as const,
+        frameRef: { providerId: "test", resourceType: "spatial-frame", resourceId: "f", revision: "1" },
+      };
+    },
+    async searchAnchors() {
+      return {
+        anchors: [
+          {
+            id: "a1",
+            category: "resource" as const,
+            label: "warped_nylium",
+            coordinates: [48, 35, 24] as const,
+            observedAt: 600,
+          },
+        ],
+        totalMatched: 1,
+        truncated: false,
+        diagnostics: { completeness: "complete" as const, failedProviderIds: [], notQueriedProviderIds: [], truncated: false, issues: [] },
+      };
+    },
+    async searchRouteCandidate() {
+      routeProbes += 1;
+      throw new Error("cross-dimension query must never run route probes from current-dimension feet");
+    },
+  };
+  const caps = createMinecraftCapabilities({ body, spatial });
+
+  await t.test("cross-dimension coverage defaults bounds to visited target-dimension extent and omits player marker", async () => {
+    const res = await caps.querySpatial({ mode: "coverage", dimension: "the_nether", cellSize: 64 });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(res.dimension, "the_nether");
+    assert.ok(res.coverage !== undefined);
+    assert.equal(res.coverage.observedChunks, 1);
+    assert.ok(res.coverage.bounds.minX < 24 && res.coverage.bounds.maxX > 40, JSON.stringify(res.coverage.bounds));
+    assert.equal(res.coverage.gridRows.some((row) => row.includes("@")), false, res.coverage.gridRows.join("\n"));
+    assert.equal(res.coverage.largestGaps[0]?.nearestVisited?.distanceFromReference, undefined);
+    assert.match(res.summary, /coverage the_nether, current=overworld/);
+    assert.match(res.summary, /nearest visited @\(.+\) \(\d+(?:\.\d+)?m from gap edge\)/);
+    assert.doesNotMatch(res.summary, /from you/);
+  });
+
+  await t.test("cross-dimension coverage on unvisited dimension without bounds fails closed", async () => {
+    const res = await caps.querySpatial({ mode: "coverage", dimension: "the_end" });
+    assert.equal(res.status, "blocked", res.summary);
+    assert.equal(res.stopReason, "no_reference_for_dimension");
+    assert.equal(res.dimension, "the_end");
+  });
+
+  await t.test("cross-dimension anchors scopes to target dimension and skips live route probes", async () => {
+    const res = await caps.querySpatial({ mode: "anchors", dimension: "the_nether", query: "warped_nylium" });
+    assert.equal(res.status, "completed", res.summary);
+    assert.equal(res.dimension, "the_nether");
+    assert.deepEqual(scopedDims, ["the_nether"]);
+    assert.equal(routeProbes, 0);
+    assert.equal(res.anchors.length, 1);
+    assert.match(res.summary, /the_nether/);
+  });
+
+  await t.test("cross-dimension deepest/farthest require explicit center/origin and skip live Overworld block reads", async () => {
+    const missingRef = await caps.querySpatial({ mode: "deepest", dimension: "the_nether" });
+    assert.equal(missingRef.status, "blocked");
+    assert.equal(missingRef.stopReason, "no_reference_for_dimension");
+
+    const beforeReads = liveBlockReads;
+    const explicitDeep = await caps.querySpatial({
+      mode: "deepest",
+      dimension: "the_nether",
+      center: { x: 24, y: 41, z: 24 },
+      maxHorizontalDistance: 64,
+    });
+    assert.equal(explicitDeep.status, "completed", explicitDeep.summary);
+    assert.equal(explicitDeep.dimension, "the_nether");
+    assert.equal(explicitDeep.points?.[0]?.position.y, 34);
+    assert.equal(liveBlockReads, beforeReads, "cross-dimension deepest must not read live current-dimension blocks");
+  });
+
+  await t.test("invalid dimension fails closed", async () => {
+    const bad = await caps.querySpatial({ mode: "coverage", dimension: "nether" as never });
+    assert.equal(bad.status, "rejected");
+    assert.equal(bad.stopReason, "invalid_input");
+  });
+
+  await t.test("spatialFor exposes nonStandableMaterials and coverageQueryNote", () => {
+    const opts = minecraftAdapterModule.spatialFor?.({
+      environment: {
+        sourceId: "s",
+        sourceEpoch: "1",
+        worldId: "w",
+        generation: "g",
+      },
+      world: { worldKey: "w", worldId: "w", generation: "g" },
+      dimension: "the_nether",
+    }) as { nonStandableMaterials?: readonly string[]; coverageQueryNote?: string } | undefined;
+    assert.ok(opts !== undefined);
+    assert.ok(opts.nonStandableMaterials?.includes("lava"));
+    assert.ok(opts.nonStandableMaterials?.includes("flowing_lava"));
+    assert.ok(opts.nonStandableMaterials?.includes("fire"));
+    assert.match(opts.coverageQueryNote ?? "", /spatial\.query\(mode="coverage"\)/);
+  });
 });

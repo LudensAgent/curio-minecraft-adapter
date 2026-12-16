@@ -663,3 +663,120 @@ test("Route A explore: solid rock directly ahead with an open lateral passage wi
   );
   assert.equal(mined.length, 0, `expected 0 blocks mined when open lateral passage exists, got ${JSON.stringify(mined)}`);
 });
+
+test("Route A explore: replaces authorized single magma_block floor along lava shoreline and notes 0 new cells in already-observed corridor", async (t) => {
+  await t.test("dig+place authorization replaces magma_block floor beside lava and reaches distance", async (sub) => {
+    const world = createMutableWorld("netherrack");
+    // Open 1-wide corridor east x=0..10 at y=32, with magma_block floor at (2,31,0) bordered by lava.
+    world.fill(0, 32, 0, 10, 33, 0, "air");
+    world.set(2, 31, 0, "magma_block");
+    world.set(2, 31, 1, "lava");
+    world.set(2, 30, 0, "lava");
+
+    const { navigation, mined, placed } = await createRouteAHarness(sub, {
+      world,
+      start: { x: 0.5, y: 32, z: 0.5 },
+      observeBox: [-1, 30, -1, 11, 34, 2],
+    });
+
+    const result = await navigation.exploreToward({
+      delegationId: "route-a-explore-magma-replace",
+      direction: "E",
+      distance: 8,
+      maxLateral: 0,
+      allowedModes: ["walk", "step", "drop"],
+      editAuthorization: {
+        dig: true,
+        place: true,
+        placeItem: "cobblestone",
+        maxEdits: 8,
+        tool: { item: "iron_pickaxe" },
+      },
+    });
+
+    assert.ok(
+      result.status === "EXPLORED" ||
+        (result.status === "STOPPED" && result.stopReason === "distance_met"),
+      `expected magma_block floor replacement to traverse corridor, got: ${result.summary}`
+    );
+    assert.ok(
+      mined.some((p) => p.x === 2 && p.y === 31 && p.z === 0),
+      `expected magma_block (2,31,0) mined, got ${JSON.stringify(mined)}`
+    );
+    assert.ok(
+      placed.some((p) => p.x === 2 && p.y === 31 && p.z === 0),
+      `expected replacement placed at (2,31,0), got ${JSON.stringify(placed)}`
+    );
+  });
+
+  await t.test("dig-only authorization refuses to mine magma_block floor without place authorization", async (sub) => {
+    const world = createMutableWorld("netherrack");
+    world.fill(0, 32, 0, 10, 33, 0, "air");
+    world.set(1, 31, 0, "magma_block");
+
+    const { navigation, mined } = await createRouteAHarness(sub, {
+      world,
+      start: { x: 0.5, y: 32, z: 0.5 },
+      observeBox: [-1, 31, -1, 11, 34, 1],
+    });
+
+    const result = await navigation.exploreToward({
+      delegationId: "route-a-explore-magma-dig-only",
+      direction: "E",
+      distance: 8,
+      maxLateral: 0,
+      allowedModes: ["walk", "step", "drop"],
+      editAuthorization: { dig: true, maxEdits: 8, tool: { item: "iron_pickaxe" } },
+    });
+
+    assert.equal(mined.length, 0, `must not mine magma_block without place authorization: ${JSON.stringify(mined)}`);
+    assert.notEqual(result.status, "EXPLORED", result.summary);
+  });
+
+  await t.test("traversing >= 8m inside already-observed corridor notes 0 new cells in summary", async (sub) => {
+    const world = createMutableWorld("netherrack");
+    world.fill(0, 64, 0, 12, 65, 0, "air");
+    const { navigation } = await createRouteAHarness(sub, {
+      world,
+      start: { x: 0.5, y: 64, z: 0.5 },
+      observeBox: [-2, 62, -2, 14, 67, 2],
+    });
+    const result = await navigation.exploreToward({
+      delegationId: "route-a-explore-zero-new-cells",
+      direction: "E",
+      distance: 10,
+      maxLateral: 0,
+      allowedModes: ["walk", "step", "drop"],
+    });
+    assert.equal(result.stopReason, "distance_met", result.summary);
+    assert.match(result.summary, /newCells=0 \(route stayed within previously observed area\)/, result.summary);
+  });
+
+  await t.test("NO_PATH_IN_MEMORY / INSUFFICIENT_EVIDENCE against solid wall probes open lateral frontier before local digging", async (sub) => {
+    const world = createMutableWorld("netherrack");
+    // Observed dead-end straight ahead (x=1..12 solid netherrack at z=0), while a lateral hall
+    // at z=4 opens into UNOBSERVED air beyond x=7 so A* hits INSUFFICIENT_EVIDENCE/NO_PATH_IN_MEMORY
+    // rather than BUDGET_EXHAUSTED, and handleExploreNoPath routes around with 0 digs.
+    world.fill(0, 64, 0, 0, 65, 4, "air");
+    world.fill(0, 64, 4, 14, 65, 4, "air");
+
+    const { navigation, mined } = await createRouteAHarness(sub, {
+      world,
+      start: { x: 0.5, y: 64, z: 0.5 },
+      observeBox: [-1, 63, -1, 7, 66, 5],
+    });
+
+    const result = await navigation.exploreToward({
+      delegationId: "route-a-explore-nopath-lateral-frontier",
+      direction: "E",
+      distance: 10,
+      maxLateral: 6,
+      allowedModes: ["walk", "step", "drop"],
+      editAuthorization: { dig: true, maxEdits: 32, tool: { item: "iron_pickaxe" } },
+    });
+
+    assert.notEqual(result.stopReason, "solid_terrain_ahead", result.summary);
+    assert.equal(mined.length, 0, `must detour via open lateral frontier without digging: ${JSON.stringify(mined)}`);
+    assert.ok(result.progress.along >= 6, `expected forward progress via lateral corridor, got: ${result.summary}`);
+  });
+});

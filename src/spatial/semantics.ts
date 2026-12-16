@@ -376,11 +376,13 @@ const CJK_ALIASES: readonly (readonly [RegExp, readonly string[]])[] = [
   [/铁傀儡/u, ["iron_golem"]],
 ];
 
+const BOOLEAN_QUERY_CONNECTORS = new Set(["or", "and", "not"]);
 const QUERY_NOISE_TOKENS = new Set([
   "nearest", "nearby", "closest", "near", "around", "at", "between", "overworld",
   "location", "position", "anchor", "anchors", "vein", "veins",
   "patch", "patches", "cluster", "clusters", "ores", "logs", "wood", "woods", "tree", "trees",
   "pool", "pools", "lake", "lakes",
+  "or", "and", "not",
 ]);
 const BROAD_MODIFIER_TOKENS = new Set([
   "ore", "log", "block", "blocks", "deepslate", "nether", "raw", "stripped", "resource", "resources",
@@ -455,7 +457,9 @@ export function expandSpatialAnchorTokens(rawQuery: string | undefined): readonl
   if (rawQuery === undefined) return [];
   const text = stripSpatialCoordinateClauses(rawQuery.toLowerCase());
   if (text.length === 0) return [];
-  const rawTokens = tokenize(text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_")));
+  const rawTokens = tokenize(
+    text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_"))
+  ).filter((token) => !BOOLEAN_QUERY_CONNECTORS.has(token));
   const ore = rawTokens.some((token) => /^(ore|ores|vein|veins)$/.test(token)) || /矿/u.test(text);
   const wood = rawTokens.some((token) => /^(log|logs|wood|woods|tree|trees)$/.test(token)) || /原木|木头|树木/u.test(text);
   const darkOak = wood && rawTokens.includes("dark") && rawTokens.includes("oak");
@@ -498,7 +502,9 @@ export function findUnmatchedExplicitQueryTargets(
   labelCounts: readonly { readonly label: string; readonly count: number }[] = [],
 ): readonly string[] {
   const text = stripSpatialCoordinateClauses(rawQuery.toLowerCase());
-  const rawTokens = tokenize(text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_")));
+  const rawTokens = tokenize(
+    text.replace(STRUCTURAL_BULK_NAMES, (name) => name.replace(/[_\s]+/g, "_"))
+  ).filter((token) => !BOOLEAN_QUERY_CONNECTORS.has(token));
   const explicitTargets = new Set<string>();
   for (const token of rawTokens) {
     if (

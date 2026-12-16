@@ -40,7 +40,10 @@ export interface MinecraftSpatialCoverageGap {
   readonly bearing?: string;
   readonly nearestVisited?: {
     readonly position: MinecraftBlockPosition;
+    /** Horizontal distance from this visited point to the nearest gap boundary chunk center. */
     readonly distance: number;
+    /** Horizontal distance from referencePosition (player) to this visited point when in the same dimension. */
+    readonly distanceFromReference?: number;
   };
 }
 
@@ -137,8 +140,13 @@ function bucketVisitedFootprints(
 
 function findNearestVisitedToGap(
   visitedPoints: readonly MinecraftBlockPosition[],
-  boundaryChunks: ReadonlyArray<readonly [number, number]>
-): { readonly position: MinecraftBlockPosition; readonly distance: number } | undefined {
+  boundaryChunks: ReadonlyArray<readonly [number, number]>,
+  referencePosition: MinecraftBlockPosition | null
+): {
+  readonly position: MinecraftBlockPosition;
+  readonly distance: number;
+  readonly distanceFromReference?: number;
+} | undefined {
   if (visitedPoints.length === 0 || boundaryChunks.length === 0) return undefined;
   let bestPos: MinecraftBlockPosition | null = null;
   let bestDistSq = Number.POSITIVE_INFINITY;
@@ -154,9 +162,14 @@ function findNearestVisitedToGap(
     }
   }
   if (bestPos === null) return undefined;
+  const distanceFromReference =
+    referencePosition === null
+      ? undefined
+      : roundOneDecimal(Math.hypot(bestPos.x - referencePosition.x, bestPos.z - referencePosition.z));
   return Object.freeze({
     position: Object.freeze({ x: bestPos.x, y: bestPos.y, z: bestPos.z }),
     distance: roundOneDecimal(Math.sqrt(bestDistSq)),
+    ...(distanceFromReference === undefined ? {} : { distanceFromReference }),
   });
 }
 
@@ -427,7 +440,8 @@ export function queryObservedCoverage(
     .map((comp) => {
       const nearestVisited = findNearestVisitedToGap(
         visitedPoints,
-        comp.boundaryChunks
+        comp.boundaryChunks,
+        ref
       );
       return Object.freeze({
         bounds: Object.freeze({
@@ -557,7 +571,8 @@ export function queryObservedCoverage(
 
 export function formatObservedCoverageSummary(
   coverage: MinecraftSpatialCoverageResult,
-  dimension: string
+  dimension: string,
+  options?: { readonly currentDimension?: string }
 ): string {
   const {
     bounds,
@@ -571,8 +586,12 @@ export function formatObservedCoverageSummary(
     quadrantSplit,
     quadrants,
   } = coverage;
+  const crossDimNote =
+    options?.currentDimension !== undefined && options.currentDimension !== dimension
+      ? `, current=${options.currentDimension}`
+      : "";
   const header =
-    `spatial.query (coverage ${dimension}, x=${bounds.minX}..${bounds.maxX} z=${bounds.minZ}..${bounds.maxZ}): ` +
+    `spatial.query (coverage ${dimension}${crossDimNote}, x=${bounds.minX}..${bounds.maxX} z=${bounds.minZ}..${bounds.maxZ}): ` +
     `observed ${observedChunks}/${totalChunks} chunks (${coveragePct}%)`;
   const quadrantSection =
     quadrants !== undefined && quadrantSplit !== undefined
@@ -596,7 +615,9 @@ export function formatObservedCoverageSummary(
                 : "";
             const visited =
               gap.nearestVisited !== undefined
-                ? `nearest visited @(${gap.nearestVisited.position.x},${gap.nearestVisited.position.y},${gap.nearestVisited.position.z}) ${gap.nearestVisited.distance}m`
+                ? gap.nearestVisited.distanceFromReference !== undefined
+                  ? `nearest visited @(${gap.nearestVisited.position.x},${gap.nearestVisited.position.y},${gap.nearestVisited.position.z}) (${gap.nearestVisited.distanceFromReference}m from you, ${gap.nearestVisited.distance}m from gap edge)`
+                  : `nearest visited @(${gap.nearestVisited.position.x},${gap.nearestVisited.position.y},${gap.nearestVisited.position.z}) (${gap.nearestVisited.distance}m from gap edge)`
                 : "";
             const extra = [rel, visited].filter((part) => part.length > 0).join(", ");
             return `#${index + 1} center=(${gap.center.x},${gap.center.z}) [x=${gap.bounds.minX}..${gap.bounds.maxX}, z=${gap.bounds.minZ}..${gap.bounds.maxZ}] ${gap.chunks} chunks${extra.length > 0 ? ` (${extra})` : ""}`;

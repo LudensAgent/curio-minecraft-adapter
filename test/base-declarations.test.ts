@@ -138,8 +138,8 @@ test("committed Base declarations parse and match the manifest summary", async (
   ]);
   const upgradedTo103 = new Set(["block.gather", "move.explore_toward", "item.use"]);
   const upgradedTo104 = new Set(["build.apply_batch"]);
-  const upgradedTo105 = new Set(["spatial.query"]);
-  const upgradedTo106 = new Set<string>([]);
+  const upgradedTo105 = new Set<string>([]);
+  const upgradedTo106 = new Set(["spatial.query"]);
   const upgradedTo107 = new Set(["block.excavate", "entity.engage"]);
   for (const asset of assets) {
     assert.equal(asset.declaration.definition.kind, "base");

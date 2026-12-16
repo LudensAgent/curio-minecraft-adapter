@@ -209,6 +209,17 @@ export const MINECRAFT_RUNTIME_VERSION = minecraftAdapterManifest.extensionVersi
 export const MINECRAFT_ADAPTER_ID = minecraftAdapterManifest.adapterId;
 export const MINECRAFT_GAME_ID = minecraftAdapterManifest.gameId;
 
+const MINECRAFT_NON_STANDABLE_SPATIAL_MATERIALS: readonly string[] = Object.freeze([
+  "water",
+  "flowing_water",
+  "lava",
+  "flowing_lava",
+  "fire",
+  "soul_fire",
+  "bubble_column",
+  "powder_snow",
+]);
+
 export interface MinecraftModuleConnection {
   readonly host: string;
   readonly port: number;
@@ -3565,7 +3576,7 @@ class Host implements MinecraftAdapterHost {
                 (cx, cz) => spatial.hasObservedChunk(dim, cx, cz)
               );
               if (boxCoverage !== null && boxCoverage.observedChunks > 0) {
-                parts.push(`box coverage ~${boxCoverage.bucketedPct}%`);
+                parts.push(`visited-bbox coverage ~${boxCoverage.bucketedPct}%`);
               }
             }
             const coverageGaps = formatVisitedCoverageGaps(footprints, {
@@ -4285,6 +4296,8 @@ export function createMinecraftAdapterModule(
             readonly dimension?: string;
           }): (AdapterSpatialOptions & {
             readonly recallVocabulary?: readonly MinecraftSpatialRecallConcept[];
+            readonly nonStandableMaterials?: readonly string[];
+            readonly coverageQueryNote?: string;
           }) | undefined => {
             if (dimension === undefined) return undefined;
             const frameRef = spatialFrameRef();
@@ -4310,6 +4323,9 @@ export function createMinecraftAdapterModule(
               },
               sourceProviderId: MINECRAFT_SPATIAL_PROVIDER_ID,
               recallVocabulary: MINECRAFT_SPATIAL_RECALL_VOCABULARY,
+              nonStandableMaterials: MINECRAFT_NON_STANDABLE_SPATIAL_MATERIALS,
+              coverageQueryNote:
+                'For macro 2D chunk coverage and blank gaps across a dimension, use spatial.query(mode="coverage").',
             };
           },
         }

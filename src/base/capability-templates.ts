@@ -1073,9 +1073,11 @@ const SPATIAL_CATEGORIES = [
 ] as const;
 
 const SPATIAL_QUERY_MODES = ["anchors", "deepest", "farthest", "coverage"] as const;
+const SPATIAL_QUERY_DIMENSIONS = ["overworld", "the_nether", "the_end"] as const;
 
 interface SpatialQueryInput {
   readonly mode?: (typeof SPATIAL_QUERY_MODES)[number];
+  readonly dimension?: (typeof SPATIAL_QUERY_DIMENSIONS)[number];
   readonly category?: (typeof SPATIAL_CATEGORIES)[number];
   readonly query?: string;
   readonly minCount?: number;
@@ -1106,6 +1108,7 @@ function readSpatialQueryInput(
     "inputs",
     [
       "mode",
+      "dimension",
       "category",
       "query",
       "minCount",
@@ -1132,6 +1135,14 @@ function readSpatialQueryInput(
           "inputs.mode",
           SPATIAL_QUERY_MODES
         ) as SpatialQueryInput["mode"]);
+  const dimension =
+    raw.dimension === undefined
+      ? undefined
+      : (readEnumString(
+          raw.dimension,
+          "inputs.dimension",
+          SPATIAL_QUERY_DIMENSIONS
+        ) as SpatialQueryInput["dimension"]);
   const category =
     raw.category === undefined
       ? undefined
@@ -1232,6 +1243,7 @@ function readSpatialQueryInput(
   const cellSize = readOptionalInteger(raw.cellSize, "inputs.cellSize", 16, 256);
   return {
     ...(mode === undefined ? {} : { mode }),
+    ...(dimension === undefined ? {} : { dimension }),
     ...(category === undefined ? {} : { category }),
     ...(query === undefined ? {} : { query }),
     ...(minCount === undefined ? {} : { minCount }),
@@ -3697,6 +3709,7 @@ export function createCapabilityTemplates(
       ],
       inputConstraints: {
         mode: "anchors (default) | deepest (nearby lowest visited grounded points) | farthest (farthest visited points along caller-chosen direction) | coverage (2D observed voxel chunk coverage, largest unobserved blank regions, and compact ASCII map)",
+        dimension: "optional target dimension (overworld | the_nether | the_end); defaults to current dimension",
         category: "all | station | container | resource | place (default all, anchors mode; place includes waypoints and remembered passive animals/villagers/iron golems)",
         query: "optional non-empty substring filter on block, place, or tracked mob species label in anchors mode (e.g. crafting_table, iron_ore, sheep, villager, animals)",
         minCount: "optional minimum observed block count per anchor, integer 1–4096 (anchors mode)",
@@ -3723,6 +3736,7 @@ export function createCapabilityTemplates(
       run: async (surface, input, request) => {
         const result = await (surface as MinecraftCapabilities).querySpatial({
           ...(input.mode === undefined ? {} : { mode: input.mode }),
+          ...(input.dimension === undefined ? {} : { dimension: input.dimension }),
           ...(input.category === undefined ? {} : { category: input.category }),
           ...(input.query === undefined ? {} : { query: input.query }),
           ...(input.minCount === undefined ? {} : { minCount: input.minCount }),

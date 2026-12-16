@@ -100,6 +100,7 @@ export type {
   MinecraftSpatialMarkPlaceResult,
   MinecraftSpatialQueryAnchor,
   MinecraftSpatialQueryCategory,
+  MinecraftSpatialQueryDimension,
   MinecraftSpatialQueryRequest,
   MinecraftSpatialQueryResult,
   MinecraftGlideRequest,

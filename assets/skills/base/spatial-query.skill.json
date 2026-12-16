@@ -3,20 +3,20 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "spatial.query",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Spatial memory: anchors (landmarks & mobs), deepest, farthest, or coverage (2D blank map). Query stations, beds, containers, resources, or remembered passive animals/villagers/iron golems by species (e.g. sheep, cow, villager, \"animals\"); mode=\"coverage\" reports observed voxel chunk coverage, largest unobserved gaps, and ASCII map within bounds or around center. Never scans unseen blocks or chooses destinations.",
+    "description": "Spatial memory: anchors (landmarks & mobs), deepest, farthest, or coverage (2D blank map). Optional dimension (\"overworld\"|\"the_nether\"|\"the_end\") inspects another dimension's coverage or anchors. Query stations, beds, containers, resources, or remembered passive animals/villagers/iron golems by species (e.g. sheep, cow, villager, \"animals\"); mode=\"coverage\" reports observed voxel chunk coverage, largest unobserved gaps, and ASCII map within bounds or around center. Never scans unseen blocks or chooses destinations.",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.spatial.query.input",
-      "version": "1"
+      "version": "2"
     },
     "outputContract": {
       "id": "ludens.minecraft.java.contract.spatial.query.output",
-      "version": "1"
+      "version": "2"
     },
     "dependencyRefs": [],
     "execution": {
