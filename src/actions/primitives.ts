@@ -33,7 +33,10 @@ import {
   type MinecraftWindowContext,
 } from "../inventory/window.ts";
 import { summarizeContainerSlots, type MinecraftContainerFactSink } from "../inventory/operations.ts";
-import { formatBlockLabelWithState } from "../perception/blocks.ts";
+import {
+  formatBlockLabelWithState,
+  readEndPortalFrameEyeState,
+} from "../perception/blocks.ts";
 import {
   createSnapshotBlockCache,
   formatPitchTilt,
@@ -8424,6 +8427,18 @@ export async function executeInteract(
       String(afterReadback.properties.level) === "7"
         ? "; composter is at level=7 and transitions to harvestable level=8 after ~1s"
         : "";
+    const endPortalFrameEyeState =
+      name === "end_portal_frame" && afterReadback !== null && isRecord(afterReadback.properties)
+        ? readEndPortalFrameEyeState(afterReadback.properties)
+        : null;
+    const heldInteractItem =
+      (heldItemName(bot) ?? request.item)?.replace(/^minecraft:/, "") ?? null;
+    const endPortalFrameHint =
+      endPortalFrameEyeState === true
+        ? "; end_portal_frame already has eye=true (filled frames cannot accept another ender_eye)"
+        : endPortalFrameEyeState === false && heldInteractItem !== "ender_eye"
+          ? "; end_portal_frame has eye=false (requires holding ender_eye to fill)"
+          : "";
     const resolvedUnrecognizedActionBar =
       !confirmedEffect && resolvedBedRejection === null ? serverFeedback.unrecognizedActionBar : null;
     return Object.freeze({
@@ -8476,6 +8491,7 @@ export async function executeInteract(
                     }${
                       bedNoChangeHint(bot, name, position, afterReadback) ||
                       composterSettlingHint ||
+                      endPortalFrameHint ||
                       (() => {
                         const blocker = afterBlock === null ? null : containerOpenBlocker(bot, position, afterBlock);
                         return blocker === null ? "" : `; ${formatContainerBlockedMessage(name, position, blocker)}`;
@@ -10442,11 +10458,19 @@ export async function executeUseItem(
       dropPosition === undefined
         ? ""
         : ` (dropEntityId=${dropEntityId} ${describeEnderEyeDropLanding(bot, dropPosition, coords)})`;
+    const shortTimeoutNote =
+      outcome === "in_flight" &&
+      (interrupted === null || interrupted === "timeout") &&
+      request.timeoutMs !== undefined &&
+      request.timeoutMs < ENDER_EYE_FLIGHT_WINDOW_MS
+        ? `; observation ended early at caller timeoutMs=${request.timeoutMs} before ~4-5s flight finished (omit timeoutMs or pass >=6500 to observe drop/shatter)`
+        : "";
     summary =
       `use_item ${request.item} observed eye_of_ender entityId=${entityId}: ` +
-      `bearing=${bearing}, outcome=${outcome}${dropSuffix}; ` +
-      `from ${coords(start)} to ${coords(lastPosition)}, ` +
-      `horizontal=${horizontalDistance.toFixed(2)}, dy=${displacement.dy.toFixed(2)} (${verticalTrend})`;
+      `bearing=${bearing}, horiz=${horizontalDistance.toFixed(2)}, dy=${displacement.dy.toFixed(2)} (${verticalTrend}), ` +
+      `outcome=${outcome}${dropSuffix}${shortTimeoutNote}; ` +
+      `from ${coords(start)} to ${coords(lastPosition)} ` +
+      `[signals stronghold starter chunk XZ at fixed y=0 (>12m rises ~+8), not portal room or true Y]`;
   } else if (spawnedBoat !== null) {
     summary = `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`;
   } else if (fluidInteraction?.kind === "fill_bottle" && changed) {

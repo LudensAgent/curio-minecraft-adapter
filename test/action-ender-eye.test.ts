@@ -550,9 +550,75 @@ test("item.use ender_eye handles low-TPS 4.7s flights, tracks falling drops to r
       assert.equal(traj.dropEntityId, 20, result.summary);
       assert.equal((traj.dropPosition as { y: number }).y, tc.expectedY, result.summary);
       assert.match(result.summary, tc.expectSummary, result.summary);
-      // Key facts must appear within the first 160 chars so multi-step summaries never clip them.
-      const head = result.summary.slice(0, 160);
-      assert.match(head, /bearing=0° N.*outcome=dropped.*dropEntityId=20/, head);
+      // Key 3D flight and landing facts must fit within 200 chars so skill__sequence never clips dy or landing medium.
+      const head200 = result.summary.slice(0, 200);
+      assert.match(head200, /bearing=0° N, horiz=12\.00, dy=6\.00 \(rising\), outcome=dropped \(dropEntityId=20 /, head200);
+      assert.match(head200, tc.expectSummary.source.includes("water") ? /landed in water at/ : tc.expectSummary.source.includes("lava") ? /landed in lava at/ : tc.expectSummary.source.includes("diorite") ? /embedded in solid diorite at/ : /landed at .* on grass_block/, head200);
+      assert.match(result.summary, /signals stronghold starter chunk XZ at fixed y=0.*not portal room or true Y/i, result.summary);
+    });
+  }
+});
+
+test("item.use ender_eye reports caller timeoutMs truncation only when short timeoutMs ends flight early", async (t) => {
+  const cases = [
+    {
+      label: "short caller timeoutMs=3000 appends truncation note on in_flight",
+      timeoutMs: 3_000,
+      abortAtMs: null as number | null,
+      maxMs: 3_500,
+      expectHint: true,
+    },
+    {
+      label: "negative: caller abort with timeoutMs=8000 omits short timeout note",
+      timeoutMs: 8_000,
+      abortAtMs: 600,
+      maxMs: 1_000,
+      expectHint: false,
+    },
+    {
+      label: "negative: full flight cap with timeoutMs=8000 omits short timeout note",
+      timeoutMs: 8_000,
+      abortAtMs: null as number | null,
+      maxMs: 6_000,
+      expectHint: false,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async (sub) => {
+      sub.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+      const transport = createActionTransport({ items: [{ name: "ender_eye", count: 2, slot: 36 }] });
+      const adapter = createActionAdapter(transport, { now: () => Date.now() });
+      const bot = await startActionAdapter(adapter, transport);
+      sub.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      const controller = new AbortController();
+      const activate = bot.activateItem.bind(bot);
+      bot.activateItem = () => {
+        activate();
+        bot.entities[10] = eye(10, { x: 1, y: 66, z: 1 });
+        setTimeout(() => { Object.assign(bot.entities[10]!.position, { x: 1, y: 74, z: -11 }); }, 350);
+        if (tc.abortAtMs !== null) {
+          setTimeout(() => controller.abort(), tc.abortAtMs);
+        }
+      };
+
+      const result = await within(
+        sub,
+        adapter.actions.useItem({
+          item: "ender_eye",
+          target: { kind: "self" },
+          timeoutMs: tc.timeoutMs,
+          signal: controller.signal,
+        }),
+        tc.maxMs
+      );
+      assert.equal(result.status, "completed", result.summary);
+      if (tc.expectHint) {
+        assert.match(result.summary, /caller timeoutMs=3000.*omit timeoutMs or pass >=6500/i, result.summary);
+      } else {
+        assert.doesNotMatch(result.summary, /caller timeoutMs=/i, result.summary);
+      }
     });
   }
 });

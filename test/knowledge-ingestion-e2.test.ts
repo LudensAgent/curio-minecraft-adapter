@@ -366,3 +366,47 @@ test("E2: explicit ingestion, discovery, search and exact reads over real L5.2",
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("E2: stronghold and ender_eye English depth/Y-range query retrieves starter-chunk y=0 and underground generation mechanics", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "b11-knowledge-stronghold-"));
+  const filePath = join(directory, "knowledge.sqlite");
+  let activeProvider: SqliteKnowledgeProvider | null = null;
+  try {
+    const provider = await createSqliteKnowledgeProvider({
+      filePath,
+      providerId: "minecraft-knowledge",
+    });
+    activeProvider = provider;
+
+    const plan = await packagePlan();
+    await applyKnowledgeAssetPlan({
+      provider,
+      plan,
+      mode: "ingest",
+      context: CONTEXT,
+    });
+
+    const result = await provider.search(
+      {
+        query: "stronghold generation vertical y range end portal room depth overworld 1.20",
+        limit: 5,
+      },
+      CONTEXT
+    );
+    const strongholdItems = result.items.filter(
+      (item) => item.headingPath?.[0] === "要塞结构、末影之眼定位与末地门"
+    );
+    assert.ok(strongholdItems.length >= 2, JSON.stringify(result.items.map((i) => i.headingPath)));
+    const combinedText = (
+      await Promise.all(
+        strongholdItems.map(async (item) => (await provider.read({ ref: item.ref }, CONTEXT))?.content ?? "")
+      )
+    ).join("\n");
+    assert.match(combinedText, /y\s*=\s*0/i, combinedText);
+    assert.match(combinedText, /\+8/, combinedText);
+    assert.match(combinedText, /-40/, combinedText);
+  } finally {
+    await activeProvider?.close?.();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

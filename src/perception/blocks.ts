@@ -209,6 +209,15 @@ export function readCaveVineBerriesState(
   return null;
 }
 
+export function readEndPortalFrameEyeState(
+  properties: BlockProperties | null | undefined
+): boolean | null {
+  const eye = properties?.eye;
+  if (eye === true || eye === "true") return true;
+  if (eye === false || eye === "false") return false;
+  return null;
+}
+
 export const CROP_MAX_AGE: Readonly<Record<string, number>> = Object.freeze({
   wheat: 7,
   carrots: 7,
@@ -295,6 +304,10 @@ export function formatBlockLabelWithState(
     const open = readOpenBlockState(properties);
     if (open !== null) return `${name}(${open ? "open" : "closed"})`;
   }
+  if (name === "end_portal_frame") {
+    const eye = readEndPortalFrameEyeState(properties);
+    if (eye !== null) return `end_portal_frame(eye=${eye})`;
+  }
   if (name === "composter") {
     const level = readNonNegativeIntProperty(properties, "level");
     if (level !== null && level <= 8) {
@@ -324,6 +337,7 @@ export function hasStateLabelAnnotation(name: string): boolean {
     name === "farmland" ||
     name === "water" ||
     name === "lava" ||
+    name === "end_portal_frame" ||
     name === "composter" ||
     name.endsWith("_sapling") ||
     isCaveVineBlock(name) ||

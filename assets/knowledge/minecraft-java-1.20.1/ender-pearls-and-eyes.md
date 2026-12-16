@@ -10,7 +10,7 @@
 | Reviewed | 2026-10-28 |
 
 ## Search terms
-末影珍珠、末影之眼与定位消耗 · 末影珍珠 · 末影之眼 · 末影人 · 找要塞 · 猪灵交易 · 以物易物 · 金锭 · 牧师 · 烈焰粉 · 诡异森林 · 生成权重 · 刷新率 · 掉落率 · 抢夺 · 夜晚刷怪 · 刷新时间 · 洞穴上限 · 生物上限 · 诡异菌 · ender pearl · eye of ender · ender_pearl · ender_eye · enderman · warped_forest · warped_fungus · crimson_forest · mob cap · piglin · bartering · cleric · barter · gold_ingot · piglin_brute · zombified_piglin · looting · 幼年猪灵 · baby piglin · 猪灵交换 · 末影 · 影珍 · 珍珠 · 影之 · 之眼 · 眼与 · 与定 · 定位 · 位消 · 消耗 · 影人 · 找要 · 要塞 · 猪灵 · 灵交 · 交易 · 以物 · 物易 · 易物 · 烈焰 · 焰粉 · 幼年 · 年猪 · 交换 · 夜晚 · 晚刷 · 刷怪 · 刷新 · 新时 · 时间 · 洞穴 · 穴上 · 上限 · 生物 · 物上 · 诡异 · 异菌
+末影珍珠、末影之眼与定位消耗 · 末影珍珠 · 末影之眼 · 末影人 · 找要塞 · 猪灵交易 · 以物易物 · 金锭 · 牧师 · 烈焰粉 · 诡异森林 · 生成权重 · 刷新率 · 掉落率 · 抢夺 · 夜晚刷怪 · 刷新时间 · 洞穴上限 · 生物上限 · 诡异菌 · 起始楼梯 · 要塞高度 · y=0 · ender pearl · eye of ender · ender_pearl · ender_eye · enderman · warped_forest · warped_fungus · crimson_forest · mob cap · piglin · bartering · cleric · barter · gold_ingot · piglin_brute · zombified_piglin · looting · stronghold · starter staircase · depth · vertical · 幼年猪灵 · baby piglin · 猪灵交换 · 末影 · 影珍 · 珍珠 · 影之 · 之眼 · 眼与 · 与定 · 定位 · 位消 · 消耗 · 影人 · 找要 · 要塞 · 猪灵 · 灵交 · 交易 · 以物 · 物易 · 易物 · 烈焰 · 焰粉 · 幼年 · 年猪 · 交换 · 夜晚 · 晚刷 · 刷怪 · 刷新 · 新时 · 时间 · 洞穴 · 穴上 · 上限 · 生物 · 物上 · 诡异 · 异菌 · 起始 · 始楼 · 楼梯 · 塞高 · 高度
 
 ## pearl-sources | 末影珍珠的掉落与交易来源
 
@@ -33,6 +33,8 @@ Java 1.20.1 的猪灵（`piglin`）以物易物（猪灵交换，`barter` / `bar
 ## eye-crafting-and-use | 末影之眼合成、烈焰粉与抛出定位
 
 一根烈焰棒可合成两份烈焰粉，一颗末影珍珠与一份烈焰粉可合成一颗末影之眼。投掷末影珍珠会消耗该物品，并使玩家传送到落点，同时造成伤害。抛出的末影之眼用于主世界要塞定位，不传送玩家。它向附近要塞的入口区域飞行，不直接指向末地传送门房间；接近目标时会向地下移动。飞行方向不包含门房高度或可通行路线的信息。之眼在下界和末地不执行主世界要塞定位功能。[烈焰粉配方](https://minecraft.wiki/w/Blaze_Powder)、[之眼定位](https://minecraft.wiki/w/Eye_of_ender)、[珍珠使用](https://minecraft.wiki/w/Ender_Pearls)。
+
+在原版 Java 1.20.1 中，末影之眼（`eye_of_ender`）的目标点固定为最近要塞起始螺旋楼梯区块的坐标原点 `(chunkX×16, 0, chunkZ×16)`（`y = 0`），并不指向末地传送门房间，也不反映要塞或门房的实际高度：水平距离目标超过 12 格时固定沿水平方向飞约 12 格并抬升约 `+8` 格；水平距离 12 格以内时直奔 `y = 0`（从地表 `y > 0` 抛出向下移动，而在 `y < 0` 地下深层抛出时会反向上升）。详见[要塞结构与定位机制](knowledge:strongholds-and-end-entry#eye-direction)。
 
 ## supply-and-diagnosis | 末影之眼破碎、掉落与门框消耗
 

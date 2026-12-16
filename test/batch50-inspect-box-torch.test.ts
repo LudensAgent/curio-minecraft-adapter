@@ -410,6 +410,8 @@ test("inspectBox and its Base output contract preserve the native eye state of e
   const inputs = { min: { x: -1, y: 65, z: 0 }, max: { x: 1, y: 65, z: 1 } };
   const result = capabilities.inspectBox(inputs);
   assert.equal(result.status, "completed", result.summary);
+  assert.match(result.summary, /end_portal_frame\(eye=true\)x1@\(-1,65,0\)/, result.summary);
+  assert.match(result.summary, /end_portal_frame\(eye=false\)x1@\(1,65,0\)/, result.summary);
   for (const { x, facing, eye } of frames) {
     const cell = result.cells.find(({ position }) => position.x === x && position.z === 0);
     assert.equal(cell?.block, "end_portal_frame", `frame at x=${x}`);

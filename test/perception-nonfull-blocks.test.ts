@@ -316,6 +316,21 @@ test("cave_vines and cave_vines_plant expose berries state and surface berry-bea
   }
 });
 
+test("end_portal_frame exposes eye=true/false state in formatBlockLabelWithState and hasStateLabelAnnotation", () => {
+  assert.equal(hasStateLabelAnnotation("end_portal_frame"), true);
+  const cases: ReadonlyArray<readonly [Readonly<Record<string, unknown>> | undefined, string]> = [
+    [{ eye: true, facing: "north" }, "end_portal_frame(eye=true)"],
+    [{ eye: false, facing: "south" }, "end_portal_frame(eye=false)"],
+    [{ eye: "true" }, "end_portal_frame(eye=true)"],
+    [{ eye: "false" }, "end_portal_frame(eye=false)"],
+    [{ facing: "east" }, "end_portal_frame"],
+    [undefined, "end_portal_frame"],
+  ];
+  for (const [props, expected] of cases) {
+    assert.equal(formatBlockLabelWithState("end_portal_frame", props), expected, JSON.stringify(props));
+  }
+});
+
 test("partial-height flowing lava reveals cliffside springs from open angles while preserving strict zero-x-ray", async (t) => {
   // Cliffside spring at (-40, 83, 82) surrounded on 5 faces by solid cliff and
   // opening south into (-40, 83, 83) lava(flowing, level=2) -> falls (-40, 82, 83) level=8.
