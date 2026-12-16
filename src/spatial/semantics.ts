@@ -152,6 +152,10 @@ export function isTrackedMobSpecies(rawName: string): boolean {
   return TRACKED_MOB_SPECIES.has(bare);
 }
 
+export function hasExplicitTrackedMobToken(tokens: readonly string[]): boolean {
+  return tokens.some((token) => isTrackedMobSpecies(token));
+}
+
 const MOB_OVERVIEW_WORDS = /\b(?:animals?|livestock|fauna|passive(?:\s+mobs?)?|mobs?|village\s+mobs?)\b/i;
 const MOB_OVERVIEW_CJK = /动物|家畜|牲畜|被动生物|友好生物|村庄生物/u;
 

@@ -725,3 +725,66 @@ test("entity.observe surfaces remembered tracked mobs outside live matches in su
     hostileOnlyAll.summary
   );
 });
+
+test("searchAnchors filters to named mob species even when generic animal/mob words also appear in the query", async (t) => {
+  const harness = await createSpatialHarness();
+  t.after(harness.dispose);
+  await harness.memory.initialize();
+  const ctx = contextFor(harness.memory, "overworld");
+  const t0 = BASE_TIME + 1_000;
+
+  await harness.memory.ingestSnapshot(
+    makeSnapshot(
+      [
+        selfPosObs({ x: 0.5, y: 64, z: 0.5 }, t0),
+        ...mobObservations("101", "sheep", { x: 20.5, y: 64, z: 0.5 }, t0, "uuid-sheep-a"),
+        ...mobObservations("102", "pig", { x: 30.5, y: 64, z: 0.5 }, t0, "uuid-pig-a"),
+        ...mobObservations("103", "chicken", { x: 40.5, y: 64, z: 0.5 }, t0, "uuid-chicken-a"),
+        ...mobObservations("104", "bee", { x: 5.5, y: 64, z: 0.5 }, t0, "uuid-bee-a"),
+        ...mobObservations("105", "horse", { x: 8.5, y: 64, z: 0.5 }, t0, "uuid-horse-a"),
+        ...mobObservations("106", "frog", { x: 10.5, y: 64, z: 0.5 }, t0, "uuid-frog-a"),
+        ...mobObservations("107", "wolf", { x: 12.5, y: 64, z: 0.5 }, t0, "uuid-wolf-a"),
+        ...mobObservations("108", "turtle", { x: 14.5, y: 64, z: 0.5 }, t0, "uuid-turtle-a"),
+      ],
+      { capturedAt: t0 }
+    )
+  );
+
+  const cases = [
+    {
+      label: "explicit English species + Chinese overview word excludes unrelated mobs",
+      query: "sheep pig cow chicken 动物 坐标",
+      expectedLabels: ["sheep", "pig", "chicken"],
+    },
+    {
+      label: "explicit English species + mob/animal word does not match tracked_mob note substring",
+      query: "sheep pig mob animals",
+      expectedLabels: ["sheep", "pig"],
+    },
+    {
+      label: "pure Chinese overview query without named species returns all tracked mobs",
+      query: "动物",
+      expectedLabels: ["bee", "horse", "frog", "wolf", "turtle", "sheep", "pig", "chicken"],
+    },
+    {
+      label: "pure English overview query without named species returns all tracked mobs",
+      query: "passive animals",
+      expectedLabels: ["bee", "horse", "frog", "wolf", "turtle", "sheep", "pig", "chicken"],
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const result = await harness.memory.searchAnchors(
+        { scope: ctx.spatialScope, query: row.query, center: [0.5, 64, 0.5] },
+        ctx
+      );
+      const labels = result.anchors.map((anchor) => anchor.label);
+      assert.deepEqual(
+        [...labels].sort(),
+        [...row.expectedLabels].sort(),
+        `${row.label}: got [${labels.join(", ")}]`
+      );
+    });
+  }
+});

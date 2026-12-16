@@ -179,7 +179,7 @@ test("cursor_occupied names a usable recovery click without dispatching it", asy
     }),
     craft: (port) => port.craft({ result: { name: "stick" }, executions: 1 }),
     openFurnace: (port) => port.furnace({ position: FURNACE, steps: [{ kind: "take_output" }] }),
-    prepareHeldItem: (port) => port.useItemHold({ item: "oak_planks", inventorySlot: 29, durationMs: 100 }),
+    prepareHeldItem: (port) => port.useItemHold({ item: "shield", inventorySlot: 29, durationMs: 100 }),
   };
   for (const window of ["inventory", "chest"] as const) {
     for (const hasEmptySlot of [true, false]) {
@@ -187,7 +187,12 @@ test("cursor_occupied names a usable recovery click without dispatching it", asy
         for (const [name, act] of Object.entries(actions)) {
           await t.test(name, async (t) => {
             const { adapter, bot } = await setup({
-              items: Array.from({ length: 36 }, (_, offset) => item("oak_planks", 64, 9 + offset, 100)),
+              items: Array.from({ length: 36 }, (_, offset) => {
+                const slot = 9 + offset;
+                return name === "prepareHeldItem" && slot === 29
+                  ? item("shield", 1, slot, 102)
+                  : item("oak_planks", 64, slot, 100);
+              }),
               recipes: [{ inShape: [[{ id: 100 }]], result: { id: 101, count: 4 } }],
               blocks: [block("furnace", FURNACE)],
             });

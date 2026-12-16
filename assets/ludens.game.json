@@ -1435,7 +1435,7 @@
         {
           "path": "skills/base/hold-item.skill.json",
           "skillId": "item.hold",
-          "version": "1.0.0",
+          "version": "1.0.1",
           "bindingKey": "minecraft-mineflayer/base/hold_item",
           "implementationId": "minecraft.base.hold_item",
           "implementationVersion": "1.0.0"
@@ -2631,8 +2631,8 @@
       },
       {
         "path": "skills/base/hold-item.skill.json",
-        "sha256": "sha256:efff5e20ecd8a5d28b7e5c19a05cdd9d1a975047b668cbd679976f6d34bd27d5",
-        "bytes": 1003
+        "sha256": "sha256:97143c107cb774266174001cdac26836476cfc85492f600a6975b05bc0d5f346",
+        "bytes": 1113
       },
       {
         "path": "skills/base/inspect-box.skill.json",

@@ -113,6 +113,7 @@ test("committed Base declarations parse and match the manifest summary", async (
     "entity.observe",
     "furnace.operate",
     "item.equip",
+    "item.hold",
     "item.repair",
     "item.toss",
     "look",

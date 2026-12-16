@@ -12,6 +12,7 @@ import type { MinecraftActionExecution, MinecraftActionOutcome } from "./executi
 import {
   assertTimeoutBound,
   prepareHeldItem,
+  readNearbyDropEntities,
   readbackEffect,
   reject,
   validateInventorySlot,
@@ -21,9 +22,12 @@ import {
   countDelta,
   countSignature,
   describeError,
+  distance,
   finiteNumber,
+  horizontalDistance,
   isRecord,
   readBlock,
+  selfPosition,
 } from "./targets.ts";
 import type { MinecraftFishCastActionRequest } from "./types.ts";
 
@@ -305,6 +309,81 @@ function isBiteParticlePacket(
   const pz = finiteNumber(packet.z);
   if (px === null || pz === null) return false;
   return Math.hypot(px - bobberPos.x, pz - bobberPos.z) <= PARTICLE_BITE_MAX_HORIZONTAL;
+}
+
+const FISHING_DROP_SCAN_RADIUS = 12;
+const HIGH_BANK_MIN_DY = 1.5;
+const HIGH_BANK_MIN_HORIZONTAL_DIST = 4;
+
+interface ObservedFishingDrop {
+  readonly entityId: number;
+  readonly item: string;
+  readonly count: number | null;
+  readonly position: Vec3Point;
+  readonly distanceToPlayer: number | null;
+}
+
+function countEmptyMainInventorySlots(bot: MinecraftActionBotView): number | null {
+  const slots = isRecord(bot.inventory) && Array.isArray(bot.inventory.slots)
+    ? (bot.inventory.slots as readonly unknown[])
+    : null;
+  if (slots === null || slots.length < 45) return null;
+  let empty = 0;
+  for (let slot = 9; slot <= 44; slot += 1) {
+    if (slots[slot] === null || slots[slot] === undefined) empty += 1;
+  }
+  return empty;
+}
+
+function readHeldRodDurabilityUsed(bot: MinecraftActionBotView): number | null {
+  const held = bot.heldItem;
+  if (!isRecord(held) || held.name !== "fishing_rod") return null;
+  return finiteNumber(held.durabilityUsed);
+}
+
+function scanFishingDrops(
+  bot: MinecraftActionBotView,
+  anchors: readonly Vec3Point[]
+): Map<number, { readonly entityId: number; readonly position: Vec3Point; readonly stack: { readonly name: string; readonly count: number } | null }> {
+  const found = new Map<number, { readonly entityId: number; readonly position: Vec3Point; readonly stack: { readonly name: string; readonly count: number } | null }>();
+  for (const anchor of anchors) {
+    for (const drop of readNearbyDropEntities(
+      bot,
+      anchor,
+      (pos, center) => distance(pos, center) <= FISHING_DROP_SCAN_RADIUS
+    )) {
+      if (!found.has(drop.entityId)) found.set(drop.entityId, drop);
+    }
+  }
+  return found;
+}
+
+function readNewFishingDrops(
+  bot: MinecraftActionBotView,
+  anchors: readonly Vec3Point[],
+  preExistingIds: ReadonlySet<number>,
+  playerPos: Vec3Point | null
+): readonly ObservedFishingDrop[] {
+  const drops: ObservedFishingDrop[] = [];
+  for (const drop of scanFishingDrops(bot, anchors).values()) {
+    if (preExistingIds.has(drop.entityId)) continue;
+    const dist = playerPos === null ? null : Math.round(distance(playerPos, drop.position) * 10) / 10;
+    drops.push(
+      Object.freeze({
+        entityId: drop.entityId,
+        item: drop.stack?.name ?? "item",
+        count: drop.stack?.count ?? null,
+        position: Object.freeze({
+          x: Math.round(drop.position.x * 100) / 100,
+          y: Math.round(drop.position.y * 100) / 100,
+          z: Math.round(drop.position.z * 100) / 100,
+        }),
+        distanceToPlayer: dist,
+      })
+    );
+  }
+  drops.sort((left, right) => (left.distanceToPlayer ?? Infinity) - (right.distanceToPlayer ?? Infinity));
+  return Object.freeze(drops.slice(0, 3));
 }
 
 function readPositiveCatchDeltas(
@@ -746,14 +825,69 @@ export async function executeFishCast(
     });
   }
 
-  // Bite observed: sample bobber environment before reeling in, then check pickup gain.
+  // Bite observed: sample bobber environment and nearby drops before reeling in, then check pickup gain.
   const finalEnv = captureFinalBobberEnv();
+  const bobberPointBeforeReel = currentBobberPos();
+  const playerPosBeforeReel = selfPosition(bot);
+  const dropAnchors: Vec3Point[] = [
+    ...(playerPosBeforeReel === null ? [] : [playerPosBeforeReel]),
+    ...(bobberPointBeforeReel === null ? [] : [bobberPointBeforeReel]),
+  ];
+  const preReelDropIds = new Set(scanFishingDrops(bot, dropAnchors).keys());
+  const rodWearBeforeReel = readHeldRodDurabilityUsed(bot);
   reelIfOut();
   const caughtItems = await waitForPickupDelta(execution, inventoryBefore);
-  const catchText =
-    caughtItems.length > 0
-      ? `caught ${caughtItems.map((entry) => `${entry.item} x${entry.count}`).join(", ")}`
-      : `no inventory increase observed within ${PICKUP_SETTLE_MS}ms (catch may have landed nearby as a drop or missed)`;
+  let emptyInventorySlots: number | null = null;
+  let rodDurabilityUsedDelta: number | null = null;
+  let nearbyNewDrops: readonly ObservedFishingDrop[] = [];
+  let catchText: string;
+  if (caughtItems.length > 0) {
+    catchText = `caught ${caughtItems.map((entry) => `${entry.item} x${entry.count}`).join(", ")}`;
+  } else {
+    emptyInventorySlots = countEmptyMainInventorySlots(bot);
+    const rodWearAfterReel = readHeldRodDurabilityUsed(bot);
+    if (
+      rodWearBeforeReel !== null &&
+      rodWearAfterReel !== null &&
+      rodWearAfterReel > rodWearBeforeReel
+    ) {
+      rodDurabilityUsedDelta = rodWearAfterReel - rodWearBeforeReel;
+    }
+    const playerPosAfterReel = selfPosition(bot) ?? playerPosBeforeReel;
+    nearbyNewDrops = readNewFishingDrops(bot, dropAnchors, preReelDropIds, playerPosAfterReel);
+    const diagnosticsParts: string[] = [];
+    if (emptyInventorySlots === 0) {
+      diagnosticsParts.push(
+        "inventory is full (0 empty slots; only items matching existing partial stacks can enter)"
+      );
+    }
+    if (rodDurabilityUsedDelta !== null) {
+      diagnosticsParts.push(`fishing_rod durability -${rodDurabilityUsedDelta} (catch triggered)`);
+    }
+    if (nearbyNewDrops.length > 0) {
+      const formattedDrops = nearbyNewDrops
+        .map((drop) => {
+          const qty = drop.count === null ? "" : ` x${drop.count}`;
+          const distTag = drop.distanceToPlayer === null ? "" : `, ${drop.distanceToPlayer}m away`;
+          return `${drop.item}${qty} entityId=${drop.entityId} @(${drop.position.x},${drop.position.y},${drop.position.z}${distTag})`;
+        })
+        .join(", ");
+      diagnosticsParts.push(`nearby new drop(s): ${formattedDrops}`);
+    }
+    if (playerPosAfterReel !== null && bobberPointBeforeReel !== null) {
+      const dy = playerPosAfterReel.y - bobberPointBeforeReel.y;
+      const hDist = horizontalDistance(playerPosAfterReel, bobberPointBeforeReel);
+      if (dy >= HIGH_BANK_MIN_DY && hDist >= HIGH_BANK_MIN_HORIZONTAL_DIST) {
+        diagnosticsParts.push(
+          `cast from +${Math.round(dy * 10) / 10}y, ${Math.round(hDist * 10) / 10}m away; catch arc may hit shoreline bank`
+        );
+      }
+    }
+    catchText =
+      diagnosticsParts.length > 0
+        ? `no inventory increase observed within ${PICKUP_SETTLE_MS}ms (${diagnosticsParts.join("; ")})`
+        : `no inventory increase observed within ${PICKUP_SETTLE_MS}ms (catch may have landed nearby as a drop or missed)`;
+  }
 
   return Object.freeze({
     status: "completed",
@@ -767,6 +901,9 @@ export async function executeFishCast(
         biteSignal: waitOutcome.signal,
         reeled,
         caughtItems,
+        ...(emptyInventorySlots === null ? {} : { emptyInventorySlots }),
+        ...(rodDurabilityUsedDelta === null ? {} : { rodDurabilityUsedDelta }),
+        ...(nearbyNewDrops.length === 0 ? {} : { nearbyNewDrops }),
         ...serializeBobberEnv(finalEnv),
       }),
     ]),

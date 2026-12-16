@@ -3,13 +3,13 @@
     "kind": "base",
     "namespace": "minecraft.java",
     "skillId": "item.hold",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "gameVersionRequirement": {
       "type": "exact",
       "scheme": "minecraft-java",
       "value": "1.20.1"
     },
-    "description": "Continuously use the exact item for the requested bounded duration and report the observed before/after holding facts.",
+    "description": "Continuously right-click hold a hold-usable item (consumable food/drink, potion, shield, bow, crossbow, trident, spyglass, goat_horn, or brush) for a bounded duration; rejects blocks and non-hold-usable items (not a wait timer).",
     "inputContract": {
       "id": "ludens.minecraft.java.contract.item.hold.input",
       "version": "1"

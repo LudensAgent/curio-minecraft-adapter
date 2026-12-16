@@ -605,39 +605,49 @@ test("use_item on a consumable with observed effect omits use_hold hint and use_
     await adapter.shutdown();
   });
 
-  await t.test("use_item_hold with non-edible item like wheat reports factual non-edible notice while shield stays clean", async () => {
-    const transport = useTransport({
-      items: [
-        { name: "wheat", count: 2, slot: 36 },
-        { name: "shield", count: 1, slot: 37 },
-      ],
-    });
-    const adapter = createActionAdapter(transport);
-    const bot = await startActionAdapter(adapter, transport);
-    bot.food = 15;
-    bot.useItemConsumes = false;
+  await t.test("use_item_hold rejects non-hold-usable items before dispatch while allowing hold-usable tools and foods", async (t) => {
+    const cases = [
+      { label: "cobblestone rejected as wait-timer misuse", item: "cobblestone", expectedStatus: "rejected" as const },
+      { label: "stick rejected before activateItem", item: "stick", expectedStatus: "rejected" as const },
+      { label: "empty rejected before activateItem", item: "empty", expectedStatus: "rejected" as const },
+      { label: "raw wheat rejected before activateItem", item: "wheat", expectedStatus: "rejected" as const },
+      { label: "oak_planks rejected before activateItem", item: "oak_planks", expectedStatus: "rejected" as const },
+      { label: "shield proceeds cleanly", item: "shield", expectedStatus: "completed" as const },
+      { label: "bow proceeds cleanly", item: "bow", expectedStatus: "completed" as const },
+      { label: "registry foodsByName item proceeds cleanly", item: "custom_berry", registryFood: true, expectedStatus: "completed" as const },
+    ];
+    for (const row of cases) {
+      await t.test(row.label, async (t) => {
+        const transport = useTransport({
+          items: [{ name: row.item, count: 2, slot: 36 }],
+        });
+        const adapter = createActionAdapter(transport);
+        t.after(() => adapter.shutdown());
+        const bot = await startActionAdapter(adapter, transport);
+        bot.food = 15;
+        bot.useItemConsumes = false;
+        if (row.registryFood) {
+          (bot as unknown as Record<string, unknown>).registry = {
+            foodsByName: { [row.item]: { name: row.item, foodPoints: 2 } },
+          };
+        }
 
-    const wheatResult = await adapter.actions.useItemHold({
-      item: "wheat",
-      inventorySlot: 36,
-      durationMs: 120,
-    });
-    assert.equal(wheatResult.status, "completed");
-    assert.match(wheatResult.summary, /no consumption or food change observed; wheat is not a directly edible food\/drink item/);
-    assert.ok(
-      (wheatResult.diagnostics ?? []).some((line) =>
-        line.includes("wheat is not a directly edible food/drink item")
-      )
-    );
-
-    const shieldResult = await adapter.actions.useItemHold({
-      item: "shield",
-      inventorySlot: 37,
-      durationMs: 120,
-    });
-    assert.equal(shieldResult.status, "completed");
-    assert.equal(shieldResult.summary.includes("not a directly edible"), false);
-    await adapter.shutdown();
+        const result = await adapter.actions.useItemHold({
+          item: row.item,
+          inventorySlot: 36,
+          durationMs: 120,
+        });
+        assert.equal(result.status, row.expectedStatus, result.summary);
+        if (row.expectedStatus === "rejected") {
+          assert.equal(result.stopReason, "invalid_input");
+          assert.match(result.summary, /does not support continuous right-click hold use/);
+          assert.match(result.summary, /session__schedule_wakeup/);
+          assert.equal(methods(bot).includes("activateItem"), false);
+        } else {
+          assert.equal(methods(bot).includes("activateItem"), true);
+        }
+      });
+    }
   });
 });
 
@@ -1777,9 +1787,9 @@ test("use_item synchronizes look tick before fluid activateItem, rejects occlude
 test("use_item_hold confirms container-transforming items while failing closed on unrelated hand changes", async (t) => {
   for (const tc of [
     {
-      label: "bucket scooped into water_bucket confirms completed",
-      item: "bucket",
-      replacement: "water_bucket",
+      label: "milk_bucket drunk into bucket confirms completed",
+      item: "milk_bucket",
+      replacement: "bucket",
       consumeOriginal: true,
       gainReplacement: true,
       foodBefore: 20,
@@ -1811,7 +1821,7 @@ test("use_item_hold confirms container-transforming items while failing closed o
     },
     {
       label: "unrelated hand swap without gaining the replacement item stays unknown",
-      item: "bucket",
+      item: "milk_bucket",
       replacement: "stone",
       consumeOriginal: false,
       gainReplacement: false,
@@ -1821,8 +1831,8 @@ test("use_item_hold confirms container-transforming items while failing closed o
       expectedStopReason: "held_item_unconfirmed",
     },
     {
-      label: "consuming bucket while holding a pre-existing un-gained item stays unknown",
-      item: "bucket",
+      label: "consuming milk_bucket while holding a pre-existing un-gained item stays unknown",
+      item: "milk_bucket",
       replacement: "stone",
       consumeOriginal: true,
       gainReplacement: false,

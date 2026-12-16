@@ -4965,7 +4965,7 @@ export function checkPlaceFaceVisibility(
 
 type DropProximity = (drop: MinecraftActionVec3, anchor: MinecraftActionVec3) => boolean;
 
-function readNearbyDropEntities(
+export function readNearbyDropEntities(
   bot: MinecraftActionBotView,
   center: MinecraftActionVec3,
   within: DropProximity = (drop, anchor) => distance(drop, anchor) <= 3
@@ -10332,6 +10332,25 @@ export async function executeUseItemHold(
       `${request.item} is a brief-throw item, not a continuous hold; use item.use({ item: "ender_eye", target: { kind: "self" } }) to throw it and observe its flight trajectory and drop`
     );
   }
+  const botForHoldCheck = execution.bot;
+  const registryForHoldCheck = isRecord(botForHoldCheck.registry) ? botForHoldCheck.registry : null;
+  const foodsByNameForHoldCheck =
+    registryForHoldCheck !== null && isRecord(registryForHoldCheck.foodsByName)
+      ? registryForHoldCheck.foodsByName
+      : null;
+  const isHoldUsableItem =
+    CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(bareItem) ||
+    ALWAYS_CONSUMABLE_ITEMS.has(bareItem) ||
+    bareItem.endsWith("_potion") ||
+    NON_CONSUMABLE_HOLD_TOOLS.has(bareItem) ||
+    (foodsByNameForHoldCheck !== null &&
+      Object.prototype.hasOwnProperty.call(foodsByNameForHoldCheck, bareItem));
+  if (!isHoldUsableItem) {
+    reject(
+      "invalid_input",
+      `${request.item} does not support continuous right-click hold use (only consumable foods/drinks, potions, shields, bows, crossbows, tridents, spyglasses, goat horns, brushes, or fishing rods can be held in use; do not use item.hold or item.use_hold as a wait timer — use session__schedule_wakeup to wait or perform other actions)`
+    );
+  }
   if (
     request.hand !== undefined &&
     request.hand !== "main" &&
@@ -10595,34 +10614,13 @@ export async function executeUseItemHold(
         : heldConfirmed
           ? "completed"
           : "unknown";
-  const botRegistry = isRecord(bot.registry) ? bot.registry : null;
-  const foodsByName =
-    botRegistry !== null && isRecord(botRegistry.foodsByName)
-      ? botRegistry.foodsByName
-      : null;
-  const isConsumableItem =
-    CONSUMABLE_FOOD_OR_DRINK_ITEMS.has(bareItem) ||
-    bareItem.endsWith("_potion") ||
-    (foodsByName !== null &&
-      Object.prototype.hasOwnProperty.call(foodsByName, bareItem));
-  const nonEdibleNotice =
-    status === "completed" &&
-    inventoryKnown &&
-    !itemConsumed &&
-    !foodChanged &&
-    !isConsumableItem &&
-    !NON_CONSUMABLE_HOLD_TOOLS.has(bareItem)
-      ? `no consumption or food change observed; ${request.item} is not a directly edible food/drink item`
-      : null;
   const consumptionNote =
     itemConsumed || foodChanged
       ? ` (${[
           ...(itemConsumed ? ["consumed"] : []),
           ...(foodChanged ? [`food ${foodBefore}->${foodAfter}`] : []),
         ].join(", ")})`
-      : nonEdibleNotice !== null
-        ? ` (${nonEdibleNotice})`
-        : "";
+      : "";
   const shieldNotes: string[] = [];
   if (status === "completed" && bareItem === "shield") {
     if (shieldWearBefore !== null && shieldWearAfter !== null && shieldWearAfter > shieldWearBefore) {
@@ -10701,9 +10699,7 @@ export async function executeUseItemHold(
         ? Object.freeze(["the SDK item release could not be confirmed"])
         : interrupted !== null
           ? Object.freeze([`the hold was interrupted after ${heldForMs}ms`])
-          : nonEdibleNotice !== null
-            ? Object.freeze([nonEdibleNotice])
-            : undefined,
+          : undefined,
     summary: summary + mainHandReplacementNote(bot, preparedWrite, beforeHeldName),
   });
 }

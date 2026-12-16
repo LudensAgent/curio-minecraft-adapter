@@ -64,6 +64,7 @@ import { CLIMBABLE_BLOCK_NAMES } from "../navigation/rules.ts";
 import { ResourcePatchIndex, type ResourceCellSyncInput } from "./resource-patches.ts";
 import {
   expandSpatialAnchorTokens,
+  hasExplicitTrackedMobToken,
   isContainerAnchorBlock,
   isExplicitStructuralBulkQuery,
   isPlaceFixtureBlock,
@@ -4651,8 +4652,15 @@ export function createMinecraftSpatialMemory(
       const recallsWaypoints = hasQueryFilter && matchesSpatialTopologyOrWaypointQuery(strippedQuery);
       const recallsStairLandmarks = hasQueryFilter && matchesSpatialStairLandmarkQuery(strippedQuery);
       const recallsFortress = hasQueryFilter && matchesSpatialFortressQuery(strippedQuery);
-      const recallsMobs = hasQueryFilter && matchesSpatialMobOverviewQuery(strippedQuery);
       const tokens = expandSpatialAnchorTokens(strippedQuery);
+      const explicitMobSpeciesTokens = hasQueryFilter
+        ? tokens.filter((token) => isTrackedMobSpecies(token))
+        : [];
+      const explicitMobSpeciesQuery = hasExplicitTrackedMobToken(explicitMobSpeciesTokens);
+      const recallsMobs =
+        hasQueryFilter &&
+        matchesSpatialMobOverviewQuery(strippedQuery) &&
+        !explicitMobSpeciesQuery;
       if (hasQueryFilter && tokens.length === 0 && !recallsWaypoints && !recallsMobs) {
         return anchorSearchResult([], 0, []);
       }
@@ -4762,7 +4770,12 @@ export function createMinecraftSpatialMemory(
         if (isTrackedMob && !hasQueryFilter) continue;
         const isWaypoint = placedByAgent && place.kind === "place" && place.hostData?.kind === "waypoint";
         const searchLabel = `${place.label} ${place.kind}${isWaypoint ? " waypoint" : ""}${isTrackedMob ? " animal mob" : ""} ${note ?? ""}`;
-        if (
+        if (isTrackedMob && explicitMobSpeciesQuery) {
+          const normalizedMobLabel = place.label.toLowerCase();
+          if (!explicitMobSpeciesTokens.some((token) => normalizedMobLabel.includes(token))) {
+            continue;
+          }
+        } else if (
           !(recallsWaypoints && isWaypoint) &&
           !(recallsMobs && isTrackedMob) &&
           !matchesTokens(searchLabel, category, origin, isWaypoint)

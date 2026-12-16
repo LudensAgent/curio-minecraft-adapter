@@ -4830,7 +4830,12 @@ export async function gather(
             ? `, ages: ${formatCropAgeBreakdown(immatureAgeCounts, maxAge)}`
             : "";
         const immatureDropFact = IMMATURE_CROP_DROP_FACT.get(bareBlock);
-        const immatureDropSuffix = immatureDropFact === undefined ? "" : `; ${immatureDropFact}`;
+        const immatureGrowthFact =
+          maxAge !== undefined && immatureCount > 0
+            ? "; natural random-tick growth averages several minutes per age stage and only advances while the chunk stays within 128 blocks of the player"
+            : "";
+        const immatureDropSuffix =
+          (immatureDropFact === undefined ? "" : `; ${immatureDropFact}`) + immatureGrowthFact;
         if (minedCells.length === 0 && lastBlockerMessage === null && immatureCount > 0) {
           const immatureOnlySummary = requireBerries
             ? `no ${block} with berries within ${maxRadius} blocks (${immatureCount} ${block} block(s) without berries observed within radius were skipped by matureOnly=true)`

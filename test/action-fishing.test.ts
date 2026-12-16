@@ -14,28 +14,71 @@ interface FakeFishingBotOptions {
   readonly hasClient?: boolean;
   readonly pickupDelayMs?: number;
   readonly catchItem?: { readonly name: string; readonly count: number } | null;
+  readonly fillInventory?: boolean;
+  readonly rodDurabilityUsed?: number;
+  readonly playerPosition?: { readonly x: number; readonly y: number; readonly z: number };
   readonly blockAt?: (x: number, y: number, z: number) => string | null;
   readonly onCast?: (ctx: {
     readonly client: EventEmitter;
     readonly entities: Record<
       number,
-      { id: number; name: string; position: { x: number; y: number; z: number }; onGround?: boolean }
+      {
+        id: number;
+        name: string;
+        type?: string;
+        position: { x: number; y: number; z: number };
+        onGround?: boolean;
+        getDroppedItem?: () => { name: string; count: number } | null;
+      }
     >;
+  }) => void;
+  readonly onReel?: (ctx: {
+    readonly entities: Record<
+      number,
+      {
+        id: number;
+        name: string;
+        type?: string;
+        position: { x: number; y: number; z: number };
+        onGround?: boolean;
+        getDroppedItem?: () => { name: string; count: number } | null;
+      }
+    >;
+    readonly rod: { name: string; count: number; slot: number; durabilityUsed?: number } | null;
   }) => void;
 }
 
 function createFakeFishingBot(options: FakeFishingBotOptions = {}) {
   const client = new EventEmitter();
   const botEvents = new EventEmitter();
+  const playerPos = options.playerPosition ?? { x: 0.5, y: 64, z: 0.5 };
   const entities: Record<
     number,
-    { id: number; name: string; position: { x: number; y: number; z: number }; onGround?: boolean }
+    {
+      id: number;
+      name: string;
+      type?: string;
+      position: { x: number; y: number; z: number };
+      onGround?: boolean;
+      getDroppedItem?: () => { name: string; count: number } | null;
+    }
   > = {
-    1: { id: 1, name: "player", position: { x: 0.5, y: 64, z: 0.5 } },
+    1: { id: 1, name: "player", position: { ...playerPos } },
   };
-  const inventorySlots: Array<{ name: string; count: number; slot: number } | null> = Array(46).fill(null);
+  const inventorySlots: Array<{ name: string; count: number; slot: number; durabilityUsed?: number } | null> =
+    Array(46).fill(null);
+  if (options.fillInventory) {
+    for (let slot = 9; slot <= 44; slot += 1) {
+      inventorySlots[slot] = { name: "cobblestone", count: 64, slot };
+    }
+  }
   if (options.hasRod !== false) {
-    inventorySlots[36] = { name: "fishing_rod", count: 1, slot: 36 };
+    inventorySlots[36] = {
+      name: "fishing_rod",
+      count: 1,
+      slot: 36,
+      ...(options.rodDurabilityUsed === undefined ? {} : { durabilityUsed: options.rodDurabilityUsed }),
+    };
   }
   const activateCalls: boolean[] = [];
 
@@ -75,7 +118,7 @@ function createFakeFishingBot(options: FakeFishingBotOptions = {}) {
 
   let bobberOut = false;
   const bot: MinecraftActionBotView = {
-    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, yaw: 0, pitch: 0, onGround: true, isValid: true },
+    entity: { id: 1, position: { ...playerPos }, yaw: 0, pitch: 0, onGround: true, isValid: true },
     entities,
     health: 20,
     food: 18,
@@ -99,6 +142,7 @@ function createFakeFishingBot(options: FakeFishingBotOptions = {}) {
       } else {
         bobberOut = false;
         delete entities[900];
+        options.onReel?.({ entities, rod: inventorySlots[36] ?? null });
         if (options.catchItem) {
           const item = options.catchItem;
           const deliver = () => {
@@ -700,4 +744,133 @@ test("fishOnce applies gravity arc compensation, allows maxWaitMs up to 60000, a
   });
   assert.equal(tooLong.status, "rejected");
   assert.equal(tooLong.stopReason, "invalid_input");
+});
+
+test("fishCast reports factual zero-catch diagnostics for full inventory, new drops, rod wear, and high-bank casts", async (t) => {
+  const cases = [
+    {
+      label: "full inventory + spawned lily_pad drop + rod durability -1",
+      fillInventory: true,
+      rodDurabilityUsed: 20,
+      playerPosition: { x: 0.5, y: 63, z: 0.5 },
+      bobberPos: { x: 3.5, y: 62.2, z: 0.5 },
+      spawnDropOnReel: { id: 950, name: "lily_pad", count: 1, position: { x: 2.2, y: 62.5, z: 0.5 } },
+      incrementRodWear: true,
+      expectedMatches: [
+        /inventory is full \(0 empty slots/,
+        /fishing_rod durability -1 \(catch triggered\)/,
+        /nearby new drop\(s\): lily_pad x1 entityId=950/,
+      ],
+      expectedEmptySlots: 0,
+      expectedRodDelta: 1,
+      expectedNewDropCount: 1,
+    },
+    {
+      label: "high-bank cast (+2y, 7.5m away) with free slots and occluded catch",
+      fillInventory: false,
+      rodDurabilityUsed: 10,
+      playerPosition: { x: -98.5, y: 64, z: 88.6 },
+      bobberPos: { x: -95, y: 62, z: 82 },
+      spawnDropOnReel: null,
+      incrementRodWear: true,
+      expectedMatches: [
+        /fishing_rod durability -1 \(catch triggered\)/,
+        /cast from \+2y, 7\.5m away; catch arc may hit shoreline bank/,
+      ],
+      expectedNotMatches: [/inventory is full/],
+      expectedEmptySlots: 35,
+      expectedRodDelta: 1,
+      expectedNewDropCount: 0,
+    },
+    {
+      label: "level cast with open inventory and no drop or wear keeps baseline message",
+      fillInventory: false,
+      rodDurabilityUsed: 10,
+      playerPosition: { x: 0.5, y: 63, z: 0.5 },
+      bobberPos: { x: 3.0, y: 62.2, z: 0.5 },
+      spawnDropOnReel: null,
+      incrementRodWear: false,
+      expectedMatches: [/catch may have landed nearby as a drop or missed/],
+      expectedNotMatches: [/inventory is full|shoreline bank|nearby new drop/],
+      expectedEmptySlots: 35,
+      expectedRodDelta: undefined,
+      expectedNewDropCount: 0,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      const { runtime } = createFakeFishingBot({
+        fillInventory: row.fillInventory,
+        rodDurabilityUsed: row.rodDurabilityUsed,
+        playerPosition: row.playerPosition,
+        catchItem: null,
+        blockAt: (x, y, z) =>
+          Math.floor(row.bobberPos.x) === x && Math.floor(row.bobberPos.y) === y && Math.floor(row.bobberPos.z) === z
+            ? "water"
+            : "air",
+        onCast: ({ client, entities }) => {
+          // Pre-existing unrelated drop must not be reported as a newly caught drop.
+          entities[940] = {
+            id: 940,
+            name: "item",
+            type: "object",
+            position: { x: row.playerPosition.x + 1, y: row.playerPosition.y, z: row.playerPosition.z },
+            getDroppedItem: () => ({ name: "dirt", count: 1 }),
+          };
+          entities[900] = { id: 900, name: "fishing_bobber", position: { ...row.bobberPos } };
+          client.emit("spawn_entity", {
+            entityId: 900,
+            type: 123,
+            objectData: 1,
+            x: row.bobberPos.x,
+            y: row.bobberPos.y,
+            z: row.bobberPos.z,
+          });
+          setTimeout(() => {
+            client.emit("named_sound_effect", {
+              soundName: "minecraft:entity.fishing_bobber.splash",
+              x: Math.round(row.bobberPos.x * 8),
+              y: Math.round(row.bobberPos.y * 8),
+              z: Math.round(row.bobberPos.z * 8),
+            });
+          }, 25);
+        },
+        onReel: ({ entities, rod }) => {
+          if (row.incrementRodWear && rod !== null) {
+            rod.durabilityUsed = (rod.durabilityUsed ?? 0) + 1;
+          }
+          if (row.spawnDropOnReel !== null) {
+            const drop = row.spawnDropOnReel;
+            entities[drop.id] = {
+              id: drop.id,
+              name: "item",
+              type: "object",
+              position: { ...drop.position },
+              getDroppedItem: () => ({ name: drop.name, count: drop.count }),
+            };
+          }
+        },
+      });
+      const result = await runtime.port.fishCast({ maxWaitMs: 3_000 });
+      assert.equal(result.status, "completed", result.summary);
+      for (const pattern of row.expectedMatches) {
+        assert.match(result.summary, pattern, `${row.label}: ${result.summary}`);
+      }
+      if ("expectedNotMatches" in row) {
+        for (const pattern of row.expectedNotMatches) {
+          assert.doesNotMatch(result.summary, pattern, `${row.label}: ${result.summary}`);
+        }
+      }
+      const effect = result.observedEffects.find((entry) => entry.kind === "fishing.result")?.observed as
+        | Record<string, unknown>
+        | undefined;
+      assert.ok(effect !== undefined);
+      assert.equal(effect.emptyInventorySlots, row.expectedEmptySlots, row.label);
+      assert.equal(effect.rodDurabilityUsedDelta, row.expectedRodDelta, row.label);
+      const drops = Array.isArray(effect.nearbyNewDrops) ? effect.nearbyNewDrops : [];
+      assert.equal(drops.length, row.expectedNewDropCount, row.label);
+      assert.equal(drops.some((entry: Record<string, unknown>) => entry.entityId === 940), false);
+    });
+  }
 });
