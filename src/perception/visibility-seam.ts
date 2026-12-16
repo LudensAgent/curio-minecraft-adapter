@@ -17,7 +17,7 @@ import type {
   MinecraftVisibilityShape,
   MinecraftVisibilityVec3,
 } from "./visibility.ts";
-import type { MinecraftSnapshotBotView } from "./snapshot.ts";
+import { readMountedVehicle, type MinecraftSnapshotBotView } from "./snapshot.ts";
 import type { MinecraftEntityCandidate } from "./entity-visibility.ts";
 import type {
   MinecraftPerceptionLoadedColumn,
@@ -208,7 +208,8 @@ export function readMinecraftVisibilityPose(
 ): Pick<MinecraftVisibilityOwnerPose, "eye" | "yaw" | "pitch" | "bounds"> | null {
   const entity = isRecord(bot.entity) ? bot.entity : null;
   if (entity === null) return null;
-  const position = isRecord(entity.position) ? entity.position : null;
+  const mountedPosition = readMountedVehicle(bot)?.position ?? null;
+  const position = mountedPosition ?? (isRecord(entity.position) ? entity.position : null);
   if (
     position === null ||
     !finite(position.x) ||

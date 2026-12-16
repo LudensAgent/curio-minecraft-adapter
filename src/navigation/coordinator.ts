@@ -18,7 +18,7 @@ import type {
   MinecraftWaypointProgress,
 } from "../actions/types.ts";
 import { REPLACEABLE_BLOCKS } from "../actions/targets.ts";
-import { AIR_BLOCKS, FLUID_BLOCKS, NON_SUPPORT_BLOCKS, heldItemOf, inventoryCounts, inventorySlotOf } from "../capabilities/observe.ts";
+import { AIR_BLOCKS, FLUID_BLOCKS, NON_SUPPORT_BLOCKS, heldItemOf, inventoryCounts, inventorySlotOf, stringValue, vehicleOf } from "../capabilities/observe.ts";
 import { describeNetherPortalOpening } from "../capabilities/portal.ts";
 import {
   corridorBucketCoords,
@@ -460,13 +460,36 @@ async function nearbyFrontierRelay(
         (intent.maxDescent !== null && intent.origin.y - y > intent.maxDescent)) return [];
     return [{ cell: { x, y, z }, along, lateral, distance }];
   }).sort((a, b) => b.along - a.along || a.distance - b.distance);
-  const forward = candidates.find(({ along, lateral }) => along >= lateral);
-  if (forward !== undefined || candidates.length === 0) return forward?.cell;
+  if (candidates.length === 0) return undefined;
 
-  // Flank evidence comes from resident map cells, including the gap in coverage ahead.
+  // Flank and dead-end evidence come from resident map cells; unobserved cells
+  // (`null`) are never treated as solid blockers.
   const read = await rememberedBlockReader(spatial, dimension);
   const dx = Math.sign(intent.bearing.x);
   const dz = Math.sign(intent.bearing.z);
+  const isObservedSolid = (pos: MinecraftNavigationVec3): boolean => {
+    const name = read(pos);
+    return name !== null && !AIR_BLOCKS.has(name) && !FLUID_BLOCKS.has(name);
+  };
+  const isObservedDeadEndAhead = (cell: MinecraftBlockPosition): boolean => {
+    if (dx === 0 && dz === 0) return false;
+    if (dx !== 0 && dz !== 0) {
+      return (
+        isObservedSolid({ x: cell.x + dx, y: cell.y, z: cell.z }) &&
+        isObservedSolid({ x: cell.x, y: cell.y, z: cell.z + dz }) &&
+        isObservedSolid({ x: cell.x + dx, y: cell.y, z: cell.z + dz })
+      );
+    }
+    return (
+      isObservedSolid({ x: cell.x + dx, y: cell.y, z: cell.z + dz }) &&
+      isObservedSolid({ x: cell.x + dx, y: cell.y + 1, z: cell.z + dz })
+    );
+  };
+  const forward = candidates.find(
+    ({ along, lateral, cell }) => along >= lateral && !isObservedDeadEndAhead(cell)
+  );
+  if (forward !== undefined) return forward.cell;
+
   return candidates.find(({ cell }) => {
     const stance = read(cell);
     return stance !== null && AIR_BLOCKS.has(stance) && read({ x: cell.x + dx, y: cell.y, z: cell.z + dz }) === null;
@@ -777,6 +800,58 @@ function travelSearchTransitions(
     }
   }
   return guardUnverifiedOneWayDrops(prefix.transitions);
+}
+
+function exploreSearchTransitions(
+  search: MinecraftRouteSearchResult,
+  intent: FrozenExploreIntent,
+  feet: MinecraftNavigationVec3,
+  diagnostics: string[],
+  readBlocks?: MinecraftNavigationBody["readBlocks"]
+): readonly MinecraftRouteTransition[] {
+  if (search.status === "FOUND") return search.transitions;
+  const prefix = search.prefix;
+  if (prefix === null || search.status === "CANCELLED" || search.status === "INVALIDATED") return [];
+  const closedBlockedCavity =
+    search.status === "NO_PATH_IN_MEMORY" &&
+    search.boundaries.length > 0 &&
+    search.boundaries.every((b) => b.status === "BLOCKED" || b.status === "UNSUPPORTED");
+  if (closedBlockedCavity && prefix.transitions.length > 0) {
+    const dy = prefix.endpoint.y - feet.y;
+    if (dy < -1.5) {
+      const endProj = project(feet, intent.bearing, prefix.endpoint);
+      const alongDelta = endProj.along;
+      const lateralDelta = endProj.lateral;
+      const lateralDeadEnd = lateralDelta >= Math.max(0.5, alongDelta * 0.75);
+      const nonDescentSolidDeadEnd =
+        search.reason !== "descent_limit" &&
+        (intent.editAuthorization === null ||
+          (typeof readBlocks === "function" &&
+            probeThinBarrierAhead({
+              readBlocks,
+              feet: prefix.endpoint,
+              to: {
+                x: prefix.endpoint.x + Math.sign(intent.bearing.x),
+                y: prefix.endpoint.y,
+                z: prefix.endpoint.z + Math.sign(intent.bearing.z),
+              },
+              target: {
+                x: prefix.endpoint.x + intent.bearing.x * 8,
+                y: prefix.endpoint.y,
+                z: prefix.endpoint.z + intent.bearing.z * 8,
+              },
+              digCount: 2,
+              landingFeetSolid: true,
+            }).kind === "solid_terrain_ahead"));
+      if (lateralDeadEnd || nonDescentSolidDeadEnd) {
+        diagnostics.push(
+          `skipped descending dead-end NO_PATH_IN_MEMORY prefix to ${formatCell(prefix.endpoint)} (dy=${round2(dy)}, along=${round2(alongDelta)}, lateral=${round2(lateralDelta)}, reason=${search.reason})`
+        );
+        return [];
+      }
+    }
+  }
+  return prefix.transitions;
 }
 
 function searchStopDetail(
@@ -5006,6 +5081,7 @@ export function createMinecraftNavigation(
     cliff?: string,
     openings?: string,
     doorway?: string,
+    enclosed?: string,
   ): MinecraftExploreResult {
     const measured = state.lastMeasure;
     const feet = measured?.feet ?? state.startPose;
@@ -5091,7 +5167,7 @@ export function createMinecraftNavigation(
       continuation,
       displacementUnknown: state.displacementUnknown,
       diagnostics: Object.freeze([...state.diagnostics]),
-      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.insertedCells}${state.insertedCells === 0 && (projection.along >= 8 || state.segments.length >= 2) ? " (route stayed within previously observed area)" : ""}; segments=${state.segments.length}${doorway === undefined ? "" : `; nearbyDoorway=${doorway}`}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${detail}`,
+      summary: `explore_toward ${status} (${stopReason}); along=${round2(projection.along)}/${intent.distance}; lateral=${round2(projection.lateral)}/${intent.maxLateral}; newCells=${state.insertedCells}${state.insertedCells === 0 && (projection.along >= 8 || state.segments.length >= 2) ? " (route stayed within previously observed area)" : ""}; segments=${state.segments.length}${doorway === undefined ? "" : `; nearbyDoorway=${doorway}`}${state.editsUsed > 0 ? `; edits=${state.editsUsed}` : ""}${relay === undefined ? "" : `; nearbyFrontierRelay=${formatCell(relay)} (visited)`}${openings === undefined ? "" : `; nearbyObservedOpenings=${openings}`}${enclosed === undefined ? "" : `; ${enclosed}`}${detail}`,
     });
   }
 
@@ -5955,6 +6031,18 @@ export function createMinecraftNavigation(
         measured = await maybeSettleAirborne(refreshed);
       }
       state.lastMeasure = measured.measure;
+      const mounted = vehicleOf(measured.snapshot);
+      if (mounted.riding === true) {
+        const vehicleLabel =
+          mounted.vehicle === null
+            ? "vehicle"
+            : `${mounted.vehicle.name ?? mounted.vehicle.type ?? "vehicle"}#${mounted.vehicle.entityId}`;
+        const toolName = delegatedIntent.kind === "travel" ? "move.travel_to" : "move.explore_toward";
+        state.lastStopDetail = truncateDetail(
+          `body is riding ${vehicleLabel}; call vehicle.dismount before ${toolName} or use vehicle.drive`
+        );
+        throw new NavigationStop("blocked", "riding");
+      }
       if (hostileWatch === undefined) {
         hostileWatch = createHostileApproachWatch(stopOnHostileDistance, measured.snapshot);
       }
@@ -6518,9 +6606,13 @@ export function createMinecraftNavigation(
                 ...(shaftWaypoint === undefined ? {} : { finalTarget: intent.target.position }),
               }
             )
-          : search.status === "FOUND"
-            ? search.transitions
-            : search.prefix?.transitions ?? [];
+          : exploreSearchTransitions(
+              search,
+              intent,
+              feet,
+              state.diagnostics,
+              body.readBlocks
+            );
         ({ search, transitions: executableTransitions } = supportedLandPrefix(search, executableTransitions));
         state.lastSearch = search;
         searchReturnedPrefix = search.status !== "FOUND";
@@ -9705,7 +9797,34 @@ export function createMinecraftNavigation(
       state.diagnostics.push(`doorway evidence unavailable: ${String(error)}`);
       return undefined;
     });
-    return buildExplore(resolvedIntent, state, status, stopReason, relay, await cliffDropNote(state, resolvedIntent, status), openings, doorway);
+    const enclosed = (() => {
+      if (status !== "BLOCKED" || finalSnapshot === undefined || feet == null || typeof body.readBlocks !== "function") {
+        return undefined;
+      }
+      const statusText = stringValue(finalSnapshot, "self.status_summary");
+      if (statusText === null || !statusText.includes("sky=0")) return undefined;
+      const fx = Math.floor(feet.x);
+      const fy = Math.floor(feet.y + 0.15);
+      const fz = Math.floor(feet.z);
+      try {
+        const probe = body.readBlocks(
+          Array.from({ length: 4 }, (_, i) => ({ x: fx, y: fy + 2 + i, z: fz }))
+        );
+        const ceiling = probe.facts.find(
+          (fact) =>
+            fact.status === "observed" &&
+            fact.block !== null &&
+            !AIR_BLOCKS.has(fact.block) &&
+            !FLUID_BLOCKS.has(fact.block)
+        );
+        return ceiling === undefined
+          ? undefined
+          : `enclosed(sky=0, ceiling=${ceiling.block}@y=${ceiling.position.y})`;
+      } catch {
+        return undefined;
+      }
+    })();
+    return buildExplore(resolvedIntent, state, status, stopReason, relay, await cliffDropNote(state, resolvedIntent, status), openings, doorway, enclosed);
   }
 
   return Object.freeze({

@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 
 import { Vec3 } from "vec3";
 
-import type { MinecraftBlockPosition } from "../perception/snapshot.ts";
+import { readMountedVehicle, type MinecraftBlockPosition } from "../perception/snapshot.ts";
 import type { MinecraftBlockFace } from "./types.ts";
 import type {
   MinecraftActionBotBlock,
@@ -915,6 +915,8 @@ export function findEntity(
 }
 
 export function selfPosition(bot: MinecraftActionBotView): MinecraftActionVec3 | null {
+  const mountedPosition = readMountedVehicle(bot)?.position ?? null;
+  if (mountedPosition !== null) return mountedPosition;
   const entity = isRecord(bot.entity) ? bot.entity : null;
   return entity ? vec3Of(entity.position) : null;
 }
@@ -958,7 +960,7 @@ export function landingStateOf(
 export function selfEyePosition(bot: MinecraftActionBotView): MinecraftActionVec3 | null {
   const entity = isRecord(bot.entity) ? bot.entity : null;
   if (!entity) return null;
-  const position = vec3Of(entity.position);
+  const position = selfPosition(bot);
   const eyeHeight = finiteNumber(entity.eyeHeight);
   if (position === null || eyeHeight === null) return null;
   return { x: position.x, y: position.y + eyeHeight, z: position.z };

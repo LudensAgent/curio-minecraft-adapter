@@ -3264,3 +3264,166 @@ test("excavate handles magma_block floor safely with caller-authorized floorBloc
     });
   }
 });
+
+test("excavate stairs_up reports overhead solid cover and sky access on finish, and guards/notices sealing horizontal open passages", async (t) => {
+  await t.test("stairs_up finish reports overhead_solid>=4 + sky=0 underground and open sky when surfaced", async () => {
+    for (const tc of [
+      {
+        label: "underground stairs_up reports enclosed sky=0 and solid ceiling thickness",
+        skyStatus: "health=20/20, cell=(0,65,0), light=0/15 (block=0, sky=0), no_sky_access",
+        ceilingAbove: true,
+        expectMatches: [/overhead_solid>=4/, /sky=0 \(enclosed\/no sky access\)/],
+        expectNoMatch: /open sky overhead/,
+      },
+      {
+        label: "surfaced stairs_up under open sky reports sky=15 (open sky overhead)",
+        skyStatus: "health=20/20, cell=(0,65,0), light=15/15 (block=0, sky=15)",
+        ceilingAbove: false,
+        expectMatches: [/sky=15 \(open sky overhead\)/],
+        expectNoMatch: /overhead_solid/,
+      },
+    ] as const) {
+      const blocks = new Map<string, string>();
+      const k = (x: number, y: number, z: number) => `${x},${y},${z}`;
+      blocks.set(k(0, 63, 0), "stone");
+      blocks.set(k(0, 64, 0), "air");
+      blocks.set(k(0, 65, 0), "air");
+      blocks.set(k(0, 66, 0), "air");
+      blocks.set(k(0, 64, -1), "stone");
+      blocks.set(k(0, 65, -1), "stone");
+      blocks.set(k(0, 66, -1), "stone");
+      blocks.set(k(0, 67, -1), "stone");
+      const baseBody = createCapabilityBody({
+        dimension: "overworld",
+        position: { x: 0.5, y: 64, z: 0.5 },
+        slots: [{ slot: 36, name: "iron_pickaxe", count: 1 }],
+        blockAt: (x, y, z) => {
+          const explicit = blocks.get(k(x, y, z));
+          if (explicit !== undefined) return explicit;
+          if (y <= 63) return "stone";
+          if (tc.ceilingAbove && y >= 68) return "stone";
+          return "air";
+        },
+      });
+      const origMine = baseBody.actions.mineCell.bind(baseBody.actions);
+      baseBody.actions.mineCell = async (req) => {
+        blocks.set(k(req.position.x, req.position.y, req.position.z), "air");
+        return origMine(req);
+      };
+      const moveReceipt = await baseBody.actions.look({ yaw: 0, pitch: 0 });
+      baseBody.actions.walkWaypoints = async ({ waypoints }) => {
+        for (const pt of waypoints) baseBody.setPosition(pt);
+        return { ...moveReceipt, actionType: "walk_waypoints" };
+      };
+      const bodyWithStatus: CapabilityBody = {
+        ...baseBody,
+        captureSnapshot: (opts) => {
+          const snap = baseBody.captureSnapshot(opts);
+          return Object.freeze({
+            ...snap,
+            observations: Object.freeze([
+              ...snap.observations.filter((o) => o.key !== "self.status_summary"),
+              Object.freeze({
+                key: "self.status_summary",
+                subject: Object.freeze({ kind: "self" as const }),
+                property: Object.freeze({ name: "self.status_summary", namespace: "minecraft" as const }),
+                value: Object.freeze({ type: "string" as const, value: tc.skyStatus }),
+                status: "observed" as const,
+                observedAt: snap.capturedAt,
+                provenance: Object.freeze({ origin: "local_sensor" as const, method: "bot.entity" }),
+              }),
+            ]),
+          });
+        },
+      };
+
+      const res = await capabilities(bodyWithStatus).excavate({
+        direction: "N",
+        mode: "stairs_up",
+        length: 1,
+        authorization: { edit: true, maxActions: 12 },
+        tool: { item: "iron_pickaxe" },
+      });
+      assert.equal(res.status, "completed", `${tc.label}: ${res.summary}`);
+      for (const re of tc.expectMatches) {
+        assert.match(res.summary, re, `${tc.label}: ${res.summary}`);
+      }
+      assert.doesNotMatch(res.summary, tc.expectNoMatch, `${tc.label}: ${res.summary}`);
+    }
+  });
+
+  await t.test("stairs_up warns without suggesting floorBlock when crossing an open horizontal passage, and emits sealed_passage_notice if floorBlock is passed", async () => {
+    for (const tc of [
+      {
+        label: "without floorBlock warns about existing horizontal passage and omits pass floorBlock prompt",
+        floorBlock: undefined,
+        expectStatus: "blocked" as const,
+        expectStopReason: "support_missing",
+        expectMatch: /existing open horizontal passage/i,
+        expectNoMatch: /pass floorBlock/i,
+      },
+      {
+        label: "with explicit floorBlock places support and emits sealed_passage_notice for horizontal passage",
+        floorBlock: { item: "cobblestone" } as const,
+        expectStatus: "completed" as const,
+        expectStopReason: null,
+        expectMatch: /sealed_passage_notice:.*horizontal passage/i,
+        expectNoMatch: null,
+      },
+    ] as const) {
+      const blocks = new Map<string, string>();
+      const k = (x: number, y: number, z: number) => `${x},${y},${z}`;
+      // Player at (0, 64, 0) heading N (z=-1): open horizontal tunnel at y=64..65 from z=-1 to z=-3 with floor at y=63.
+      blocks.set(k(0, 63, 0), "stone");
+      blocks.set(k(0, 64, 0), "air");
+      blocks.set(k(0, 65, 0), "air");
+      blocks.set(k(0, 66, 0), "air");
+      for (const z of [-1, -2, -3]) {
+        blocks.set(k(0, 63, z), "stone");
+        blocks.set(k(0, 64, z), "air");
+        blocks.set(k(0, 65, z), "air");
+        blocks.set(k(0, 66, z), "stone");
+        blocks.set(k(0, 67, z), "stone");
+      }
+      const body = createCapabilityBody({
+        dimension: "overworld",
+        position: { x: 0.5, y: 64, z: 0.5 },
+        slots: [
+          { slot: 36, name: "iron_pickaxe", count: 1 },
+          { slot: 37, name: "cobblestone", count: 16 },
+        ],
+        blockAt: (x, y, z) => blocks.get(k(x, y, z)) ?? "stone",
+      });
+      const origMine = body.actions.mineCell.bind(body.actions);
+      body.actions.mineCell = async (req) => {
+        blocks.set(k(req.position.x, req.position.y, req.position.z), "air");
+        return origMine(req);
+      };
+      const origPlace = body.actions.placeCell.bind(body.actions);
+      body.actions.placeCell = async (req) => {
+        blocks.set(k(req.position.x, req.position.y, req.position.z), req.item);
+        return origPlace(req);
+      };
+      const moveReceipt = await body.actions.look({ yaw: 0, pitch: 0 });
+      body.actions.walkWaypoints = async ({ waypoints }) => {
+        for (const pt of waypoints) body.setPosition(pt);
+        return { ...moveReceipt, actionType: "walk_waypoints" };
+      };
+
+      const res = await capabilities(body).excavate({
+        direction: "N",
+        mode: "stairs_up",
+        length: 1,
+        authorization: { edit: true, maxActions: 12 },
+        tool: { item: "iron_pickaxe" },
+        ...(tc.floorBlock === undefined ? {} : { floorBlock: tc.floorBlock }),
+      });
+      assert.equal(res.status, tc.expectStatus, `${tc.label}: ${res.summary}`);
+      assert.equal(res.stopReason, tc.expectStopReason, `${tc.label}: ${res.summary}`);
+      assert.match(res.summary, tc.expectMatch, `${tc.label}: ${res.summary}`);
+      if (tc.expectNoMatch !== null) {
+        assert.doesNotMatch(res.summary, tc.expectNoMatch, `${tc.label}: ${res.summary}`);
+      }
+    }
+  });
+});

@@ -64,6 +64,7 @@ import {
   onGroundOf,
   oxygenOf,
   supportBlockOf,
+  vehicleOf,
   visibleEntityById,
 } from "./observe.ts";
 import {
@@ -2210,6 +2211,17 @@ export async function swim(
     if (!capabilityScopeCurrent(context)) {
       return finish("blocked", "scope_changed", "the environment changed before swim started", {
         position: start, onGround: onGroundOf(before), inWater: null, surfaced: null,
+        dryFooting: null, oxygen: oxygenOf(before), enteredWater: false, distanceToTarget: null,
+      }, before);
+    }
+    const mounted = vehicleOf(before);
+    if (mounted.riding === true) {
+      const vehicleLabel =
+        mounted.vehicle === null
+          ? "vehicle"
+          : `${mounted.vehicle.name ?? mounted.vehicle.type ?? "vehicle"}#${mounted.vehicle.entityId}`;
+      return finish("blocked", "riding", `swim cannot move while riding ${vehicleLabel}; call vehicle.dismount first or use vehicle.drive`, {
+        position: start, onGround: onGroundOf(before), inWater: booleanValue(before, "self.in_water"), surfaced: null,
         dryFooting: null, oxygen: oxygenOf(before), enteredWater: false, distanceToTarget: null,
       }, before);
     }

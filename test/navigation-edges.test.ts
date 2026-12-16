@@ -7115,3 +7115,273 @@ test("near arrival radius>2.5 with blocked center suppresses TARGET_HEADROOM_BLO
     });
   }
 });
+
+test("explore_toward rejects descending dead-end NO_PATH_IN_MEMORY prefixes, reports underground enclosed fact, and filters dead-end frontier relays", async (t) => {
+  const stepDownTransitions = [
+    transition("drop", { x: 0.5, y: 64, z: 0.5 }, { x: 1.5, y: 63, z: 0.5 }),
+    transition("drop", { x: 1.5, y: 63, z: 0.5 }, { x: 2.5, y: 62, z: 0.5 }),
+    transition("drop", { x: 2.5, y: 62, z: 0.5 }, { x: 3.5, y: 61, z: 0.5 }),
+    transition("drop", { x: 3.5, y: 61, z: 0.5 }, { x: 4.5, y: 60, z: 0.5 }),
+  ];
+
+  const cases = [
+    {
+      label: "NE explore inside sealed W-up/E-down shaft rejects descending dead-end prefix and reports enclosed ceiling",
+      direction: "NE" as const,
+      maxDescent: undefined as number | undefined,
+      searchStatusKind: "NO_PATH_IN_MEMORY" as const,
+      searchReason: "no route found in memory",
+      boundaryStatus: "BLOCKED" as const,
+      expectWalked: false,
+      expectStatus: "BLOCKED" as const,
+      expectMatch: /enclosed\(sky=0, ceiling=stone@y=67\)/,
+    },
+    {
+      label: "NE explore with maxDescent=4 hitting descent_limit on lateral dead-end still rejects descending prefix",
+      direction: "NE" as const,
+      maxDescent: 4,
+      searchStatusKind: "NO_PATH_IN_MEMORY" as const,
+      searchReason: "descent_limit",
+      boundaryStatus: "BLOCKED" as const,
+      expectWalked: false,
+      expectStatus: "BLOCKED" as const,
+      expectMatch: /enclosed\(sky=0, ceiling=stone@y=67\)/,
+    },
+    {
+      label: "positive control: E explore descending toward unobserved INSUFFICIENT_EVIDENCE frontier still walks the prefix",
+      direction: "E" as const,
+      maxDescent: 8,
+      searchStatusKind: "INSUFFICIENT_EVIDENCE" as const,
+      searchReason: "frontier unknown",
+      boundaryStatus: "UNKNOWN" as const,
+      expectWalked: true,
+      expectStatus: "INSUFFICIENT_EVIDENCE" as const,
+      expectMatch: null,
+    },
+  ] as const;
+
+  for (const row of cases) {
+    await t.test(row.label, async () => {
+      let walked = false;
+      const spatial = createScriptedSpatial();
+      spatial.setSearch(({ body }) => {
+        if (walked) {
+          return Object.freeze({
+            ...searchStatus(row.searchStatusKind),
+            reason: row.searchReason,
+            boundaries: Object.freeze([
+              {
+                status: row.boundaryStatus,
+                from: body.feet,
+                to: { x: body.feet.x + 1, y: body.feet.y, z: body.feet.z },
+                reason: row.boundaryStatus === "BLOCKED" ? "SOLID_OBSTRUCTION" : "UNKNOWN",
+              },
+            ]),
+          });
+        }
+        return Object.freeze({
+          ...searchStatus(row.searchStatusKind),
+          reason: row.searchReason,
+          prefix: Object.freeze({
+            atStart: false,
+            endpoint: { x: 4.5, y: 60, z: 0.5 },
+            transitions: Object.freeze(stepDownTransitions),
+          }),
+          boundaries: Object.freeze([
+            {
+              status: row.boundaryStatus,
+              from: { x: 4.5, y: 60, z: 0.5 },
+              to: { x: 5.5, y: 60, z: 0.5 },
+              reason: row.boundaryStatus === "BLOCKED" ? "SOLID_OBSTRUCTION" : "UNKNOWN",
+            },
+          ]),
+        });
+      });
+      const baseBody = createFakeBody({
+        position: { x: 0.5, y: 64, z: 0.5 },
+        solid: (x, y, z) => {
+          if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return false;
+          if (y >= 67) return true;
+          if (y <= 59) return true;
+          return y < 64 - x;
+        },
+        walk: async (req) => {
+          walked = true;
+          const last = req.waypoints[req.waypoints.length - 1]!;
+          baseBody.setPosition(last);
+          return receipt("completed", null, "walk_waypoints", {
+            reached: req.waypoints.length,
+            total: req.waypoints.length,
+          });
+        },
+        move: async () => {
+          walked = true;
+          baseBody.setPosition({ x: 1.5, y: 63, z: 0.5 });
+          return receipt("completed", null, "move_step");
+        },
+        press: async () => {
+          walked = true;
+          baseBody.setPosition({ x: 1.5, y: 63, z: 0.5 });
+          return receipt("completed", null, "press_keys");
+        },
+      });
+      const body = {
+        ...baseBody,
+        readBlocks: (positions: readonly { readonly x: number; readonly y: number; readonly z: number }[]) => ({
+          facts: positions.map((pos) => ({
+            position: pos,
+            status: "observed" as const,
+            block: pos.y >= 67 || pos.y <= 59 || pos.y < 64 - pos.x ? "stone" : "air",
+            properties: {},
+          })),
+        }),
+        captureSnapshot: (req?: Parameters<typeof baseBody.captureSnapshot>[0]) => {
+          const snap = baseBody.captureSnapshot(req);
+          return Object.freeze({
+            ...snap,
+            observations: Object.freeze([
+              ...snap.observations,
+              Object.freeze({
+                key: "self.status_summary",
+                subject: Object.freeze({ kind: "self" as const }),
+                property: Object.freeze({ name: "self.status_summary", namespace: "minecraft" as const }),
+                value: Object.freeze({
+                  type: "string" as const,
+                  value: "health=20/20, cell=(0,64,0), light=0/15 (block=0, sky=0), no_sky_access",
+                }),
+                status: "observed" as const,
+                observedAt: snap.capturedAt,
+                provenance: Object.freeze({ origin: "local_sensor" as const, method: "bot.entity" }),
+              }),
+            ]),
+          });
+        },
+      };
+      const res = await navigationFor(body, spatial).exploreToward({
+        delegationId: `explore-deadend-${row.label.slice(0, 12)}`,
+        direction: row.direction,
+        distance: 24,
+        maxLateral: 8,
+        ...(row.maxDescent === undefined ? {} : { maxDescent: row.maxDescent }),
+        unknownFrontierPolicy: "stop",
+      });
+      if (row.expectWalked) {
+        assert.ok(res.segments.length >= 1, res.summary);
+      } else {
+        assert.equal(res.segments.length, 0, res.summary);
+      }
+      assert.equal(res.status, row.expectStatus, res.summary);
+      if (row.expectMatch !== null) {
+        assert.match(res.summary, row.expectMatch, res.summary);
+      }
+    });
+  }
+
+  await t.test("nearbyFrontierRelay skips visited forward cells whose ahead cells are observed solid while keeping open/unobserved relays", async (t) => {
+    const visits = [
+      { dimension: "overworld", position: { x: 0, y: 64, z: 0 }, visitedAt: NAVIGATION_NOW, stale: false, fromPriorSession: false },
+      { dimension: "overworld", position: { x: 8, y: 64, z: 0 }, visitedAt: NAVIGATION_NOW, stale: false, fromPriorSession: false },
+      { dimension: "overworld", position: { x: 5, y: 64, z: 0 }, visitedAt: NAVIGATION_NOW, stale: false, fromPriorSession: false },
+    ];
+    const harness = await createSpatialHarness({ sessionId: "deadend-relay", readFootprints: () => visits });
+    t.after(() => harness.dispose());
+    await harness.memory.initialize();
+    const cage = [-1, 0, 1].flatMap((x) =>
+      [-1, 0, 1].flatMap((z) =>
+        [63, 64, 65, 66].map((y) =>
+          blockStateObservation({ x, y, z }, x === 0 && z === 0 && (y === 64 || y === 65) ? "air" : "stone")
+        )
+      )
+    );
+    // Further cell (8,64,0) is observed blocked ahead at (9,64,0)/(9,65,0); closer (5,64,0) is unobserved ahead.
+    const seeded = await harness.memory.ingestSnapshot(
+      snapshotOf(
+        [
+          ...cage,
+          blockStateObservation({ x: 8, y: 64, z: 0 }, "air"),
+          blockStateObservation({ x: 9, y: 64, z: 0 }, "stone"),
+          blockStateObservation({ x: 9, y: 65, z: 0 }, "stone"),
+          blockStateObservation({ x: 5, y: 64, z: 0 }, "air"),
+        ],
+        { capturedAt: NAVIGATION_NOW }
+      )
+    );
+    assert.ok(seeded.ok);
+    const nav = createMinecraftNavigation({ body: createFakeBody(), spatial: harness.memory, now: () => NAVIGATION_NOW });
+    const res = await nav.exploreToward({
+      delegationId: "skip-solid-relay",
+      direction: "E",
+      distance: 16,
+      maxLateral: 2,
+      unknownFrontierPolicy: "stop",
+    });
+    assert.equal(res.status, "BLOCKED", res.summary);
+    assert.ok(res.summary.includes("nearbyFrontierRelay=(5,64,0)"), res.summary);
+    assert.equal(res.summary.includes("nearbyFrontierRelay=(8,64,0)"), false, res.summary);
+  });
+});
+
+test("travel_to and explore_toward block immediately with riding when mounted in a vehicle", async (t) => {
+  const makeMountedBody = () => {
+    const base = createFakeBody({ position: { x: 120.5, y: 62.56, z: -70.5 } });
+    return {
+      ...base,
+      captureSnapshot: (req?: Parameters<typeof base.captureSnapshot>[0]) => {
+        const snap = base.captureSnapshot(req);
+        return Object.freeze({
+          ...snap,
+          observations: Object.freeze([
+            ...snap.observations,
+            Object.freeze({
+              key: "self.vehicle",
+              subject: Object.freeze({ kind: "self" as const }),
+              property: Object.freeze({ name: "self.vehicle", namespace: "minecraft" as const }),
+              value: Object.freeze({
+                type: "json" as const,
+                schemaId: "minecraft.entity_ref.v1",
+                value: Object.freeze({
+                  entityId: "450498",
+                  name: "boat",
+                  type: "object",
+                  position: Object.freeze({ x: 120.5, y: 62.56, z: -70.5 }),
+                  velocity: Object.freeze({ x: 0, y: 0, z: 0 }),
+                }),
+              }),
+              status: "observed" as const,
+              observedAt: snap.capturedAt,
+              provenance: Object.freeze({ origin: "local_sensor" as const, method: "bot.vehicle" }),
+            }),
+          ]),
+        });
+      },
+    };
+  };
+
+  await t.test("travel_to stops with BLOCKED / riding before searching or stepping", async () => {
+    const spatial = createScriptedSpatial();
+    const res = await navigationFor(makeMountedBody(), spatial).travelTo({
+      delegationId: "mounted-travel",
+      target: { kind: "feet", position: { x: 130, y: 63, z: -70 } },
+    });
+    assert.equal(res.status, "BLOCKED", res.summary);
+    assert.equal(res.stopReason, "riding", res.summary);
+    assert.match(res.summary, /boat#450498.*vehicle\.dismount/i, res.summary);
+    assert.deepEqual(res.segments, []);
+    assert.deepEqual(res.actions, []);
+  });
+
+  await t.test("explore_toward stops with BLOCKED / riding before searching or stepping", async () => {
+    const spatial = createScriptedSpatial();
+    const res = await navigationFor(makeMountedBody(), spatial).exploreToward({
+      delegationId: "mounted-explore",
+      direction: "E",
+      distance: 20,
+      maxLateral: 4,
+    });
+    assert.equal(res.status, "BLOCKED", res.summary);
+    assert.equal(res.stopReason, "riding", res.summary);
+    assert.match(res.summary, /boat#450498.*vehicle\.dismount/i, res.summary);
+    assert.deepEqual(res.segments, []);
+    assert.deepEqual(res.actions, []);
+  });
+});

@@ -9568,38 +9568,172 @@ export async function executeUseItem(
           `cannot place ${request.item} in air at (${cellKey(position)}); target a reachable water or solid block`
         );
       }
+      const isWaterTarget = name === "water";
+      const aboveCell = { x: position.x, y: position.y + 1, z: position.z };
+      const aboveRead = readBlock(bot, aboveCell);
+      if (aboveRead.status === "observed") {
+        const aboveName = blockNameOf(aboveRead.block);
+        if (aboveName !== null && FLUID_BLOCKS.has(aboveName)) {
+          reject(
+            "not_placeable",
+            `cannot place ${request.item} on submerged ${name} at (${cellKey(position)}): (${cellKey(aboveCell)}) is ${aboveName}; target surface water with air above`
+          );
+        }
+        if (isSolid(aboveRead.block)) {
+          reject(
+            "blocked_above",
+            `cannot place ${request.item} at (${cellKey(position)}): space directly above is blocked above by ${aboveName ?? "solid_block"} at (${cellKey(aboveCell)})`
+          );
+        }
+      }
+      if (eye !== null) {
+        const eyeCell = {
+          x: Math.floor(eye.x),
+          y: Math.floor(eye.y),
+          z: Math.floor(eye.z),
+        };
+        if (eyeCell.x !== position.x || eyeCell.y !== position.y || eyeCell.z !== position.z) {
+          const eyeRead = readBlock(bot, eyeCell);
+          const eyeName = eyeRead.status === "observed" ? blockNameOf(eyeRead.block) : null;
+          if (eyeName !== null && FLUID_BLOCKS.has(eyeName)) {
+            reject(
+              "target_occluded",
+              `cannot place ${request.item} at (${cellKey(position)}): player eye at (${cellKey(eyeCell)}) is submerged in ${eyeName}, which intercepts boat fluid raycasts; surface above water first`
+            );
+          }
+        }
+      }
+      // Vanilla Java 1.20.1 boat hull is 1.375w x 0.5625h (half-width 0.6875);
+      // on surface water the boat spawns at water top y + 8/9, so the hull
+      // spans both y (water level) and y + 1 and collides with adjacent shore blocks
+      // when aimed at cell center (0.5, 0.5). Search sub-cell aim offsets for a
+      // ray-clear, hull-clear placement point inside the target cell.
+      const WATER_SURFACE_HEIGHT = 8 / 9;
+      const BOAT_HULL_CLEARANCE = 0.6975;
+      const aimY = position.y + (isWaterTarget ? WATER_SURFACE_HEIGHT - 0.002 : 0.98);
+      const planeY = position.y + (isWaterTarget ? WATER_SURFACE_HEIGHT : 1);
+      const hullLayers = isWaterTarget ? [position.y, position.y + 1] : [position.y + 1];
+      const subCellOffsets: ReadonlyArray<readonly [number, number]> = [
+        [0.5, 0.5],
+        [0.78, 0.5],
+        [0.22, 0.5],
+        [0.5, 0.78],
+        [0.5, 0.22],
+        [0.78, 0.78],
+        [0.78, 0.22],
+        [0.22, 0.78],
+        [0.22, 0.22],
+        [0.88, 0.5],
+        [0.12, 0.5],
+        [0.5, 0.88],
+        [0.5, 0.12],
+        [0.88, 0.88],
+        [0.88, 0.12],
+        [0.12, 0.88],
+        [0.12, 0.12],
+      ];
+      const solidCache = new Map<string, string | null>();
+      const solidNameAt = (cell: MinecraftBlockPosition): string | null => {
+        const key = `${cell.x},${cell.y},${cell.z}`;
+        if (solidCache.has(key)) return solidCache.get(key) ?? null;
+        const found = solidBlockNameAt(bot, cell);
+        solidCache.set(key, found);
+        return found;
+      };
+      const fluidNameAt = (cell: MinecraftBlockPosition): string | null => {
+        const read = readBlock(bot, cell);
+        if (read.status !== "observed") return null;
+        const found = blockNameOf(read.block);
+        return found !== null && FLUID_BLOCKS.has(found) ? found : null;
+      };
+      const findHullBlocker = (hitX: number, hitZ: number): RayOccluder | null => {
+        const minX = hitX - BOAT_HULL_CLEARANCE;
+        const maxX = hitX + BOAT_HULL_CLEARANCE;
+        const minZ = hitZ - BOAT_HULL_CLEARANCE;
+        const maxZ = hitZ + BOAT_HULL_CLEARANCE;
+        for (const dy of hullLayers) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            for (let dz = -1; dz <= 1; dz += 1) {
+              if (dy === position.y && dx === 0 && dz === 0) continue;
+              const bx = position.x + dx;
+              const bz = position.z + dz;
+              if (maxX <= bx || minX >= bx + 1 || maxZ <= bz || minZ >= bz + 1) continue;
+              const blockerName = solidNameAt({ x: bx, y: dy, z: bz });
+              if (blockerName !== null) {
+                return { x: bx, y: dy, z: bz, name: blockerName };
+              }
+            }
+          }
+        }
+        return null;
+      };
       let aimPoint: MinecraftActionVec3 = {
         x: position.x + 0.5,
-        y: position.y + (name === "water" ? 0.85 : 0.95),
+        y: aimY,
         z: position.z + 0.5,
       };
-      if (eye !== null) {
-        const candidates: readonly MinecraftActionVec3[] = [
-          aimPoint,
-          blockCenter(position),
-        ];
-        const solidNameAt = (cell: MinecraftBlockPosition) => solidBlockNameAt(bot, cell);
-        let clearAim: MinecraftActionVec3 | null = null;
-        let firstOccluder: RayOccluder | null = null;
-        for (const candidate of candidates) {
+      let clearAim: MinecraftActionVec3 | null = null;
+      let firstOccluder: RayOccluder | null = null;
+      let firstFluidOccluder: RayOccluder | null = null;
+      let firstHullBlocker: RayOccluder | null = null;
+      for (const [ox, oz] of subCellOffsets) {
+        const candidate: MinecraftActionVec3 = {
+          x: position.x + ox,
+          y: aimY,
+          z: position.z + oz,
+        };
+        let hitX = candidate.x;
+        let hitZ = candidate.z;
+        if (eye !== null) {
           if (distance(eye, candidate) > INTERACT_REACH) continue;
+          if (isWaterTarget && eye.y > planeY && candidate.y < eye.y) {
+            const tPlane = (planeY - eye.y) / (candidate.y - eye.y);
+            hitX = eye.x + (candidate.x - eye.x) * tPlane;
+            hitZ = eye.z + (candidate.z - eye.z) * tPlane;
+            if (Math.floor(hitX) !== position.x || Math.floor(hitZ) !== position.z) continue;
+          }
           const occluder = findRayOccluder(solidNameAt, eye, candidate, position);
           if (occluder !== null) {
             firstOccluder ??= occluder;
             continue;
           }
-          clearAim = candidate;
-          break;
+          if (isWaterTarget) {
+            const fluidOccluder = findRayOccluder(fluidNameAt, eye, candidate, position);
+            if (fluidOccluder !== null) {
+              firstFluidOccluder ??= fluidOccluder;
+              continue;
+            }
+          }
         }
-        if (clearAim === null && firstOccluder !== null) {
+        const hullBlocker = findHullBlocker(hitX, hitZ);
+        if (hullBlocker !== null) {
+          firstHullBlocker ??= hullBlocker;
+          continue;
+        }
+        clearAim = candidate;
+        break;
+      }
+      if (clearAim === null) {
+        if (firstHullBlocker !== null) {
+          reject(
+            "space_obstructed",
+            `cannot place ${request.item} at (${cellKey(position)}): ~1.375w boat hull collides with ${firstHullBlocker.name} at (${firstHullBlocker.x},${firstHullBlocker.y},${firstHullBlocker.z}); target an open water cell with at least 2x2 clearance at water level y=${position.y}`
+          );
+        }
+        if (firstOccluder !== null) {
           reject(
             "target_occluded",
             `cannot place ${request.item} at (${cellKey(position)}): line of sight is occluded by ${firstOccluder.name} at (${firstOccluder.x},${firstOccluder.y},${firstOccluder.z}); move to an unobstructed angle`
           );
         }
-        if (clearAim !== null) {
-          aimPoint = clearAim;
+        if (firstFluidOccluder !== null) {
+          reject(
+            "target_occluded",
+            `cannot place ${request.item} at (${cellKey(position)}): fluid raycast is intercepted by ${firstFluidOccluder.name} at (${firstFluidOccluder.x},${firstFluidOccluder.y},${firstFluidOccluder.z}); aim at a closer water cell or higher angle`
+          );
         }
+      } else {
+        aimPoint = clearAim;
       }
       boatPlacement = { aimPoint, targetCell: position };
     } else {
@@ -10201,7 +10335,7 @@ export async function executeUseItem(
     interrupted === null &&
     sdkError === null
       ? boatPlacement !== null
-        ? `check that 2x2 space above (${cellKey(boatPlacement.targetCell)}) is clear of solid blocks and line of sight is unobstructed`
+        ? `check that 2x2 space above (${cellKey(boatPlacement.targetCell)}) is clear of solid blocks (including adjacent shore blocks at water level y=${boatPlacement.targetCell.y} for ~1.375w boat hull) and line of sight is unobstructed`
         : `${request.item} places a boat entity onto water or solid ground along your look ray — pass target: { kind: "block", position: { x, y, z } } pointing at a reachable water or solid block`
       : null;
   const blockActivationHint =

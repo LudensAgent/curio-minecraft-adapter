@@ -118,6 +118,7 @@ import {
   observationOf,
   onGroundOf,
   resolvePlainDurableToolSlots,
+  stringValue,
   usableInventoryCapacityFor,
 } from "./observe.ts";
 
@@ -774,7 +775,33 @@ export async function excavate(
     readonly position: MinecraftBlockPosition;
     readonly kind: "stair" | "walkway";
   } | null = null;
-  let sealedStairPassage: MinecraftBlockPosition | null = null;
+  let sealedStairPassage: {
+    readonly position: MinecraftBlockPosition;
+    readonly kind: "descending_stair" | "horizontal_passage";
+  } | null = null;
+  const isObservedAirCell = (fact: MinecraftBlockReadFact | undefined): boolean =>
+    fact?.status === "observed" && fact.block !== null && AIR_BLOCKS.has(stripBlockNamespace(fact.block));
+  const isExistingHorizontalPassageAhead = (
+    supportPos: MinecraftBlockPosition,
+    sx: number,
+    sz: number
+  ): boolean => {
+    if (sx === 0 && sz === 0) return false;
+    const [floorBelow, headAbove, nextFloor, nextFeet, nextHead] = deps.body.readBlocks([
+      { x: supportPos.x, y: supportPos.y - 1, z: supportPos.z },
+      { x: supportPos.x, y: supportPos.y + 1, z: supportPos.z },
+      { x: supportPos.x + sx, y: supportPos.y - 1, z: supportPos.z + sz },
+      { x: supportPos.x + sx, y: supportPos.y, z: supportPos.z + sz },
+      { x: supportPos.x + sx, y: supportPos.y + 1, z: supportPos.z + sz },
+    ]).facts;
+    return (
+      floorBelow !== undefined && floorBelow.status === "observed" && isSupportBlock(floorBelow) &&
+      isObservedAirCell(headAbove) &&
+      nextFloor !== undefined && nextFloor.status === "observed" && isSupportBlock(nextFloor) &&
+      isObservedAirCell(nextFeet) &&
+      isObservedAirCell(nextHead)
+    );
+  };
   const visitedExcavateCells = new Set<string>();
   let overTierWearCount = 0;
   let overTierBlocksCount = 0;
@@ -837,10 +864,15 @@ export async function excavate(
             `(${pos.x},${pos.y},${pos.z}) beneath an open level passage`;
     }
     if (sealedStairPassage !== null) {
+      const pos = sealedStairPassage.position;
       fullSummary =
-        `${fullSummary}; sealed_passage_notice: placed floor support at ` +
-        `(${sealedStairPassage.x},${sealedStairPassage.y},${sealedStairPassage.z}) ` +
-        `above an open descending staircase, reducing lower headroom to 1 block`;
+        sealedStairPassage.kind === "descending_stair"
+          ? `${fullSummary}; sealed_passage_notice: placed floor support at ` +
+            `(${pos.x},${pos.y},${pos.z}) ` +
+            `above an open descending staircase, reducing lower headroom to 1 block`
+          : `${fullSummary}; sealed_passage_notice: placed floor support at ` +
+            `(${pos.x},${pos.y},${pos.z}) ` +
+            `inside an existing open horizontal passage, sealing lower passage access`;
     }
     if (exposedList.length > 0 && !summary.includes("exposed=[")) {
       const refFeet = after === null ? null : feetOf(after);
@@ -917,6 +949,50 @@ export async function excavate(
         }
         if (bestNearby !== null) {
           fullSummary = `${fullSummary}; nearbyKnownCorridor=${bestNearby.dir}:(${bestNearby.point.x},${bestNearby.point.y},${bestNearby.point.z})`;
+        }
+      }
+      if (
+        request.mode === "stairs_up" &&
+        (status === "completed" || status === "partial" || status === "blocked") &&
+        after !== null
+      ) {
+        const endFeet = feetOf(after);
+        if (endFeet !== null) {
+          const fx = Math.floor(endFeet.x);
+          const fy = Math.floor(endFeet.y + 0.15);
+          const fz = Math.floor(endFeet.z);
+          const overheadFacts = deps.body.readBlocks(
+            Array.from({ length: 7 }, (_, i) => ({ x: fx, y: fy + 2 + i, z: fz }))
+          ).facts;
+          let ceilingIdx = -1;
+          for (let i = 0; i < 4; i += 1) {
+            const fact = overheadFacts[i];
+            if (fact !== undefined && fact.status === "observed" && isSupportBlock(fact)) {
+              ceilingIdx = i;
+              break;
+            }
+          }
+          if (ceilingIdx !== -1) {
+            const ceilingFact = overheadFacts[ceilingIdx]!;
+            let solidLayers = 0;
+            for (let i = ceilingIdx; i < overheadFacts.length && solidLayers < 4; i += 1) {
+              const layer = overheadFacts[i];
+              if (layer === undefined || layer.status !== "observed" || !isSupportBlock(layer)) break;
+              solidLayers += 1;
+            }
+            const thickness = solidLayers >= 4 ? "overhead_solid>=4" : `overhead_solid=${solidLayers}`;
+            fullSummary = `${fullSummary}; ${thickness} above (${fx},${fy},${fz}) (ceiling=${ceilingFact.block ?? "solid"}@y=${ceilingFact.position.y})`;
+          }
+          const statusText = stringValue(after, "self.status_summary");
+          const skyMatch = statusText === null ? null : /\bsky=(\d+)\b/.exec(statusText);
+          if (skyMatch !== null) {
+            const skyLevel = Number(skyMatch[1]);
+            if (skyLevel === 0) {
+              fullSummary = `${fullSummary}; sky=0 (enclosed/no sky access)`;
+            } else if (skyLevel === 15 && ceilingIdx === -1) {
+              fullSummary = `${fullSummary}; sky=15 (open sky overhead)`;
+            }
+          }
         }
       }
     }
@@ -2141,13 +2217,23 @@ export async function excavate(
           }
           if (!canPlaceFloor) {
             await flushSpatial();
+            const sx = unit.x > 0.1 ? 1 : unit.x < -0.1 ? -1 : 0;
+            const sz = unit.z > 0.1 ? 1 : unit.z < -0.1 ? -1 : 0;
+            const horizontalPassageAhead =
+              request.mode === "stairs_up" &&
+              AIR_BLOCKS.has(supFact.block ?? "") &&
+              request.floorBlock === undefined &&
+              replaceableFloor &&
+              isExistingHorizontalPassageAhead(support, sx, sz);
             const hint = suspendedWalkwayStep && isOpenCavernStep
               ? ` (existing elevated walkway/bridge surface at (${cell.x},${cell.y},${cell.z}) with open headroom at y=${cell.y + 1}..${cell.y + 2} over open space; tunnel mode does not dismantle suspended walkways)`
               : isOpenCavernStep
                 ? ` (tunnel exited into open space, where floorBlock patches up to ${MAX_TUNNEL_OPEN_CAVERN_BRIDGE_STEPS} consecutive open-air steps)`
-                : request.floorBlock === undefined && replaceableFloor
-                  ? ` (place a solid block at (${support.x},${support.y},${support.z}) with block.place or pass floorBlock: { item } to authorize placing floor support)`
-                  : "";
+                : horizontalPassageAhead
+                  ? ` (ahead is an existing open horizontal passage at y=${support.y}; placing floor support at (${support.x},${support.y},${support.z}) would seal that passage)`
+                  : request.floorBlock === undefined && replaceableFloor
+                    ? ` (place a solid block at (${support.x},${support.y},${support.z}) with block.place or pass floorBlock: { item } to authorize placing floor support)`
+                    : "";
             return finish(
               stopStatus,
               "support_missing",
@@ -2806,7 +2892,7 @@ export async function excavate(
           displacedTool.name !== activeFloorBlock.item
             ? { fromSlot: displacedTool.slot, toSlot: resolvedFloorSlot, stack: displacedTool }
             : undefined;
-        let wouldSealDescendingStair = false;
+        let wouldSealPassageKind: "descending_stair" | "horizontal_passage" | null = null;
         if (request.mode === "stairs_up" && sealedStairPassage === null) {
           const sx = unit.x > 0.1 ? 1 : unit.x < -0.1 ? -1 : 0;
           const sz = unit.z > 0.1 ? 1 : unit.z < -0.1 ? -1 : 0;
@@ -2818,14 +2904,17 @@ export async function excavate(
               { x: support.x + sx, y: support.y - 2, z: support.z + sz },
               { x: support.x + sx, y: support.y - 3, z: support.z + sz },
             ]).facts;
-            const isObsAir = (fact: MinecraftBlockReadFact | undefined): boolean =>
-              fact?.status === "observed" && fact.block !== null && AIR_BLOCKS.has(stripBlockNamespace(fact.block));
-            wouldSealDescendingStair =
-              isObsAir(below1) &&
+            const sealsDescending =
+              isObservedAirCell(below1) &&
               below2 !== undefined && below2.status === "observed" && isSupportBlock(below2) &&
-              isObsAir(next1) &&
-              isObsAir(next2) &&
+              isObservedAirCell(next1) &&
+              isObservedAirCell(next2) &&
               nextFloor !== undefined && nextFloor.status === "observed" && isSupportBlock(nextFloor);
+            if (sealsDescending) {
+              wouldSealPassageKind = "descending_stair";
+            } else if (isExistingHorizontalPassageAhead(support, sx, sz)) {
+              wouldSealPassageKind = "horizontal_passage";
+            }
           }
         }
         const floorRequest = {
@@ -2904,8 +2993,11 @@ export async function excavate(
           );
         }
         floorBlocksPlaced += 1;
-        if (wouldSealDescendingStair && sealedStairPassage === null) {
-          sealedStairPassage = Object.freeze({ ...support });
+        if (wouldSealPassageKind !== null && sealedStairPassage === null) {
+          sealedStairPassage = Object.freeze({
+            position: Object.freeze({ ...support }),
+            kind: wouldSealPassageKind,
+          });
         }
         let afterFloorSnap: MinecraftObservationSnapshot | undefined;
         if (

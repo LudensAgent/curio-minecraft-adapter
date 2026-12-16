@@ -2224,3 +2224,21 @@ test("approach widens entity snapshot capture up to 64m so observed distant mobs
     });
   }
 });
+
+test("swim blocks immediately with riding when the body is mounted in a vehicle", async () => {
+  const body = createCapabilityBody({
+    position: { x: 120.5, y: 62.56, z: -70.5 },
+    inWater: true,
+    onGround: false,
+    vehicle: { entityId: 450498, name: "boat", type: "object", position: { x: 120.5, y: 62.56, z: -70.5 } },
+    blockAt: (_x, y) => (y <= 62 ? "water" : "air"),
+  });
+  const result = await capabilities(body).swim({
+    mode: "water_point",
+    target: { x: 130, y: 62, z: -70 },
+  });
+  assert.equal(result.status, "blocked", result.summary);
+  assert.equal(result.stopReason, "riding", result.summary);
+  assert.match(result.summary, /boat#450498.*vehicle\.dismount/i, result.summary);
+  assert.deepEqual(result.actions, []);
+});

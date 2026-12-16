@@ -599,6 +599,40 @@ function selfVec3(
   );
 }
 
+export interface MountedVehicleState {
+  readonly record: Record<string, unknown>;
+  readonly id: number;
+  readonly name: string | null;
+  readonly type: string | null;
+  readonly position: MinecraftVec3 | null;
+  readonly velocity: MinecraftVec3 | null;
+}
+
+/**
+ * Reads the active mounted vehicle when present and valid.
+ * While mounted on Java 1.20.1, the server broadcasts position updates for the
+ * vehicle entity while Mineflayer leaves `bot.entity.position` frozen at the
+ * pre-mount pose, so mounted pose readers prefer this position.
+ */
+export function readMountedVehicle(bot: {
+  readonly vehicle?: unknown;
+  readonly entity?: unknown;
+}): MountedVehicleState | null {
+  const raw = bot.vehicle === undefined ? recordOf(bot.entity)?.vehicle : bot.vehicle;
+  const record = recordOf(raw);
+  if (record === null || record.isValid === false) return null;
+  const id = finiteNumberOrNull(record.id);
+  if (id === null || !Number.isInteger(id)) return null;
+  return {
+    record,
+    id,
+    name: nonEmptyStringOrNull(record.name),
+    type: nonEmptyStringOrNull(record.type),
+    position: vec3OrNull(record.position),
+    velocity: vec3OrNull(record.velocity),
+  };
+}
+
 /**
  * B10 vehicle fact. `null` is a confirmed "not riding"; `undefined` means the
  * transport does not expose the vehicle view and must stay unknown. The
@@ -2111,7 +2145,8 @@ function selfStatusSummaryObservation(
   observedNotables?: ObservedNotableBlock[],
   blockCache?: SnapshotBlockCache,
   dimension = "unknown",
-  observedBiomeName?: string | null
+  observedBiomeName?: string | null,
+  ridingLabel: string | null = null
 ): MinecraftObservation {
   const base = {
     key: "self.status_summary",
@@ -2435,8 +2470,17 @@ function selfStatusSummaryObservation(
     observedBiomeName !== undefined
       ? observedBiomeName
       : (readObservedBiome(bot, feetBlock, position)?.name ?? null);
-  const inWaterObserved = inWater === true || feetBlockName === "water";
-  const inLavaObserved = inLava === true || feetBlockName === "lava";
+  const canReadFeetBlock = position !== null && typeof bot.blockAt === "function";
+  // Mineflayer leaves entity.isInWater / entity.isInLava / entity.onGround frozen
+  // at the pre-mount state while riding, so rely on the live block at the vehicle pose.
+  const inWaterObserved =
+    ridingLabel !== null && canReadFeetBlock
+      ? feetBlockName === "water"
+      : inWater === true || feetBlockName === "water";
+  const inLavaObserved =
+    ridingLabel !== null && canReadFeetBlock
+      ? feetBlockName === "lava"
+      : inLava === true || feetBlockName === "lava";
   if (position !== null) {
     const x = Math.floor(position.x);
     const y = Math.floor(position.y + 0.15);
@@ -2454,7 +2498,12 @@ function selfStatusSummaryObservation(
       feetBlockName,
       blockCache
     );
-    if (feetLightSummary !== null) parts.push(feetLightSummary);
+    if (feetLightSummary !== null) {
+      parts.push(feetLightSummary);
+      if (dimension === "overworld" && feetLightSummary.includes("sky=0")) {
+        parts.push("no_sky_access");
+      }
+    }
     // Strict overlap matches placeCell: touching a block face occupies no volume.
     const footprint = (center: number, cell: number) => {
       if (center - 0.3 < cell) return [cell - 1, cell];
@@ -2472,6 +2521,9 @@ function selfStatusSummaryObservation(
   if (selfYawVal !== null) {
     parts.push(`facing=${formatYawFacing(selfYawVal)}`);
   }
+  if (ridingLabel !== null) {
+    parts.push(`riding=${ridingLabel}`);
+  }
   if (inLavaObserved) {
     parts.push("in_lava");
   }
@@ -2480,10 +2532,12 @@ function selfStatusSummaryObservation(
   } else if (oxygen !== null) {
     parts.push(`oxygen=${oxygen}/20`);
   }
-  if (onGround === true) {
-    parts.push("on_ground");
-  } else if (onGround === false) {
-    parts.push(inWaterObserved || inLavaObserved ? "not_grounded" : "airborne");
+  if (ridingLabel === null) {
+    if (onGround === true) {
+      parts.push("on_ground");
+    } else if (onGround === false) {
+      parts.push(inWaterObserved || inLavaObserved ? "not_grounded" : "airborne");
+    }
   }
   if (feetBlockName !== null && feetBlockName !== "air" && feetBlockName !== "cave_air" && feetBlockName !== "void_air") {
     parts.push(`feet_block=${feetBlockLabel ?? feetBlockName}`);
@@ -2652,7 +2706,27 @@ function selfStatusSummaryObservation(
         parts.push(`head(y=${by + 1})=[${headAround.join(", ")}]`);
       }
       if (upName !== null) {
-        parts.push(`up(${bx},${by + 2},${bz}):${upName}`);
+        let upAnnotation = "";
+        if (isAirLike(upName)) {
+          // Bounded overhead probe (y+3..y+6) so an enclosed tunnel/stair ceiling
+          // above 1 block of headroom is not mistaken for open sky.
+          for (let ceilingY = by + 3; ceilingY <= by + 6; ceilingY += 1) {
+            const ceilingName = readName(bx, ceilingY, bz);
+            if (ceilingName === null || isAirLike(ceilingName)) continue;
+            let solidThickness = 0;
+            for (let dy = 0; dy < 4; dy += 1) {
+              const layerName = dy === 0 ? ceilingName : readName(bx, ceilingY + dy, bz);
+              if (!isSolidLike(layerName)) break;
+              solidThickness += 1;
+            }
+            upAnnotation =
+              solidThickness >= 4
+                ? `(ceiling=${ceilingName}@y=${ceilingY}, overhead_solid>=4)`
+                : `(ceiling=${ceilingName}@y=${ceilingY})`;
+            break;
+          }
+        }
+        parts.push(`up(${bx},${by + 2},${bz}):${upName}${upAnnotation}`);
       }
       const downName = readName(bx, by - 1, bz);
       if (downName !== null) {
@@ -4520,7 +4594,17 @@ export function captureMinecraftSnapshot(
   const { leashHolders } = input;
   const posePendingSync = input.posePendingDimensionSync === true;
   const poseSyncDiagnostic = "waiting for post-dimension-change position sync";
-  const position = posePendingSync || entity === null ? null : vec3OrNull(entity.position);
+  const mountedVehicle = posePendingSync ? null : readMountedVehicle(bot);
+  const mountedVehiclePosition = mountedVehicle?.position ?? null;
+  const mountedVehicleVelocity = mountedVehicle?.velocity ?? null;
+  const ridingLabel =
+    mountedVehicle === null
+      ? null
+      : `${mountedVehicle.name ?? mountedVehicle.type ?? "vehicle"}#${mountedVehicle.id}`;
+  const position =
+    posePendingSync || entity === null
+      ? null
+      : mountedVehiclePosition ?? vec3OrNull(entity.position);
   const eyeHeight = posePendingSync || entity === null ? null : finiteNumberOrNull(entity.eyeHeight);
   observations.push(
     posePendingSync
@@ -4536,7 +4620,13 @@ export function captureMinecraftSnapshot(
           },
           observedAt
         )
-      : selfVec3("self.position", "self.position", entity?.position, "bot.entity.position", observedAt)
+      : selfVec3(
+          "self.position",
+          "self.position",
+          mountedVehiclePosition ?? entity?.position,
+          mountedVehiclePosition !== null ? "bot.vehicle.position" : "bot.entity.position",
+          observedAt
+        )
   );
   if (position !== null && eyeHeight !== null) {
     const eye = Object.freeze({ x: position.x, y: position.y + eyeHeight, z: position.z });
@@ -4583,7 +4673,13 @@ export function captureMinecraftSnapshot(
           },
           observedAt
         )
-      : selfVec3("self.velocity", "self.velocity", entity?.velocity, "bot.entity.velocity", observedAt)
+      : selfVec3(
+          "self.velocity",
+          "self.velocity",
+          mountedVehicleVelocity ?? entity?.velocity,
+          mountedVehicleVelocity !== null ? "bot.vehicle.velocity" : "bot.entity.velocity",
+          observedAt
+        )
   );
   observations.push(
     posePendingSync
@@ -4745,7 +4841,8 @@ export function captureMinecraftSnapshot(
       observedNotables,
       snapshotBlockCache,
       dimension,
-      observedBiome?.name ?? null
+      observedBiome?.name ?? null,
+      ridingLabel
     )
   );
   if (observedBiome !== null) {

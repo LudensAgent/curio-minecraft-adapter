@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { selfEyePosition, selfPosition } from "../src/actions/targets.ts";
 import {
   block,
   createActionAdapter,
@@ -2170,5 +2171,222 @@ test("useItem allows FARMLAND_CROP_ITEMS on composter and confirms probabilistic
         assert.deepEqual(result.resourceChanges, [{ item: row.item, before: 5, after: 4, delta: -1 }]);
       }
     });
+  }
+});
+
+test("boat placement shifts aim inside shore-adjacent water cells and rejects impossible placements before SDK", async (t) => {
+  const WATER_TOP_OFFSET = 8 / 9;
+  const BOAT_HALF_WIDTH = 0.6875;
+
+  const shiftCases = [
+    {
+      label: "1-wall west shore shifts aim east so boat hull clears (0,62,0)",
+      playerPos: { x: 0.5, y: 63, z: 0.5 },
+      target: { x: 1, y: 62, z: 0 },
+      solids: [{ x: 0, y: 62, z: 0 }],
+    },
+    {
+      label: "2-wall SW corner (live curio-test-1214 geometry) shifts aim NE clear of both walls",
+      playerPos: { x: 68.5, y: 63, z: -13.5 },
+      target: { x: 69, y: 62, z: -14 },
+      solids: [
+        { x: 68, y: 62, z: -14 },
+        { x: 69, y: 62, z: -13 },
+        { x: 68, y: 62, z: -13 },
+      ],
+    },
+    {
+      label: "diagonal-only SW corner shifts aim NE away from corner block",
+      playerPos: { x: 0.5, y: 63, z: 1.5 },
+      target: { x: 1, y: 62, z: 0 },
+      solids: [{ x: 0, y: 62, z: 1 }],
+    },
+    {
+      label: "open water keeps centered aim",
+      playerPos: { x: 0.5, y: 63, z: 0.5 },
+      target: { x: 2, y: 62, z: 0 },
+      solids: [],
+    },
+  ] as const;
+
+  for (const tc of shiftCases) {
+    await t.test(tc.label, async (t) => {
+      const solidKeys = new Set(tc.solids.map((s) => `${s.x},${s.y},${s.z}`));
+      const blocks = [
+        block("water", tc.target, { boundingBox: "empty" }),
+        ...tc.solids.map((s) => block("dirt", s)),
+      ];
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dz = -1; dz <= 1; dz += 1) {
+          if (dx === 0 && dz === 0) continue;
+          const pos = { x: tc.target.x + dx, y: tc.target.y, z: tc.target.z + dz };
+          if (!solidKeys.has(`${pos.x},${pos.y},${pos.z}`)) {
+            blocks.push(block("water", pos, { boundingBox: "empty" }));
+          }
+          blocks.push(block("air", { x: pos.x, y: pos.y + 1, z: pos.z }, { boundingBox: "empty" }));
+        }
+      }
+      blocks.push(block("air", { x: tc.target.x, y: tc.target.y + 1, z: tc.target.z }, { boundingBox: "empty" }));
+
+      const transport = createActionTransport({
+        position: tc.playerPos,
+        blocks,
+        items: [{ name: "oak_boat", count: 1, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+      bot.useItemConsumes = true;
+      const origActivateItem = bot.activateItem.bind(bot);
+      bot.activateItem = () => {
+        origActivateItem();
+        bot.entities[701] = {
+          id: 701,
+          name: "boat",
+          type: "object",
+          position: { x: tc.target.x + 0.75, y: tc.target.y + 0.89, z: tc.target.z + 0.5 },
+          isValid: true,
+        };
+      };
+
+      const result = await adapter.actions.useItem({
+        item: "oak_boat",
+        target: { kind: "block", position: tc.target },
+      });
+      assert.equal(result.status, "completed", `${tc.label}: ${result.summary}`);
+      const lookCall = bot.calls.find((c) => c.method === "look");
+      assert.ok(lookCall !== undefined, `${tc.label}: expected look call`);
+      const [yaw, pitch] = lookCall.args as [number, number];
+      const eye = { x: tc.playerPos.x, y: tc.playerPos.y + 1.62, z: tc.playerPos.z };
+      const dirX = -Math.sin(yaw) * Math.cos(pitch);
+      const dirY = Math.sin(pitch);
+      const dirZ = -Math.cos(yaw) * Math.cos(pitch);
+      assert.ok(dirY < 0, `${tc.label}: expected downward aim toward water surface`);
+      const tPlane = (tc.target.y + WATER_TOP_OFFSET - eye.y) / dirY;
+      const hitX = eye.x + dirX * tPlane;
+      const hitZ = eye.z + dirZ * tPlane;
+      assert.equal(Math.floor(hitX), tc.target.x, `${tc.label}: hitX=${hitX} outside target cell`);
+      assert.equal(Math.floor(hitZ), tc.target.z, `${tc.label}: hitZ=${hitZ} outside target cell`);
+      for (const s of tc.solids) {
+        const overlapsX = hitX + BOAT_HALF_WIDTH > s.x && hitX - BOAT_HALF_WIDTH < s.x + 1;
+        const overlapsZ = hitZ + BOAT_HALF_WIDTH > s.z && hitZ - BOAT_HALF_WIDTH < s.z + 1;
+        assert.equal(
+          overlapsX && overlapsZ,
+          false,
+          `${tc.label}: boat hull at (${hitX.toFixed(3)},${hitZ.toFixed(3)}) collides with solid (${s.x},${s.y},${s.z})`
+        );
+      }
+      if (tc.solids.length === 0) {
+        assert.ok(Math.abs(hitX - (tc.target.x + 0.5)) < 0.05, `${tc.label}: open water should stay centered`);
+        assert.ok(Math.abs(hitZ - (tc.target.z + 0.5)) < 0.05, `${tc.label}: open water should stay centered`);
+      }
+    });
+  }
+
+  const rejectCases = [
+    {
+      label: "submerged water cell (water above) rejects with not_placeable before SDK",
+      playerPos: { x: 0.5, y: 63, z: 0.5 },
+      target: { x: 2, y: 61, z: 0 },
+      blocks: [
+        block("water", { x: 2, y: 61, z: 0 }, { boundingBox: "empty" }),
+        block("water", { x: 2, y: 62, z: 0 }, { boundingBox: "empty" }),
+      ],
+      expectStopReason: "not_placeable",
+      expectSummary: /submerged|water above|surface water/i,
+    },
+    {
+      label: "solid block directly above water rejects with blocked_above before SDK",
+      playerPos: { x: 0.5, y: 63, z: 0.5 },
+      target: { x: 2, y: 62, z: 0 },
+      blocks: [
+        block("water", { x: 2, y: 62, z: 0 }, { boundingBox: "empty" }),
+        block("stone", { x: 2, y: 63, z: 0 }),
+      ],
+      expectStopReason: "blocked_above",
+      expectSummary: /blocked above by stone/i,
+    },
+    {
+      label: "player eye submerged in water rejects with target_occluded before SDK",
+      playerPos: { x: 0.5, y: 60.5, z: 0.5 },
+      target: { x: 2, y: 62, z: 0 },
+      blocks: [
+        block("water", { x: 0, y: 62, z: 0 }, { boundingBox: "empty" }),
+        block("water", { x: 2, y: 62, z: 0 }, { boundingBox: "empty" }),
+      ],
+      expectStopReason: "target_occluded",
+      expectSummary: /eye.*water|submerged/i,
+    },
+    {
+      label: "1-wide canal (solids on both W and E) rejects with space_obstructed before SDK",
+      playerPos: { x: 1.5, y: 63, z: 1.5 },
+      target: { x: 1, y: 62, z: 0 },
+      blocks: [
+        block("water", { x: 1, y: 62, z: 0 }, { boundingBox: "empty" }),
+        block("dirt", { x: 0, y: 62, z: 0 }),
+        block("dirt", { x: 2, y: 62, z: 0 }),
+      ],
+      expectStopReason: "space_obstructed",
+      expectSummary: /1\.375.*dirt.*\(0,62,0\)|dirt.*\(2,62,0\)/i,
+    },
+  ] as const;
+
+  for (const tc of rejectCases) {
+    await t.test(tc.label, async (t) => {
+      const transport = createActionTransport({
+        position: tc.playerPos,
+        blocks: tc.blocks,
+        items: [{ name: "oak_boat", count: 1, slot: 36 }],
+      });
+      const adapter = createActionAdapter(transport);
+      const bot = await startActionAdapter(adapter, transport);
+      t.after(() => adapter.shutdown());
+
+      const result = await adapter.actions.useItem({
+        item: "oak_boat",
+        target: { kind: "block", position: tc.target },
+      });
+      assert.equal(result.status, "rejected", `${tc.label}: ${result.summary}`);
+      assert.equal(result.stopReason, tc.expectStopReason, `${tc.label}: ${result.summary}`);
+      assert.match(result.summary, tc.expectSummary, `${tc.label}: ${result.summary}`);
+      assert.equal(methods(bot).includes("activateItem"), false, `${tc.label}: SDK must not be invoked`);
+    });
+  }
+});
+
+test("selfPosition and selfEyePosition prefer active mounted vehicle position over frozen player entity position", () => {
+  const cases = [
+    {
+      label: "mounted valid boat overrides frozen player entity position",
+      bot: {
+        entity: { position: { x: 69.43, y: 62.9, z: -13.97 }, eyeHeight: 1.62 },
+        vehicle: { id: 450498, name: "boat", isValid: true, position: { x: 120.5, y: 62.56, z: -70.5 } },
+      },
+      expectedPos: { x: 120.5, y: 62.56, z: -70.5 },
+      expectedEye: { x: 120.5, y: 62.56 + 1.62, z: -70.5 },
+    },
+    {
+      label: "unmounted falls back to bot.entity.position",
+      bot: {
+        entity: { position: { x: 69.43, y: 62.9, z: -13.97 }, eyeHeight: 1.62 },
+        vehicle: null,
+      },
+      expectedPos: { x: 69.43, y: 62.9, z: -13.97 },
+      expectedEye: { x: 69.43, y: 62.9 + 1.62, z: -13.97 },
+    },
+    {
+      label: "invalidated vehicle falls back to bot.entity.position",
+      bot: {
+        entity: { position: { x: 69.43, y: 62.9, z: -13.97 }, eyeHeight: 1.62 },
+        vehicle: { id: 450498, name: "boat", isValid: false, position: { x: 120.5, y: 62.56, z: -70.5 } },
+      },
+      expectedPos: { x: 69.43, y: 62.9, z: -13.97 },
+      expectedEye: { x: 69.43, y: 62.9 + 1.62, z: -13.97 },
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    assert.deepEqual(selfPosition(tc.bot), tc.expectedPos, tc.label);
+    assert.deepEqual(selfEyePosition(tc.bot), tc.expectedEye, tc.label);
   }
 });

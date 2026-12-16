@@ -10,6 +10,10 @@ import {
   captureMinecraftSnapshot,
   readOverworldFeetLightSummary,
 } from "../src/perception/snapshot.ts";
+import {
+  readMinecraftVisibilityPose,
+  readMinecraftVisibilitySeam,
+} from "../src/perception/visibility-seam.ts";
 
 const NOW = 1_700_000_000_000;
 const SERVER = "127.0.0.1:25565";
@@ -4802,4 +4806,201 @@ test("dimension transition suppresses stale previous-dimension pose until forced
   assert.deepEqual(settledMap.get("self.biome")?.value, { type: "string", value: "crimson_forest" });
 
   bot.emit("end", "done");
+});
+
+test("self.status_summary reports overhead ceiling thickness above air up-cell and overworld no_sky_access", () => {
+  const cases = [
+    {
+      label: "enclosed overworld shaft with air at y+2 and 4+ solid layers above reports ceiling and no_sky_access",
+      dimension: "overworld",
+      skyLight: 0,
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && z === 0) {
+          if (y === 64 || y === 65 || y === 66) return { name: "air", light: 0, skyLight: 0 };
+          if (y >= 67 && y <= 72) return { name: "stone" };
+          return { name: "stone" };
+        }
+        return { name: "stone" };
+      },
+      expectIncludes: [
+        "light=0/15 (block=0, sky=0)",
+        "no_sky_access",
+        "up(0,66,0):air(ceiling=stone@y=67, overhead_solid>=4)",
+      ],
+      expectExcludes: [],
+    },
+    {
+      label: "thin 1-block ceiling above air up-cell reports ceiling without overhead_solid>=4",
+      dimension: "overworld",
+      skyLight: 0,
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && z === 0) {
+          if (y === 64 || y === 65 || y === 66 || y === 67) return { name: "air", light: 0, skyLight: 0 };
+          if (y === 68) return { name: "cobblestone" };
+          if (y >= 69) return { name: "air" };
+          return { name: "stone" };
+        }
+        return { name: "stone" };
+      },
+      expectIncludes: ["no_sky_access", "up(0,66,0):air(ceiling=cobblestone@y=68)"],
+      expectExcludes: ["overhead_solid>=4"],
+    },
+    {
+      label: "open sky above air up-cell keeps plain up(x,y+2,z):air and omits no_sky_access",
+      dimension: "overworld",
+      skyLight: 15,
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && z === 0) {
+          if (y >= 64) return { name: "air", light: 0, skyLight: 15 };
+          return { name: "stone" };
+        }
+        return { name: "stone" };
+      },
+      expectIncludes: ["up(0,66,0):air"],
+      expectExcludes: ["no_sky_access", "ceiling="],
+    },
+    {
+      label: "negative: the_nether omits no_sky_access even when enclosed",
+      dimension: "the_nether",
+      skyLight: 0,
+      blockAt: (x: number, y: number, z: number) => {
+        if (x === 0 && z === 0 && (y === 64 || y === 65 || y === 66)) return { name: "air", light: 0, skyLight: 0 };
+        return { name: "netherrack" };
+      },
+      expectIncludes: ["up(0,66,0):air(ceiling=netherrack@y=67, overhead_solid>=4)"],
+      expectExcludes: ["no_sky_access"],
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    const snap = captureMinecraftSnapshot({
+      bot: {
+        health: 20,
+        food: 20,
+        isAlive: true,
+        time: { timeOfDay: 6000 },
+        entity: {
+          id: 1,
+          position: { x: 0.5, y: 64, z: 0.5 },
+          velocity: { x: 0, y: 0, z: 0 },
+          yaw: 0,
+          pitch: 0,
+          eyeHeight: 1.62,
+          onGround: true,
+        },
+        blockAt: (pos: { x: number; y: number; z: number }) =>
+          tc.blockAt(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)),
+      },
+      capturedAt: NOW,
+      captureId: `ceiling-${tc.label}`,
+      snapshotSeq: 1,
+      sourceId: "minecraft-mineflayer",
+      sourceEpoch: 1,
+      environmentRevision: REVISION,
+      worldIdentity: SERVER,
+      onlineState: "online",
+      dimension: tc.dimension,
+      observedGameVersion: "1.20.1",
+      configuredGameVersion: "1.20.1",
+      selfEntityId: 1,
+    });
+    const statusObs = byKey(snap).get("self.status_summary")?.value;
+    assert.equal(statusObs?.type, "string", tc.label);
+    for (const expected of tc.expectIncludes) {
+      assert.ok(statusObs.value.includes(expected), `${tc.label}: missing "${expected}" in "${statusObs.value}"`);
+    }
+    for (const forbidden of tc.expectExcludes) {
+      assert.equal(statusObs.value.includes(forbidden), false, `${tc.label}: unexpected "${forbidden}" in "${statusObs.value}"`);
+    }
+  }
+});
+
+test("mounted vehicle updates live self.position, eye_position, status_summary riding state, visibility pose, and pose wakeup", async (t) => {
+  const transport = createTransport();
+  const adapter = createAdapter(transport, { now: () => NOW });
+  await start(adapter, transport);
+  const bot = transport.bots[0]!;
+  t.after(async () => {
+    const closing = adapter.shutdown();
+    bot.emit("end", "done");
+    await closing;
+  });
+
+  const boat = {
+    id: 450498,
+    name: "boat",
+    type: "object",
+    isValid: true,
+    position: { x: 120.5, y: 62.56, z: -70.5 },
+    velocity: { x: 0.25, y: 0, z: -0.15 },
+  };
+  Object.assign(bot, {
+    health: 20,
+    food: 20,
+    isAlive: true,
+    game: { dimension: "overworld", minY: -64, height: 384 },
+    entity: {
+      id: 1,
+      // Frozen pre-mount shore pose surrounded by dirt, with stale onGround=false / isInWater=true.
+      position: { x: 69.43, y: 62.9, z: -13.97 },
+      velocity: { x: 0, y: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      eyeHeight: 1.62,
+      onGround: false,
+      isInWater: true,
+    },
+    vehicle: boat,
+    entities: {
+      1: { id: 1, name: "curio", type: "player", position: { x: 69.43, y: 62.9, z: -13.97 }, height: 1.8 },
+      450498: boat,
+    },
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      const x = Math.floor(pos.x);
+      const y = Math.floor(pos.y);
+      const z = Math.floor(pos.z);
+      // Old shore around (69, 62, -14) is dirt walls; live ocean around (120, 62, -71) is open water.
+      if (Math.abs(x - 69) <= 2 && Math.abs(z - -14) <= 2 && y <= 63) {
+        return { name: "dirt", biome: { name: "plains" } };
+      }
+      if (y <= 62) return { name: "water", biome: { name: "river" } };
+      return { name: "air", biome: { name: "river" } };
+    },
+  });
+
+  const snap = adapter.captureSnapshot();
+  const map = byKey(snap);
+  assert.deepEqual(map.get("self.position")?.value, {
+    type: "json",
+    schemaId: "minecraft.vec3.v1",
+    value: { x: 120.5, y: 62.56, z: -70.5 },
+  });
+  assert.equal(map.get("self.position")?.method, "bot.vehicle.position");
+  assert.deepEqual(map.get("self.eye_position")?.value, {
+    type: "json",
+    schemaId: "minecraft.vec3.v1",
+    value: { x: 120.5, y: 62.56 + 1.62, z: -70.5 },
+  });
+  const statusVal = map.get("self.status_summary")?.value;
+  assert.equal(statusVal?.type, "string");
+  assert.ok(statusVal.value.includes("cell=(120,62,-71)"), statusVal.value);
+  assert.ok(statusVal.value.includes("riding=boat#450498"), statusVal.value);
+  assert.equal(statusVal.value.includes("dirt"), false, `stale shore dirt leaked into mounted summary: ${statusVal.value}`);
+  assert.equal(statusVal.value.includes("airborne"), false, statusVal.value);
+  assert.equal(statusVal.value.includes("not_grounded"), false, statusVal.value);
+
+  const visPose = readMinecraftVisibilityPose(bot);
+  assert.deepEqual(visPose?.eye, { x: 120.5, y: 62.56 + 1.62, z: -70.5 });
+
+  // Vehicle movement broadcasts wake visibility pose subscribers even without bot "move" events.
+  const seam = readMinecraftVisibilitySeam(adapter);
+  assert.ok(seam !== undefined);
+  let poseWakeups = 0;
+  const unsub = seam.subscribePose(() => {
+    poseWakeups += 1;
+  });
+  boat.position = { x: 125.5, y: 62.56, z: -75.5 };
+  bot.emit("entityMoved", boat);
+  unsub();
+  assert.equal(poseWakeups, 1, "entityMoved for bot.vehicle must wake visibility pose subscribers");
 });

@@ -35,6 +35,7 @@ import {
   createBlockEnclosureCheck,
   formatInventorySummaryList,
   readCarriedInventoryCounts,
+  readMountedVehicle,
   readOverworldFeetLightSummary,
   readOwnOxygenLevel,
   type CaptureMinecraftSnapshotInput,
@@ -819,6 +820,8 @@ function finiteOrNull(value: unknown): number | null {
 }
 
 function entityPositionOf(bot: MinecraftSnapshotBotView): MinecraftVec3 | null {
+  const mountedPosition = readMountedVehicle(bot)?.position ?? null;
+  if (mountedPosition !== null) return mountedPosition;
   const position = recordOrNull(recordOrNull(bot.entity)?.position);
   if (
     position === null ||
@@ -2220,6 +2223,26 @@ export function createMinecraftAdapter(
         },
         entityMoved: (entity?: unknown) => {
           if (!isActive(connection) || state !== "ready") return;
+          if (entity !== undefined && entity === bot.vehicle) {
+            const ts = now();
+            if (ts - lastApproachMoveScanAt >= ENTITY_APPROACH_MOVE_SCAN_MS) {
+              lastApproachMoveScanAt = ts;
+              const entities = recordOrNull(bot.entities);
+              if (entities !== null) {
+                for (const candidate of Object.values(entities)) {
+                  maybeRecordEntityApproached(bot, candidate);
+                }
+              }
+            }
+            for (const listener of visibilityPoseListeners) {
+              try {
+                listener();
+              } catch {
+                // A sampler wakeup must not break the SDK event path.
+              }
+            }
+            return;
+          }
           maybeRecordEntityApproached(bot, entity);
         },
         entityUpdate: (entity?: unknown) => {
