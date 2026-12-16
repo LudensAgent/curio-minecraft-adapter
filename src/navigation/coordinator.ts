@@ -958,11 +958,19 @@ function formatStopDetail(
   const hasTargetOrBlockedDetail =
     rawLastStopDetail !== null &&
     /(?:^|;\s*)(?:TARGET_|BLOCKED:)/.test(rawLastStopDetail);
-  const edgeExhaustionNote =
-    isTravelMaxSearchEdges && intent.editAuthorization?.dig === true
-      ? ". With dig: true, edits can open more 3D route branches through rock. " +
-        "Options include following observed corridors without dig authorization or using intermediate waypoints ~8-12 blocks apart."
-      : "";
+  const verticalOffsetNote = (() => {
+    if (!isTravelMaxSearchEdges) return "";
+    const feet = state.lastMeasure?.feet;
+    if (feet === undefined || feet === null) return "";
+    const dy = Math.round(intent.target.position.y - feet.y);
+    if (Math.abs(dy) < 6) return "";
+    const signedDy = dy > 0 ? `+${dy}` : `${dy}`;
+    const metricNote =
+      intent.arrival.kind === "near" && intent.arrival.metric === "horizontal"
+        ? "; horizontal arrival does not search unobserved terrain above/below the barrier"
+        : "";
+    return `; target is ${signedDy}y from current feet (y=${Math.floor(feet.y)} -> target.y=${Math.floor(intent.target.position.y)}${metricNote})`;
+  })();
   const waypointNote =
     isTravelMaxSearchEdges && !hasTargetOrBlockedDetail
       ? `no route found within ${state.limits.maxSearchEdges} search edges (target may be behind a barrier, cliff, or unobserved gap; try a closer intermediate waypoint)`
@@ -1001,8 +1009,8 @@ function formatStopDetail(
     state.lastEditDiagnostic !== null &&
     isHighSignalEditDiagnostic(state.lastEditDiagnostic);
   return frontLoadEdit
-    ? `; detail=${editNote}; ${detail}${latticeTip}${edgeExhaustionNote}`
-    : `; detail=${detail}${latticeTip}${edgeExhaustionNote}${editNote === null ? "" : `; ${editNote}`}`;
+    ? `; detail=${editNote}; ${detail}${latticeTip}${verticalOffsetNote}`
+    : `; detail=${detail}${latticeTip}${verticalOffsetNote}${editNote === null ? "" : `; ${editNote}`}`;
 }
 
 class NavigationStop extends Error {

@@ -1304,8 +1304,8 @@ test("pickup delegates 3D proximity arrival with step, drop, and jump modes", as
   });
   assert.deepEqual(capturedRequest?.["budget"], {
     maxWallTimeMs: 12_000,
-    maxSearchNodes: 1_200,
-    maxSearchEdges: 6_400,
+    maxSearchNodes: 4_000,
+    maxSearchEdges: 24_000,
   });
   assert.deepEqual(capturedRequest?.["allowedModes"], [
     "walk",

@@ -736,6 +736,10 @@ test("pickup refuses an unobserved drop or one without item identity", async () 
   });
   assert.equal(missing.status, "blocked");
   assert.equal(missing.stopReason, "drop_not_observed");
+  assert.match(missing.summary, /not currently visible within 32m/);
+  assert.match(missing.summary, /occluded behind terrain\/foliage/);
+  assert.match(missing.summary, /compare your inventory count/);
+  assert.doesNotMatch(missing.summary, /it may already have been auto-collected/i);
 
   const plain = createCapabilityBody({
     entities: [{ id: 11, name: "item", type: "object", position: { x: 1.5, y: 64, z: 0.5 } }],
@@ -746,6 +750,76 @@ test("pickup refuses an unobserved drop or one without item identity", async () 
   });
   assert.equal(unknown.status, "blocked");
   assert.equal(unknown.stopReason, "drop_identity_unknown");
+});
+
+test("pickup widens live snapshot capture radius from budget.maxDistance and keeps drop_not_observed factual", async () => {
+  const cases = [
+    { label: "default budget uses 32m radius", maxDistance: undefined, expectedRadius: 32, dropX: 20.5, found: true },
+    { label: "small maxDistance clamps up to 16m floor", maxDistance: 8, expectedRadius: 16, dropX: 14.5, found: true },
+    { label: "explicit maxDistance=20 captures 19m drop", maxDistance: 20, expectedRadius: 20, dropX: 19.5, found: true },
+    { label: "large maxDistance clamps to 64m cap", maxDistance: 80, expectedRadius: 64, dropX: 50.5, found: true },
+    { label: "drop outside requested 20m radius reports factual 20m bound", maxDistance: 20, expectedRadius: 20, dropX: 25.5, found: false },
+  ] as const;
+
+  for (const row of cases) {
+    const captureCalls: Array<{ readonly radius?: number; readonly maxEntities?: number } | undefined> = [];
+    const baseBody = createCapabilityBody({
+      position: { x: 0.5, y: 64, z: 0.5 },
+      entities: [
+        {
+          id: 42,
+          name: "item",
+          type: "object",
+          position: { x: row.dropX, y: 64, z: 0.5 },
+          item: { name: "ender_eye", count: 1 },
+        },
+      ],
+    });
+    const body = {
+      ...baseBody,
+      captureSnapshot(options?: { readonly radius?: number; readonly maxEntities?: number }) {
+        captureCalls.push(options);
+        const snap = baseBody.captureSnapshot(options);
+        const limit = options?.radius ?? 16;
+        if (Math.abs(row.dropX - 0.5) <= limit) return snap;
+        // Strip entities beyond the requested capture radius to exercise real filtering.
+        return {
+          ...snap,
+          observations: snap.observations.filter(
+            (obs) => !(obs.subject.kind === "entity" && obs.subject.entityId === "42")
+          ),
+        };
+      },
+    };
+    const nav = stubNavigation(baseBody, {
+      moveTo: { x: row.dropX, y: 64, z: 0.5 },
+      after: () => {
+        baseBody.removeEntity(42);
+        baseBody.addItem("ender_eye", 1, 36);
+      },
+    });
+    const result = await capabilities(body, nav).pickup({
+      entityId: 42,
+      delegationId: `pickup-radius-${row.label}`,
+      confirmMs: 500,
+      ...(row.maxDistance === undefined ? {} : { budget: { maxDistance: row.maxDistance } }),
+    });
+    assert.ok(captureCalls.length >= 1, row.label);
+    for (const call of captureCalls) {
+      assert.deepEqual(call, { radius: row.expectedRadius, maxEntities: 128 }, row.label);
+    }
+    if (row.found) {
+      assert.equal(result.status, "completed", `${row.label}: ${result.summary}`);
+      assert.equal(result.collected, 1, row.label);
+      assert.equal(nav.requests.length, 1, row.label);
+    } else {
+      assert.equal(result.status, "blocked", row.label);
+      assert.equal(result.stopReason, "drop_not_observed", row.label);
+      assert.match(result.summary, new RegExp(`within ${row.expectedRadius}m`), row.label);
+      assert.match(result.summary, /occluded behind terrain\/foliage/, row.label);
+      assert.equal(nav.requests.length, 0, row.label);
+    }
+  }
 });
 
 test("pickup fails fast with inventory_full when usable slots 9..44 are full and no partial stack exists, but allows stacking into a partial stack", async () => {

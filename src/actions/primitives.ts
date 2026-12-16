@@ -10230,7 +10230,7 @@ export async function executeUseItem(
       `, horizontal=${horizontalDistance.toFixed(2)}, bearing=${bearing}, dy=${displacement.dy.toFixed(2)} (${verticalTrend}), outcome=${outcome}` +
       (dropPosition === undefined
         ? ""
-        : ` (dropEntityId=${dropEntityId} at ${coords(dropPosition)}, collectible via item.pickup)`);
+        : ` (dropEntityId=${dropEntityId} at ${coords(dropPosition)}; falls to terrain below — collectible via item.pickup when visible, or move near (${dropPosition.x.toFixed(1)},${dropPosition.z.toFixed(1)}) and re-observe)`);
   } else if (spawnedBoat !== null) {
     summary = `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`;
   } else if (fluidInteraction?.kind === "fill_bottle" && changed) {

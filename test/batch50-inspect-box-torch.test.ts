@@ -1278,7 +1278,7 @@ test("gather no_observed_target reports direct-LOS scope and remembered spatial 
   });
   assert.equal(picked.status, "blocked");
   assert.equal(picked.stopReason, "drop_not_observed");
-  assert.match(picked.summary, /auto-collected into inventory or despawned/i);
+  assert.match(picked.summary, /not currently visible within 32m.*occluded behind terrain\/foliage.*compare your inventory count/i);
 
   // Direct test of isBlockVisuallyObserved inset-corner sampling vs zero-xray solid wall:
   // Eye at (1.65, 65.62, 2.5), target stone at (2, 65, 0) has dirt at (1, 65, 1) and (1, 65, 0)

@@ -3002,6 +3002,74 @@ test("travelTo BUDGET_EXHAUSTED (maxSearchEdges) reports factual waypoint guidan
       }
     }
   });
+
+  await t.test("omits false dig 3D-branching claim and reports significant vertical offset on maxSearchEdges", async () => {
+    const cases = [
+      {
+        label: "dig=true horizontal target +23y above feet",
+        target: { x: 28, y: 87, z: 0 },
+        arrival: { kind: "near" as const, metric: "horizontal" as const, radius: 8 },
+        dig: true,
+        expectedVertical: /target is \+23y from current feet \(y=64 -> target\.y=87; horizontal arrival does not search unobserved terrain above\/below the barrier\)/,
+      },
+      {
+        label: "3d target -12y below feet",
+        target: { x: 28, y: 52, z: 0 },
+        arrival: { kind: "exact" as const },
+        dig: false,
+        expectedVertical: /target is -12y from current feet \(y=64 -> target\.y=52\)/,
+      },
+      {
+        label: "small vertical offset +3y omits vertical note",
+        target: { x: 28, y: 67, z: 0 },
+        arrival: { kind: "exact" as const },
+        dig: true,
+        expectedVertical: null,
+      },
+    ] as const;
+
+    for (const row of cases) {
+      const harness = await createNavigationHarness();
+      try {
+        await harness.observe(
+          flatWorldObservations({
+            minX: -2,
+            maxX: 30,
+            minZ: -4,
+            maxZ: 4,
+            floorY: 63,
+            airTop: 66,
+          })
+        );
+        const body = createFakeBody({
+          position: { x: 0.5, y: 64, z: 0.5 },
+          solid: (_x, y) => y === 63 || y === row.target.y - 1,
+        });
+        const navigation = createMinecraftNavigation({
+          body,
+          spatial: harness.memory,
+          now: () => NAVIGATION_NOW,
+        });
+        const result = await navigation.travelTo({
+          delegationId: `travel-edges-vertical-${row.label}`,
+          target: { kind: "cell", position: row.target },
+          arrival: row.arrival,
+          ...(row.dig ? { editAuthorization: { dig: true, maxEdits: 8 } } : {}),
+          budget: { maxSearchEdges: 24, maxWallTimeMs: 5_000 },
+        });
+        assert.equal(result.status, "BUDGET_EXHAUSTED", `${row.label}: ${result.summary}`);
+        assert.equal(result.stopReason, "maxSearchEdges", `${row.label}: ${result.summary}`);
+        assert.doesNotMatch(result.summary, /3D route branches through rock/, `${row.label}: ${result.summary}`);
+        if (row.expectedVertical !== null) {
+          assert.match(result.summary, row.expectedVertical, `${row.label}: ${result.summary}`);
+        } else {
+          assert.doesNotMatch(result.summary, /from current feet/, `${row.label}: ${result.summary}`);
+        }
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
 });
 
 test("INC-042: minY edgePolicy with truncated boundaries returns NO_PATH_IN_MEMORY and climbing travel_to finds deep-dip FOUND routes", async (t) => {

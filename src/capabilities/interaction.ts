@@ -85,6 +85,25 @@ import {
 } from "./observe.ts";
 
 
+const PICKUP_MIN_CAPTURE_RADIUS = 16;
+const PICKUP_DEFAULT_CAPTURE_RADIUS = 32;
+const PICKUP_MAX_CAPTURE_RADIUS = 64;
+const PICKUP_MAX_ENTITIES = 128;
+
+function pickupSnapshotOptions(
+  request: MinecraftPickupRequest
+): { readonly radius: number; readonly maxEntities: number } {
+  const maxDistance = request.budget?.maxDistance;
+  const radius =
+    typeof maxDistance === "number" && Number.isFinite(maxDistance) && maxDistance > 0
+      ? Math.min(
+          PICKUP_MAX_CAPTURE_RADIUS,
+          Math.max(PICKUP_MIN_CAPTURE_RADIUS, Math.ceil(maxDistance))
+        )
+      : PICKUP_DEFAULT_CAPTURE_RADIUS;
+  return { radius, maxEntities: PICKUP_MAX_ENTITIES };
+}
+
 function outsidePickupReach(feet: MinecraftCapabilityVec3, drop: MinecraftCapabilityVec3): boolean {
   // Intersect the 0.25-wide/tall item with the standing player's
   // 0.6 x 1.8 x 0.6 box expanded by (1, 0.5, 1) for pickup.
@@ -141,13 +160,14 @@ export async function pickup(
     }
     const delegationId = nonEmptyString(request.delegationId, "delegationId");
     const confirmMs = boundedInteger(request.confirmMs, "confirmMs", 500, 5000, 1500);
-    before = deps.body.captureSnapshot();
+    const snapshotOptions = pickupSnapshotOptions(request);
+    before = deps.body.captureSnapshot(snapshotOptions);
     const entity = entityById(before, request.entityId);
     if (entity === null || entity.position === null) {
       return finish(
         "blocked",
         "drop_not_observed",
-        `drop entity ${request.entityId} is not observed in the current capture (it may already have been auto-collected into inventory or despawned; check inventory before retrying)`,
+        `drop entity ${request.entityId} is not currently visible within ${snapshotOptions.radius}m (it may be beyond ${snapshotOptions.radius}m, occluded behind terrain/foliage, despawned, or already collected — compare your inventory count against before the drop, or move closer to the drop coordinates and re-observe before assuming it was collected)`,
         {
           item: null,
           collected: null,
@@ -205,8 +225,8 @@ export async function pickup(
     };
     const defaultPickupBudget = {
       maxWallTimeMs: 12_000,
-      maxSearchNodes: 1_200,
-      maxSearchEdges: 6_400,
+      maxSearchNodes: 4_000,
+      maxSearchEdges: 24_000,
     };
     const approach: MinecraftTravelRequest = {
       delegationId,
@@ -223,7 +243,7 @@ export async function pickup(
     const travel = async (leg: MinecraftTravelRequest) => {
       const result = await navigation.travelTo(leg);
       actions.push(...result.actions.map(actionRef));
-      const snapshot = deps.body.captureSnapshot();
+      const snapshot = deps.body.captureSnapshot(snapshotOptions);
       return { result, snapshot, blocker: dispatchBlocker(context, request.signal, undefined, true) };
     };
     const approachStart = context.now();
@@ -327,7 +347,7 @@ export async function pickup(
         }, last);
       }
       await sleep(200, request.signal);
-      const candidate = deps.body.captureSnapshot();
+      const candidate = deps.body.captureSnapshot(snapshotOptions);
       const postWait = dispatchBlocker(context, request.signal, deadline, true);
       if (postWait !== null) {
         if (postWait.stopReason === "timeout") break;

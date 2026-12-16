@@ -173,6 +173,8 @@ test("item.use returns the observed flight of one newly spawned Eye of Ender", a
         assert.deepEqual(observed.dropPosition, dropPosition);
         assert.match(receipt.summary, /dropEntityId=14/);
         assert.match(receipt.summary, /17\.25/);
+        assert.match(receipt.summary, /falls to terrain below/);
+        assert.match(receipt.summary, /re-observe/);
       } else {
         assert.equal(Object.hasOwn(observed, "dropEntityId"), false);
         assert.equal(Object.hasOwn(observed, "dropPosition"), false);
