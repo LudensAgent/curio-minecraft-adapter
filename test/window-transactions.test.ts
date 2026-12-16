@@ -4679,3 +4679,36 @@ test("furnace wait_output tracks craft_progress_bar packets across openFurnace s
     });
   }
 });
+
+test("item.toss appends a Q-drop factual note for throwable projectiles while omitting it for ordinary items", async (t) => {
+  const cases = [
+    { label: "ender_eye gets Q-drop projectile note", itemName: "ender_eye", expectNote: true },
+    { label: "ender_pearl gets Q-drop projectile note", itemName: "ender_pearl", expectNote: true },
+    { label: "snowball gets Q-drop projectile note", itemName: "snowball", expectNote: true },
+    { label: "negative: cobblestone omits projectile note", itemName: "cobblestone", expectNote: false },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async (sub) => {
+      const transport = createActionTransport({
+        items: [{ name: tc.itemName, count: 4, slot: 25 }],
+      });
+      const adapter = createActionAdapter(transport);
+      await startActionAdapter(adapter, transport);
+      sub.after(() => adapter.shutdown());
+
+      const result = await adapter.actions.toss({
+        slot: { namespace: "player", slot: 25 },
+        count: 1,
+        item: { name: tc.itemName },
+      });
+      assert.equal(result.status, "completed", result.summary);
+      if (tc.expectNote) {
+        assert.match(result.summary, /Q-drop.*does not launch a projectile/i, result.summary);
+        assert.match(result.summary, new RegExp(`item\\.use\\(\\{ item: "${tc.itemName}", target: \\{ kind: "self" \\} \\}\\)`), result.summary);
+      } else {
+        assert.doesNotMatch(result.summary, /does not launch a projectile/i, result.summary);
+      }
+    });
+  }
+});

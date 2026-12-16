@@ -9,7 +9,11 @@
 import { createRequire } from "node:module";
 import { Vec3 } from "vec3";
 
-import { FLUID_BLOCKS as OBSERVE_FLUID_BLOCKS, WATER_BLOCKS } from "../capabilities/observe.ts";
+import {
+  FLUID_BLOCKS as OBSERVE_FLUID_BLOCKS,
+  LAVA_BLOCKS,
+  WATER_BLOCKS,
+} from "../capabilities/observe.ts";
 import { CLIMBABLE_BLOCK_NAMES } from "../navigation/rules.ts";
 import {
   isSupportedMerchantEntityName,
@@ -9277,7 +9281,9 @@ function readBoatEntities(bot: MinecraftActionBotView): readonly BoatEntitySumma
   return boats;
 }
 
+const ENDER_EYE_FLIGHT_WINDOW_MS = 5_500;
 const ENDER_EYE_DROP_WINDOW_MS = 1_200;
+const ENDER_EYE_LANDING_SETTLE_MS = 1_500;
 
 /**
  * An Eye of Ender can despawn well above the ground and drop its collectible
@@ -9293,13 +9299,56 @@ function withinEnderEyeDropColumn(drop: MinecraftActionVec3, anchor: MinecraftAc
   );
 }
 
+function describeEnderEyeDropLanding(
+  bot: MinecraftActionBotView,
+  dropPosition: MinecraftActionVec3,
+  coords: (p: MinecraftActionVec3) => string
+): string {
+  const dropCell = {
+    x: Math.floor(dropPosition.x),
+    y: Math.floor(dropPosition.y),
+    z: Math.floor(dropPosition.z),
+  };
+  const atDrop = readBlock(bot, dropCell);
+  if (atDrop.status === "observed") {
+    const atDropName = blockNameOf(atDrop.block);
+    if (atDropName !== null) {
+      if (WATER_BLOCKS.has(atDropName) || atDropName === "flowing_water") {
+        return `landed in water at ${coords(dropPosition)} — move closer via move.swim or boat to collect`;
+      }
+      if (LAVA_BLOCKS.has(atDropName)) {
+        return `landed in lava at ${coords(dropPosition)} — lava hazard`;
+      }
+      if (isSolid(atDrop.block)) {
+        return `embedded in solid ${atDropName} at ${coords(dropPosition)} — mine or move near (${dropPosition.x.toFixed(1)},${dropPosition.z.toFixed(1)}) and re-observe`;
+      }
+    }
+  }
+  const belowDrop = readBlock(bot, { x: dropCell.x, y: dropCell.y - 1, z: dropCell.z });
+  if (belowDrop.status === "observed") {
+    const belowDropName = blockNameOf(belowDrop.block);
+    if (belowDropName !== null) {
+      if (WATER_BLOCKS.has(belowDropName) || belowDropName === "flowing_water") {
+        return `landed in water at ${coords(dropPosition)} — move closer via move.swim or boat to collect`;
+      }
+      if (LAVA_BLOCKS.has(belowDropName)) {
+        return `landed in lava at ${coords(dropPosition)} — lava hazard`;
+      }
+      if (isSolid(belowDrop.block)) {
+        return `landed at ${coords(dropPosition)} on ${belowDropName} — collectible via item.pickup when visible, or move near (${dropPosition.x.toFixed(1)},${dropPosition.z.toFixed(1)}) and re-observe`;
+      }
+    }
+  }
+  return `at ${coords(dropPosition)}; falls to terrain below — collectible via item.pickup when visible, or move near (${dropPosition.x.toFixed(1)},${dropPosition.z.toFixed(1)}) and re-observe`;
+}
+
 async function observeEnderEyeFlight(
   execution: MinecraftActionExecution,
   throwOrigin: MinecraftActionVec3,
   existingIds: Set<number>
 ) {
   const { bot } = execution;
-  let until = Math.min(execution.deadline, execution.now() + 4_500);
+  let until = Math.min(execution.deadline, execution.now() + ENDER_EYE_FLIGHT_WINDOW_MS);
   let flight: {
     entityId: number;
     firstPosition: MinecraftActionVec3;
@@ -9357,6 +9406,35 @@ async function observeEnderEyeFlight(
       const remaining = until - execution.now();
       if (remaining <= 0) break;
       await execution.sleep(Math.min(50, remaining));
+    }
+    // Track the newly spawned drop until it settles onto terrain or water so
+    // callers receive the landed coordinates rather than a mid-air height.
+    if (drop !== undefined && !execution.signal.aborted) {
+      let settledPosition = drop.position;
+      const settleUntil = Math.min(execution.deadline, execution.now() + ENDER_EYE_LANDING_SETTLE_MS);
+      let stationaryPolls = 0;
+      while (!execution.signal.aborted && execution.now() < settleUntil) {
+        const remaining = settleUntil - execution.now();
+        if (remaining <= 0) break;
+        await execution.sleep(Math.min(50, remaining));
+        execution.checkContext();
+        const liveDrop = findEntity(bot, drop.entityId);
+        if (liveDrop === null || liveDrop.name !== "item" || liveDrop.isValid === false) break;
+        const nextPos = vec3Of(liveDrop.position);
+        if (nextPos === null) break;
+        const moved =
+          Math.abs(nextPos.x - settledPosition.x) >= 0.01 ||
+          Math.abs(nextPos.y - settledPosition.y) >= 0.01 ||
+          Math.abs(nextPos.z - settledPosition.z) >= 0.01;
+        settledPosition = nextPos;
+        if (moved) {
+          stationaryPolls = 0;
+        } else {
+          stationaryPolls += 1;
+          if (stationaryPolls >= 2) break;
+        }
+      }
+      drop = { ...drop, position: settledPosition };
     }
   } catch (error) {
     // Keep samples recorded before an abort. The caller records the interruption in the receipt.
@@ -10360,11 +10438,15 @@ export async function executeUseItem(
     const start = eyeTrajectory.sampleCount >= 2 ? firstPosition : eyeTrajectory.throwOrigin;
     const coords = (p: MinecraftActionVec3) => `(${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)})`;
     const bearing = bearingDegrees === null ? "undetermined" : `${Number(bearingDegrees.toFixed(1)) % 360}° ${cardinal}`;
-    summary = `use_item ${request.item} observed eye_of_ender entityId=${entityId} from ${coords(start)} to ${coords(lastPosition)}` +
-      `, horizontal=${horizontalDistance.toFixed(2)}, bearing=${bearing}, dy=${displacement.dy.toFixed(2)} (${verticalTrend}), outcome=${outcome}` +
-      (dropPosition === undefined
+    const dropSuffix =
+      dropPosition === undefined
         ? ""
-        : ` (dropEntityId=${dropEntityId} at ${coords(dropPosition)}; falls to terrain below — collectible via item.pickup when visible, or move near (${dropPosition.x.toFixed(1)},${dropPosition.z.toFixed(1)}) and re-observe)`);
+        : ` (dropEntityId=${dropEntityId} ${describeEnderEyeDropLanding(bot, dropPosition, coords)})`;
+    summary =
+      `use_item ${request.item} observed eye_of_ender entityId=${entityId}: ` +
+      `bearing=${bearing}, outcome=${outcome}${dropSuffix}; ` +
+      `from ${coords(start)} to ${coords(lastPosition)}, ` +
+      `horizontal=${horizontalDistance.toFixed(2)}, dy=${displacement.dy.toFixed(2)} (${verticalTrend})`;
   } else if (spawnedBoat !== null) {
     summary = `use_item ${request.item} placed ${spawnedBoat.name} (entityId=${spawnedBoat.id}) at (${spawnedBoat.position.x.toFixed(1)},${spawnedBoat.position.y.toFixed(1)},${spawnedBoat.position.z.toFixed(1)})`;
   } else if (fluidInteraction?.kind === "fill_bottle" && changed) {

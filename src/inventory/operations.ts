@@ -1092,6 +1092,17 @@ function tossGaze(bot: MinecraftActionBotView): number | "enclosed" | null {
   return choices.every(({ blocked }) => blocked) ? "enclosed" : null;
 }
 
+const THROWABLE_PROJECTILE_ITEMS: ReadonlySet<string> = new Set([
+  "ender_eye",
+  "ender_pearl",
+  "snowball",
+  "egg",
+  "experience_bottle",
+  "splash_potion",
+  "lingering_potion",
+  "trident",
+]);
+
 export async function executeToss(
   execution: MinecraftActionExecution,
   request: MinecraftTossActionRequest,
@@ -1295,8 +1306,12 @@ export async function executeToss(
       : afterItem === null
         ? "empty"
         : `${afterItem.name} x${afterItem.count}`;
+  const bareItemName = item.name.replace(/^minecraft:/, "");
+  const projectileTossNote = THROWABLE_PROJECTILE_ITEMS.has(bareItemName)
+    ? `; note: item.toss only drops an inactive item stack onto the ground (Q-drop) and does not launch a projectile; use item.use({ item: "${bareItemName}", target: { kind: "self" } }) to throw it`
+    : "";
   const summary = confirmed
-    ? `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)} (dropped in front of player; stepping toward the drop may re-collect it, and drops within ~1.5m auto-pickup after 0.5s)`
+    ? `tossed ${request.count} x ${item.name} from ${slotRefKey(request.slot)} (dropped in front of player; stepping toward the drop may re-collect it, and drops within ~1.5m auto-pickup after 0.5s${projectileTossNote})`
     : postSyncCursorReturned && observedUnchangedOrRefilled
       ? `toss ${request.count} x ${item.name} from ${slotRefKey(request.slot)} was not confirmed on server readback; cursor residue was returned to inventory (${slotRefKey(request.slot)} now holds ${observedSlotText})`
       : slotRefilled && request.count === item.count && afterItem !== null

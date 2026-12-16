@@ -1303,9 +1303,7 @@ test("pickup delegates 3D proximity arrival with step, drop, and jump modes", as
     metric: "3d",
   });
   assert.deepEqual(capturedRequest?.["budget"], {
-    maxWallTimeMs: 12_000,
-    maxSearchNodes: 4_000,
-    maxSearchEdges: 24_000,
+    maxWallTimeMs: 15_000,
   });
   assert.deepEqual(capturedRequest?.["allowedModes"], [
     "walk",
@@ -1374,6 +1372,127 @@ test("pickup completes when drop is auto-collected during a blocked approach wit
     });
     assert.equal(result.status, "blocked");
     assert.equal(result.pickupObserved, null);
+  });
+});
+
+test("pickup collects shore-adjacent water drops from dry shore and blocks open-water drops with drop_in_water without swimming", async (t) => {
+  await t.test("near-shore water drop routes to adjacent standable shore cell instead of failing on water target", async () => {
+    const body = createCapabilityBody({
+      position: { x: 37.5, y: 63, z: 6.5 },
+      entities: [
+        {
+          id: 447024,
+          name: "item",
+          type: "object",
+          position: { x: 40.2, y: 62.88, z: 6.5 },
+          item: { name: "ender_eye", count: 1 },
+        },
+      ],
+      blockAt: (x, y, z) => {
+        if (x >= 40 && y <= 62) return "water";
+        if (x <= 39 && y <= 62) return "grass_block";
+        return "air";
+      },
+    });
+    let capturedTarget: unknown = null;
+    const nav = {
+      travelTo: async (req: Record<string, unknown>) => {
+        capturedTarget = req.target;
+        return stubNavigation(body, {
+          moveTo: { x: 39.5, y: 63, z: 6.5 },
+          after: () => {
+            body.removeEntity(447024);
+            body.addItem("ender_eye", 1, 36);
+          },
+        }).travelTo(req as never);
+      },
+    };
+    const result = await capabilities(body, nav as never).pickup({
+      entityId: 447024,
+      delegationId: "pickup-near-shore-water",
+      confirmMs: 500,
+    });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(result.collected, 1);
+    assert.deepEqual(capturedTarget, { kind: "cell", position: { x: 39, y: 63, z: 6 } });
+  });
+
+  await t.test("open-water drop with no adjacent dry shore blocks with drop_in_water and zero navigation calls", async () => {
+    const body = createCapabilityBody({
+      position: { x: 250.5, y: 63, z: -23.5 },
+      entities: [
+        {
+          id: 430205,
+          name: "item",
+          type: "object",
+          position: { x: 253.5, y: 62.88, z: -34.5 },
+          item: { name: "ender_eye", count: 1 },
+        },
+      ],
+      blockAt: (x, y, z) => {
+        if (x === 250 && z === -24 && y <= 62) return "grass_block";
+        if (y <= 62) return "water";
+        return "air";
+      },
+    });
+    let travelCalls = 0;
+    const nav = {
+      travelTo: async () => {
+        travelCalls += 1;
+        assert.fail("must not invoke land travelTo or swim silently for open-water drop");
+      },
+    };
+    const result = await capabilities(body, nav as never).pickup({
+      entityId: 430205,
+      delegationId: "pickup-open-water",
+      confirmMs: 500,
+    });
+    assert.equal(result.status, "blocked", result.summary);
+    assert.equal(result.stopReason, "drop_in_water", result.summary);
+    assert.equal(travelCalls, 0);
+    assert.match(result.summary, /floating in water.*move\.swim/i, result.summary);
+    assert.doesNotMatch(result.summary, /standing feet require air/i, result.summary);
+  });
+
+  await t.test("water drop drifting out of shore reach during approach blocks with drop_in_water instead of stepping into water", async () => {
+    const body = createCapabilityBody({
+      position: { x: 37.5, y: 63, z: 6.5 },
+      entities: [
+        {
+          id: 447025,
+          name: "item",
+          type: "object",
+          position: { x: 40.2, y: 62.88, z: 6.5 },
+          item: { name: "ender_eye", count: 1 },
+        },
+      ],
+      blockAt: (x, y) => {
+        if (x >= 40 && y <= 62) return "water";
+        if (x <= 39 && y <= 62) return "grass_block";
+        return "air";
+      },
+    });
+    let travelCalls = 0;
+    const nav = {
+      travelTo: async (req: Record<string, unknown>) => {
+        travelCalls += 1;
+        return stubNavigation(body, {
+          moveTo: { x: 39.5, y: 63, z: 6.5 },
+          after: () => {
+            body.setEntityPosition(447025, { x: 42.5, y: 62.88, z: 6.5 });
+          },
+        }).travelTo(req as never);
+      },
+    };
+    const result = await capabilities(body, nav as never).pickup({
+      entityId: 447025,
+      delegationId: "pickup-drifted-water",
+      confirmMs: 500,
+    });
+    assert.equal(result.status, "blocked", result.summary);
+    assert.equal(result.stopReason, "drop_in_water", result.summary);
+    assert.equal(travelCalls, 1, "must not dispatch :exact into the water cell");
+    assert.match(result.summary, /drifted out of pickup reach in water.*move\.swim/i, result.summary);
   });
 });
 

@@ -80,6 +80,7 @@ import {
   observationOf,
   isLavaBlock,
   isPassableBlock,
+  isSupportBlock,
   isWaterBlock,
   usableInventoryCapacityFor,
 } from "./observe.ts";
@@ -217,25 +218,102 @@ export async function pickup(
         item, collected: null, pickupObserved: null, position: entity.position,
       }, before);
     }
-    navigationCalled = true;
     const dropCell = {
       x: Math.floor(entity.position.x),
       y: Math.floor(entity.position.y),
       z: Math.floor(entity.position.z),
     };
+    const dropEnvReads = deps.body.readBlocks([
+      dropCell,
+      { x: dropCell.x, y: dropCell.y - 1, z: dropCell.z },
+    ]).facts;
+    const dropCellFact = dropEnvReads[0];
+    const belowDropFact = dropEnvReads[1];
+    const dropCellIsWater = dropCellFact !== undefined && isWaterBlock(dropCellFact);
+    const dropAboveWater =
+      !dropCellIsWater &&
+      dropCellFact !== undefined &&
+      isPassableBlock(dropCellFact) &&
+      !isLavaBlock(dropCellFact) &&
+      belowDropFact !== undefined &&
+      isWaterBlock(belowDropFact);
+    const dropInWater = dropCellIsWater || dropAboveWater;
+    let shoreTarget: MinecraftCapabilityVec3 | null = null;
+    if (dropInWater) {
+      const waterY = dropCellIsWater ? dropCell.y : dropCell.y - 1;
+      const shoreOffsets: readonly (readonly [number, number])[] = [
+        [-1, 0], [1, 0], [0, -1], [0, 1],
+        [-1, -1], [-1, 1], [1, -1], [1, 1],
+      ];
+      // Probe 8 neighbor columns x 3 vertical cells (floor, feet, head) = 24 <= 32 block reads.
+      const probeCells = shoreOffsets.flatMap(([dx, dz]) => [
+        { x: dropCell.x + dx, y: waterY, z: dropCell.z + dz },
+        { x: dropCell.x + dx, y: waterY + 1, z: dropCell.z + dz },
+        { x: dropCell.x + dx, y: waterY + 2, z: dropCell.z + dz },
+      ]);
+      const probeFacts = deps.body.readBlocks(probeCells).facts;
+      const beforeFeet = feetOf(before);
+      const candidates: Array<{
+        readonly cell: MinecraftCapabilityVec3;
+        readonly dropDist: number;
+        readonly selfDist: number;
+      }> = [];
+      for (let i = 0; i < shoreOffsets.length; i += 1) {
+        const floorFact = probeFacts[i * 3];
+        const feetFact = probeFacts[i * 3 + 1];
+        const headFact = probeFacts[i * 3 + 2];
+        if (
+          floorFact === undefined ||
+          feetFact === undefined ||
+          headFact === undefined ||
+          !isSupportBlock(floorFact) ||
+          isWaterBlock(floorFact) ||
+          isLavaBlock(floorFact) ||
+          !isPassableBlock(feetFact) ||
+          isWaterBlock(feetFact) ||
+          isLavaBlock(feetFact) ||
+          !isPassableBlock(headFact) ||
+          isWaterBlock(headFact) ||
+          isLavaBlock(headFact)
+        ) {
+          continue;
+        }
+        const [dx, dz] = shoreOffsets[i]!;
+        const cell = { x: dropCell.x + dx, y: waterY + 1, z: dropCell.z + dz };
+        const standPos = { x: cell.x + 0.5, y: cell.y, z: cell.z + 0.5 };
+        if (outsidePickupReach(standPos, entity.position)) continue;
+        candidates.push({
+          cell,
+          dropDist: Math.hypot(standPos.x - entity.position.x, standPos.z - entity.position.z),
+          selfDist:
+            beforeFeet === null
+              ? 0
+              : Math.hypot(standPos.x - beforeFeet.x, standPos.z - beforeFeet.z),
+        });
+      }
+      candidates.sort((left, right) => left.dropDist - right.dropDist || left.selfDist - right.selfDist);
+      shoreTarget = candidates[0]?.cell ?? null;
+      if (shoreTarget === null && (beforeFeet === null || outsidePickupReach(beforeFeet, entity.position))) {
+        return finish(
+          "blocked",
+          "drop_in_water",
+          `drop ${item} at (${dropCell.x},${dropCell.y},${dropCell.z}) is floating in water with no standable dry shore within pickup reach; move closer via move.swim (mode="water_point") or boat to collect it`,
+          { item, collected: 0, pickupObserved: false, position: entity.position },
+          before
+        );
+      }
+    }
     const defaultPickupBudget = {
-      maxWallTimeMs: 12_000,
-      maxSearchNodes: 4_000,
-      maxSearchEdges: 24_000,
+      maxWallTimeMs: 15_000,
     };
     const approach: MinecraftTravelRequest = {
       delegationId,
       target: {
         kind: "cell",
-        position: dropCell,
+        position: shoreTarget ?? dropCell,
       },
-      // An adjacent stance can collect drops on non-standable ledges.
-      arrival: { kind: "near", radius: 1.25, metric: "3d" },
+      // An adjacent stance can collect drops on non-standable ledges; a verified dry shore cell uses exact footing.
+      arrival: shoreTarget === null ? { kind: "near", radius: 1.25, metric: "3d" } : { kind: "exact" },
       allowedModes: ["walk", "step", "drop", "jump"],
       budget: request.budget ?? defaultPickupBudget,
       ...(request.signal === undefined ? {} : { signal: request.signal }),
@@ -246,90 +324,105 @@ export async function pickup(
       const snapshot = deps.body.captureSnapshot(snapshotOptions);
       return { result, snapshot, blocker: dispatchBlocker(context, request.signal, undefined, true) };
     };
-    const approachStart = context.now();
-    let leg = await travel(approach);
-    const feet = feetOf(leg.snapshot);
-    const observedDrop = entityById(leg.snapshot, request.entityId);
-    const drop = observedDrop?.position;
-    if (
-      leg.blocker === null && leg.result.status === "ARRIVED" &&
-      feet && drop && observedDrop.item?.name === item && outsidePickupReach(feet, drop)
-    ) {
-      const { limits, used, remaining } = leg.result.budget;
-      const budget = {
-        maxWallTimeMs: Math.min(remaining.wallTimeMs, limits.maxWallTimeMs - (context.now() - approachStart)),
-        maxDistance: remaining.distance,
-        maxSegments: remaining.segments,
-        maxActions: remaining.actions,
-        maxSearchRuns: remaining.searchRuns,
-        maxSearchNodes: limits.maxSearchNodes - used.searchNodes,
-        maxSearchEdges: limits.maxSearchEdges - used.searchEdges,
-        maxSurfaceReads: limits.maxSurfaceReads - used.surfaceReads,
-        maxSections: limits.maxSections - used.sectionsPrepared,
-        maxVerifications: remaining.verifications,
-        maxFrontierProbes: remaining.frontierProbes,
-        maxReplans: limits.maxReplans - used.replans,
-        perSegmentTimeoutMs: limits.perSegmentTimeoutMs,
-      };
-      const exhausted = Object.entries(budget).find(([field, value]) => field !== "perSegmentTimeoutMs" && value <= 0);
-      if (exhausted !== undefined) {
-        return finish("partial", exhausted[0], `drop is outside pickup reach and the approach exhausted ${exhausted[0]}`, {
-          item, collected: 0, pickupObserved: false, position: feet,
-        }, leg.snapshot);
+    const skipNavWaterWithinReach = dropInWater && shoreTarget === null;
+    let afterNav: MinecraftObservationSnapshot = before;
+    if (!skipNavWaterWithinReach) {
+      navigationCalled = true;
+      const approachStart = context.now();
+      let leg = await travel(approach);
+      const feet = feetOf(leg.snapshot);
+      const observedDrop = entityById(leg.snapshot, request.entityId);
+      const drop = observedDrop?.position;
+      if (
+        leg.blocker === null && leg.result.status === "ARRIVED" &&
+        feet && drop && observedDrop.item?.name === item && outsidePickupReach(feet, drop)
+      ) {
+        if (dropInWater) {
+          return finish(
+            "blocked",
+            "drop_in_water",
+            `drop ${item} at (${Math.floor(drop.x)},${Math.floor(drop.y)},${Math.floor(drop.z)}) drifted out of pickup reach in water; move closer via move.swim (mode="water_point") or boat to collect it`,
+            { item, collected: 0, pickupObserved: false, position: drop },
+            leg.snapshot
+          );
+        }
+        const { limits, used, remaining } = leg.result.budget;
+        const budget = {
+          maxWallTimeMs: Math.min(remaining.wallTimeMs, limits.maxWallTimeMs - (context.now() - approachStart)),
+          maxDistance: remaining.distance,
+          maxSegments: remaining.segments,
+          maxActions: remaining.actions,
+          maxSearchRuns: remaining.searchRuns,
+          maxSearchNodes: limits.maxSearchNodes - used.searchNodes,
+          maxSearchEdges: limits.maxSearchEdges - used.searchEdges,
+          maxSurfaceReads: limits.maxSurfaceReads - used.surfaceReads,
+          maxSections: limits.maxSections - used.sectionsPrepared,
+          maxVerifications: remaining.verifications,
+          maxFrontierProbes: remaining.frontierProbes,
+          maxReplans: limits.maxReplans - used.replans,
+          perSegmentTimeoutMs: limits.perSegmentTimeoutMs,
+        };
+        const exhausted = Object.entries(budget).find(([field, value]) => field !== "perSegmentTimeoutMs" && value <= 0);
+        if (exhausted !== undefined) {
+          return finish("partial", exhausted[0], `drop is outside pickup reach and the approach exhausted ${exhausted[0]}`, {
+            item, collected: 0, pickupObserved: false, position: feet,
+          }, leg.snapshot);
+        }
+        leg = await travel({
+          ...approach,
+          delegationId: `${delegationId}:exact`,
+          target: { kind: "cell", position: { x: Math.floor(drop.x), y: Math.floor(drop.y), z: Math.floor(drop.z) } },
+          arrival: { kind: "exact" },
+          budget,
+        });
       }
-      leg = await travel({
-        ...approach,
-        delegationId: `${delegationId}:exact`,
-        target: { kind: "cell", position: { x: Math.floor(drop.x), y: Math.floor(drop.y), z: Math.floor(drop.z) } },
-        arrival: { kind: "exact" },
-        budget,
-      });
-    }
-    const { result: navigationResult, snapshot: afterNav, blocker: postNavigation } = leg;
-    if (postNavigation !== null) {
-      return finish(postNavigation.status, postNavigation.stopReason, "pickup stopped after navigation: the delegation is no longer current", {
-        item, collected: null, pickupObserved: null, position: feetOf(afterNav) ?? finiteVec3(navigationResult.lastPosition) ?? feetOf(before),
-      }, afterNav);
-    }
-    if (navigationResult.status !== "ARRIVED") {
-      if (entityById(afterNav, request.entityId) === null) {
-        const inventoryAfterNav = inventoryCounts(afterNav);
-        if (inventoryAfterNav !== null) {
-          const delta = (inventoryAfterNav.get(item) ?? 0) - beforeCount;
-          if (delta > 0) {
-            return finish(
-              "completed",
-              null,
-              `pickup observed the ${item} drop disappear and ${delta} item(s) appear in the inventory during approach`,
-              {
-                item,
-                collected: delta,
-                pickupObserved: true,
-                position: feetOf(afterNav) ?? finiteVec3(navigationResult.lastPosition),
-              },
-              afterNav
-            );
+      const { result: navigationResult, snapshot: navSnapshot, blocker: postNavigation } = leg;
+      afterNav = navSnapshot;
+      if (postNavigation !== null) {
+        return finish(postNavigation.status, postNavigation.stopReason, "pickup stopped after navigation: the delegation is no longer current", {
+          item, collected: null, pickupObserved: null, position: feetOf(afterNav) ?? finiteVec3(navigationResult.lastPosition) ?? feetOf(before),
+        }, afterNav);
+      }
+      if (navigationResult.status !== "ARRIVED") {
+        if (entityById(afterNav, request.entityId) === null) {
+          const inventoryAfterNav = inventoryCounts(afterNav);
+          if (inventoryAfterNav !== null) {
+            const delta = (inventoryAfterNav.get(item) ?? 0) - beforeCount;
+            if (delta > 0) {
+              return finish(
+                "completed",
+                null,
+                `pickup observed the ${item} drop disappear and ${delta} item(s) appear in the inventory during approach`,
+                {
+                  item,
+                  collected: delta,
+                  pickupObserved: true,
+                  position: feetOf(afterNav) ?? finiteVec3(navigationResult.lastPosition),
+                },
+                afterNav
+              );
+            }
           }
         }
+        const detailMatch = navigationResult.summary.match(/; detail=.+$/);
+        const navDetail =
+          detailMatch === null
+            ? ""
+            : rewriteNavEditAuthorizationHint(detailMatch[0], "item.pickup");
+        const target = navigationResult.originalTarget.position;
+        return finish(
+          mapNavigationStatus(navigationResult.status),
+          navigationResult.stopReason,
+          `pickup approach ${navigationResult.status}: ${navigationResult.stopReason} (drop ${item} at (${target.x},${target.y},${target.z}))${navDetail}`,
+          {
+            item,
+            collected: null,
+            pickupObserved: null,
+            position: finiteVec3(navigationResult.lastPosition),
+          },
+          afterNav
+        );
       }
-      const detailMatch = navigationResult.summary.match(/; detail=.+$/);
-      const navDetail =
-        detailMatch === null
-          ? ""
-          : rewriteNavEditAuthorizationHint(detailMatch[0], "item.pickup");
-      const target = navigationResult.originalTarget.position;
-      return finish(
-        mapNavigationStatus(navigationResult.status),
-        navigationResult.stopReason,
-        `pickup approach ${navigationResult.status}: ${navigationResult.stopReason} (drop ${item} at (${target.x},${target.y},${target.z}))${navDetail}`,
-        {
-          item,
-          collected: null,
-          pickupObserved: null,
-          position: finiteVec3(navigationResult.lastPosition),
-        },
-        afterNav
-      );
     }
 
     const deadline = context.now() + confirmMs;

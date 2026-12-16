@@ -1467,7 +1467,7 @@
         {
           "path": "skills/base/toss.skill.json",
           "skillId": "item.toss",
-          "version": "1.0.1",
+          "version": "1.0.2",
           "bindingKey": "minecraft-mineflayer/base/toss",
           "implementationId": "minecraft.base.toss",
           "implementationVersion": "1.0.0"
@@ -2741,8 +2741,8 @@
       },
       {
         "path": "skills/base/toss.skill.json",
-        "sha256": "sha256:91a9837ae91c4cb8e1d81089e9298f68aa0e0ba669282f3ff0471553c6251edd",
-        "bytes": 996
+        "sha256": "sha256:737ba0d8a5af97f0982635813f5d7d0874bae5289ed770c8def94f5aa237dbc1",
+        "bytes": 1147
       },
       {
         "path": "skills/base/trade.skill.json",

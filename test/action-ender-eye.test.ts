@@ -64,7 +64,7 @@ test("item.use returns the observed flight of one newly spawned Eye of Ender", a
       label: "rising eye with negligible horizontal travel still present at the flight cap",
       end: { x: 1, y: 68, z: 1.0625 }, displacement: { dx: 0, dy: 2, dz: 0.0625 },
       horizontal: 0.0625, bearing: null, cardinal: null, trend: "rising", outcome: "in_flight",
-      stop: "window", consume: false, maxMs: 4_700,
+      stop: "window", consume: false, maxMs: 5_700,
     },
     {
       label: "request timeout shortens observation of a southbound flight",
@@ -88,7 +88,7 @@ test("item.use returns the observed flight of one newly spawned Eye of Ender", a
       label: "a late disappearance leaves only the remainder of the flight window to find a drop",
       end: { x: -1, y: 66, z: 3 }, displacement: { dx: -2, dy: 0, dz: 2 },
       horizontal: Math.sqrt(8), bearing: 225, cardinal: "SW", trend: "level", outcome: "shattered_or_despawned",
-      stop: "late_removal", consume: false, maxMs: 4_700,
+      stop: "late_removal", consume: false, maxMs: 5_700,
     },
   ] as const;
 
@@ -116,7 +116,7 @@ test("item.use returns the observed flight of one newly spawned Eye of Ender", a
         setTimeout(() => { Object.assign(bot.entities[10]!.position, scene.end); }, 420);
         if (scene.stop === "abort") setTimeout(() => controller.abort(), 600);
         if (scene.stop === "abort_drop") setTimeout(() => controller.abort(), 750);
-        if (scene.stop === "late_removal") setTimeout(() => { delete bot.entities[10]; }, 4_600);
+        if (scene.stop === "late_removal") setTimeout(() => { delete bot.entities[10]; }, 5_600);
         if (scene.stop === "remove" || scene.stop === "invalidate" || scene.stop === "abort_drop") {
           setTimeout(() => {
             if (scene.stop === "invalidate") bot.entities[10]!.isValid = false;
@@ -180,8 +180,8 @@ test("item.use returns the observed flight of one newly spawned Eye of Ender", a
         assert.equal(Object.hasOwn(observed, "dropPosition"), false);
       }
       if (scene.stop === "abort" || scene.stop === "abort_drop") assert.match(receipt.diagnostics.join(" "), /aborted/);
-      if (scene.stop === "window") assert.ok(observedAt >= 5_500);
-      if (scene.stop === "late_removal") assert.equal(observedAt, 5_700);
+      if (scene.stop === "window") assert.ok(observedAt >= 6_500);
+      if (scene.stop === "late_removal") assert.equal(observedAt, 6_700);
       if (scene.stop === "invalidate") assert.ok(observedAt >= 2_800, "allow 1 200 ms for a matching drop");
       assert.deepEqual(receipt.resourceChanges, scene.consume ? [{ item: "ender_eye", before: 2, after: 1, delta: -1 }] : []);
       validateDataValue(contract.output, output, "output");
@@ -368,7 +368,7 @@ test("item.use distinguishes no-op throws, consumption alone and other item uses
       const result = await within(t, adapter.actions.useItem({
         item: scene.item, timeoutMs: 8_000,
         target: scene.block ? { kind: "block", position } : { kind: "self" },
-      }), scene.block || scene.item === "snowball" ? 750 : 4_700);
+      }), scene.block || scene.item === "snowball" ? 750 : 5_700);
       assert.equal(result.status, scene.hint ? "unknown" : "completed", result.summary);
       assert.equal(result.observedEffects.some(({ kind }) => kind === "entity.trajectory"), false);
       if (scene.hint) {
@@ -454,4 +454,105 @@ test("item.use_hold rejects ender_eye before any SDK use so the eye is thrown wi
       await adapter.shutdown();
     }
   });
+});
+
+test("item.use ender_eye handles low-TPS 4.7s flights, tracks falling drops to rest, reports landing medium, and front-loads bearing/outcome/dropEntityId", async (t) => {
+  const cases = [
+    {
+      label: "low-TPS 4.7s flight + falling drop settles onto grass_block and front-loads key facts",
+      despawnMs: 4_700,
+      fallPath: [
+        { delayMs: 4_750, pos: { x: 1, y: 72, z: -11 } },
+        { delayMs: 4_850, pos: { x: 1, y: 68, z: -11 } },
+        { delayMs: 4_950, pos: { x: 1, y: 64, z: -11 } },
+      ],
+      blocks: [block("grass_block", { x: 1, y: 63, z: -11 })],
+      expectedY: 64,
+      expectSummary: /landed at \(1\.00,64\.00,-11\.00\) on grass_block/,
+    },
+    {
+      label: "drop landing in water reports landed in water with swim/boat hint",
+      despawnMs: 500,
+      fallPath: [
+        { delayMs: 550, pos: { x: 1, y: 66, z: -11 } },
+        { delayMs: 650, pos: { x: 1, y: 62.88, z: -11 } },
+      ],
+      blocks: [block("water", { x: 1, y: 62, z: -11 }, { boundingBox: "empty" })],
+      expectedY: 62.88,
+      expectSummary: /landed in water at \(1\.00,62\.88,-11\.00\).*move\.swim/i,
+    },
+    {
+      label: "drop resting just above water surface (y=63.0 over water y=62) reports landed in water",
+      despawnMs: 500,
+      fallPath: [
+        { delayMs: 550, pos: { x: 1, y: 63, z: -11 } },
+      ],
+      blocks: [block("water", { x: 1, y: 62, z: -11 }, { boundingBox: "empty" })],
+      expectedY: 63,
+      expectSummary: /landed in water at \(1\.00,63\.00,-11\.00\).*move\.swim/i,
+    },
+    {
+      label: "drop landing in lava reports lava hazard",
+      despawnMs: 500,
+      fallPath: [
+        { delayMs: 550, pos: { x: 1, y: 62.5, z: -11 } },
+      ],
+      blocks: [block("lava", { x: 1, y: 62, z: -11 }, { boundingBox: "empty" })],
+      expectedY: 62.5,
+      expectSummary: /landed in lava at \(1\.00,62\.50,-11\.00\).*lava hazard/i,
+    },
+    {
+      label: "underground drop embedded inside solid diorite reports embedded in solid diorite",
+      despawnMs: 500,
+      fallPath: [
+        { delayMs: 550, pos: { x: 1, y: 55, z: -11 } },
+      ],
+      blocks: [block("diorite", { x: 1, y: 55, z: -11 })],
+      expectedY: 55,
+      expectSummary: /embedded in solid diorite at \(1\.00,55\.00,-11\.00\)/i,
+    },
+  ] as const;
+
+  for (const tc of cases) {
+    await t.test(tc.label, async (sub) => {
+      sub.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 1_000 });
+      const transport = createActionTransport({
+        items: [{ name: "ender_eye", count: 2, slot: 36 }],
+        blocks: tc.blocks,
+      });
+      const adapter = createActionAdapter(transport, { now: () => Date.now() });
+      const bot = await startActionAdapter(adapter, transport);
+      sub.after(() => adapter.shutdown());
+      bot.setQuickBarSlot(0);
+      const activate = bot.activateItem.bind(bot);
+      bot.activateItem = () => {
+        activate();
+        bot.entities[10] = eye(10, { x: 1, y: 66, z: 1 });
+        setTimeout(() => { Object.assign(bot.entities[10]!.position, { x: 1, y: 72, z: -11 }); }, 350);
+        setTimeout(() => { delete bot.entities[10]; }, tc.despawnMs);
+        const firstStep = tc.fallPath[0]!;
+        const dropEnt = drop(20, { ...firstStep.pos }, "ender_eye");
+        setTimeout(() => { bot.entities[20] = dropEnt; }, firstStep.delayMs);
+        for (const step of tc.fallPath.slice(1)) {
+          setTimeout(() => { Object.assign(dropEnt.position, step.pos); }, step.delayMs);
+        }
+      };
+
+      const result = await within(
+        sub,
+        adapter.actions.useItem({ item: "ender_eye", target: { kind: "self" }, timeoutMs: 8_000 }),
+        tc.despawnMs + 2_000
+      );
+      assert.equal(result.status, "completed", result.summary);
+      const traj = result.observedEffects.find(({ kind }) => kind === "entity.trajectory")?.observed;
+      assert.ok(isRecord(traj), result.summary);
+      assert.equal(traj.outcome, "dropped", result.summary);
+      assert.equal(traj.dropEntityId, 20, result.summary);
+      assert.equal((traj.dropPosition as { y: number }).y, tc.expectedY, result.summary);
+      assert.match(result.summary, tc.expectSummary, result.summary);
+      // Key facts must appear within the first 160 chars so multi-step summaries never clip them.
+      const head = result.summary.slice(0, 160);
+      assert.match(head, /bearing=0° N.*outcome=dropped.*dropEntityId=20/, head);
+    });
+  }
 });
