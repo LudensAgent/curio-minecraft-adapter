@@ -100,6 +100,14 @@ import {
   MAX_RECENT_QUERIED_RESOURCES,
 } from "./spatial/recent-queried-resources.ts";
 import {
+  formatExplosionCratersObservation,
+  loadExplosionCraters,
+  reconcileExplosionCraters,
+  recordExplosionCrater,
+  saveExplosionCraters,
+  type TrackedExplosionCrater,
+} from "./spatial/explosion-craters.ts";
+import {
   createMinecraftSpatialMemory,
   MINECRAFT_SPATIAL_FRAME_ID,
   MINECRAFT_SPATIAL_FRAME_REVISION,
@@ -1126,6 +1134,8 @@ class Host implements MinecraftAdapterHost {
   private readonly syncedSpatialContainerFacts = new Map<string, number>();
   private readonly syncedWorldContainerFacts = new Map<string, number>();
   private readonly publishedObservationSignatures = new Map<string, string>();
+  private trackedExplosionCraters: readonly TrackedExplosionCrater[] = [];
+  private explosionCratersLoaded = false;
   private readonly clock: () => number;
   private spatial: MinecraftSpatialMemory | undefined;
   private readonly source: GameEventSource;
@@ -1532,6 +1542,19 @@ class Host implements MinecraftAdapterHost {
   readVisitedSpatialCells(spaceId?: string): readonly (readonly [number, number, number])[] {
     if (!this.spatialReady) return [];
     return this.spatial?.readVisitedSpatialCells(spaceId) ?? [];
+  }
+
+  private explosionCratersPath(): string | null {
+    return this.input.dataDir ? join(this.input.dataDir, "explosion-craters.json") : null;
+  }
+
+  private ensureExplosionCratersLoaded(): void {
+    if (this.explosionCratersLoaded) return;
+    this.explosionCratersLoaded = true;
+    const craterPath = this.explosionCratersPath();
+    if (craterPath !== null) {
+      this.trackedExplosionCraters = loadExplosionCraters(craterPath);
+    }
   }
 
   private createSpatial(
@@ -2135,7 +2158,22 @@ class Host implements MinecraftAdapterHost {
         isMinecraftRawEvent(raw, owner.eventSource.id) &&
         raw.facts.type === "world.explosion"
       ) {
-        const { affectedBlocks, position, radius } = raw.facts;
+        const { affectedBlocks, affectedBlockCount, position, radius } = raw.facts;
+        const craterDim = owner.readEnvironmentIdentity().dimension;
+        this.ensureExplosionCratersLoaded();
+        const nextCraters = recordExplosionCrater(this.trackedExplosionCraters, {
+          dimension: craterDim,
+          position,
+          ...(radius == null ? {} : { radius }),
+          affectedBlockCount,
+          ...(affectedBlocks === undefined ? {} : { affectedBlocks }),
+          recordedAt: this.clock(),
+        });
+        if (nextCraters !== this.trackedExplosionCraters) {
+          this.trackedExplosionCraters = nextCraters;
+          const craterPath = this.explosionCratersPath();
+          if (craterPath !== null) saveExplosionCraters(craterPath, this.trackedExplosionCraters);
+        }
         let bounds: SpatialBlueprintBounds;
         if (affectedBlocks !== undefined && affectedBlocks.length > 0) {
           const xs = affectedBlocks.map((block) => block.x);
@@ -3586,6 +3624,30 @@ class Host implements MinecraftAdapterHost {
               source: MINECRAFT_ADAPTER_ID,
             })
           );
+        }
+        this.ensureExplosionCratersLoaded();
+        if (this.trackedExplosionCraters.length > 0) {
+          const reconciled = reconcileExplosionCraters(
+            this.trackedExplosionCraters,
+            dim,
+            readBlocks
+          );
+          if (reconciled.mutated) {
+            this.trackedExplosionCraters = reconciled.retained;
+            const craterPath = this.explosionCratersPath();
+            if (craterPath !== null) saveExplosionCraters(craterPath, this.trackedExplosionCraters);
+          }
+          const cratersSummary = formatExplosionCratersObservation(dim, reconciled.active);
+          if (cratersSummary !== null) {
+            observations.push(
+              Object.freeze({
+                id: `minecraft:explosion_craters:${dim}`,
+                summary: cratersSummary,
+                observedAt: Math.max(...reconciled.active.map((entry) => entry.crater.recordedAt)),
+                source: MINECRAFT_ADAPTER_ID,
+              })
+            );
+          }
         }
       }
     }

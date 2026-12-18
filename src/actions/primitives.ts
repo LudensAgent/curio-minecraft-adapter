@@ -5682,6 +5682,13 @@ export async function executePlaceCell(
   if (typeof request.item !== "string" || request.item.length === 0) {
     reject("invalid_input", "item must be a non-empty item name");
   }
+  const pourFluid = FLUID_POUR_BUCKETS[request.item];
+  if (pourFluid !== undefined) {
+    reject(
+      "not_placeable",
+      `${request.item} places ${pourFluid} via item.use (not block.place); call item.use({ item: "${request.item}", target: { kind: "block", position: { x: ${position.x}, y: ${position.y}, z: ${position.z} } } }) from an unobstructed sightline`
+    );
+  }
   validateInventorySlot(request.inventorySlot);
   if (
     request.expectedPlacedBlock !== undefined &&
@@ -8437,6 +8444,68 @@ function fluidScoopOutlineBlockerAt(
   return name;
 }
 
+function fluidPourOutlineBlockerAt(
+  bot: MinecraftActionBotView,
+  cell: MinecraftBlockPosition
+): string | null {
+  const read = readBlock(bot, cell);
+  if (read.status !== "observed") return null;
+  const name = blockNameOf(read.block);
+  if (
+    name === null ||
+    AIR_BLOCKS.has(name) ||
+    FLUID_BLOCKS.has(name) ||
+    name === "light" ||
+    name === "structure_void"
+  ) {
+    return null;
+  }
+  return name;
+}
+
+function isFluidPourConfirmedAt(block: unknown, fluid: "water" | "lava"): boolean {
+  const name = blockNameOf(block);
+  if (name === fluid) {
+    const level = readFluidLevel(block);
+    return level === 0 || level === null;
+  }
+  if (fluid === "water" && isRecord(block)) {
+    const props = blockPropertiesOf(block);
+    const waterlogged = props?.waterlogged;
+    if (waterlogged === true || waterlogged === "true") return true;
+  }
+  return false;
+}
+
+function collectNearbyFluidSources(
+  bot: MinecraftActionBotView,
+  centers: readonly MinecraftBlockPosition[],
+  fluid: "water" | "lava",
+  radius = 2
+): Map<string, MinecraftBlockPosition> {
+  const found = new Map<string, MinecraftBlockPosition>();
+  for (const center of centers) {
+    for (let dx = -radius; dx <= radius; dx += 1) {
+      for (let dy = -radius; dy <= radius; dy += 1) {
+        for (let dz = -radius; dz <= radius; dz += 1) {
+          const pos = { x: center.x + dx, y: center.y + dy, z: center.z + dz };
+          const key = cellKey(pos);
+          if (found.has(key)) continue;
+          const read = readBlock(bot, pos);
+          if (
+            read.status === "observed" &&
+            blockNameOf(read.block) === fluid &&
+            readFluidLevel(read.block) === 0
+          ) {
+            found.set(key, pos);
+          }
+        }
+      }
+    }
+  }
+  return found;
+}
+
 function isSolidFluidSupport(read: ReturnType<typeof readBlock>): boolean {
   if (read.status !== "observed") return false;
   const name = blockNameOf(read.block);
@@ -8445,91 +8514,197 @@ function isSolidFluidSupport(read: ReturnType<typeof readBlock>): boolean {
   return true;
 }
 
+type FluidPourTargetResolution =
+  | { readonly ok: true; readonly aimPoint: MinecraftActionVec3; readonly pourCell: MinecraftBlockPosition }
+  | { readonly ok: false; readonly reason: "target_occluded"; readonly occluder: RayOccluder }
+  | { readonly ok: false; readonly reason: "no_adjacent_support" };
+
 function resolveFluidPourTarget(
   bot: MinecraftActionBotView,
   position: MinecraftBlockPosition,
   targetRead: ReturnType<typeof readBlock>,
-  eye: MinecraftActionVec3 | null
-): { readonly aimPoint: MinecraftActionVec3; readonly pourCell: MinecraftBlockPosition } | null {
+  eye: MinecraftActionVec3 | null,
+  requestedFace?: MinecraftBlockFace
+): FluidPourTargetResolution {
+  const outlineBlockerAt = (cell: MinecraftBlockPosition) => fluidPourOutlineBlockerAt(bot, cell);
+  const faceVisibleFromEye = (
+    aimPoint: MinecraftActionVec3,
+    normal: { readonly x: number; readonly y: number; readonly z: number }
+  ): boolean => {
+    if (eye === null) return true;
+    return (
+      (eye.x - aimPoint.x) * normal.x +
+      (eye.y - aimPoint.y) * normal.y +
+      (eye.z - aimPoint.z) * normal.z >
+      0.01
+    );
+  };
+
   if (!isSolidFluidSupport(targetRead)) {
     const candidates: Array<{
       neighbor: MinecraftBlockPosition;
-      aimPoint: MinecraftActionVec3;
+      normal: { readonly x: number; readonly y: number; readonly z: number };
+      aimPoints: readonly MinecraftActionVec3[];
     }> = [
       {
         neighbor: { x: position.x, y: position.y - 1, z: position.z },
-        aimPoint: { x: position.x + 0.5, y: position.y, z: position.z + 0.5 },
+        normal: { x: 0, y: 1, z: 0 },
+        aimPoints: [
+          { x: position.x + 0.5, y: position.y - 0.01, z: position.z + 0.5 },
+          { x: position.x + 0.25, y: position.y - 0.01, z: position.z + 0.5 },
+          { x: position.x + 0.75, y: position.y - 0.01, z: position.z + 0.5 },
+          { x: position.x + 0.5, y: position.y - 0.01, z: position.z + 0.25 },
+          { x: position.x + 0.5, y: position.y - 0.01, z: position.z + 0.75 },
+        ],
       },
       {
         neighbor: { x: position.x, y: position.y, z: position.z - 1 },
-        aimPoint: { x: position.x + 0.5, y: position.y + 0.5, z: position.z },
+        normal: { x: 0, y: 0, z: 1 },
+        aimPoints: [
+          { x: position.x + 0.5, y: position.y + 0.5, z: position.z - 0.01 },
+          { x: position.x + 0.5, y: position.y + 0.78, z: position.z - 0.01 },
+        ],
       },
       {
         neighbor: { x: position.x, y: position.y, z: position.z + 1 },
-        aimPoint: { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 1 },
+        normal: { x: 0, y: 0, z: -1 },
+        aimPoints: [
+          { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 1.01 },
+          { x: position.x + 0.5, y: position.y + 0.78, z: position.z + 1.01 },
+        ],
       },
       {
         neighbor: { x: position.x - 1, y: position.y, z: position.z },
-        aimPoint: { x: position.x, y: position.y + 0.5, z: position.z + 0.5 },
+        normal: { x: 1, y: 0, z: 0 },
+        aimPoints: [
+          { x: position.x - 0.01, y: position.y + 0.5, z: position.z + 0.5 },
+          { x: position.x - 0.01, y: position.y + 0.78, z: position.z + 0.5 },
+        ],
       },
       {
         neighbor: { x: position.x + 1, y: position.y, z: position.z },
-        aimPoint: { x: position.x + 1, y: position.y + 0.5, z: position.z + 0.5 },
+        normal: { x: -1, y: 0, z: 0 },
+        aimPoints: [
+          { x: position.x + 1.01, y: position.y + 0.5, z: position.z + 0.5 },
+          { x: position.x + 1.01, y: position.y + 0.78, z: position.z + 0.5 },
+        ],
       },
       {
         neighbor: { x: position.x, y: position.y + 1, z: position.z },
-        aimPoint: { x: position.x + 0.5, y: position.y + 1, z: position.z + 0.5 },
+        normal: { x: 0, y: -1, z: 0 },
+        aimPoints: [{ x: position.x + 0.5, y: position.y + 1.01, z: position.z + 0.5 }],
       },
     ];
+    let firstOccluder: RayOccluder | null = null;
     for (const candidate of candidates) {
       if (!isSolidFluidSupport(readBlock(bot, candidate.neighbor))) continue;
-      if (eye !== null && distance(eye, candidate.aimPoint) > INTERACT_REACH) continue;
-      return { aimPoint: candidate.aimPoint, pourCell: position };
+      for (const aimPoint of candidate.aimPoints) {
+        if (!faceVisibleFromEye(aimPoint, candidate.normal)) continue;
+        if (eye !== null && distance(eye, aimPoint) > INTERACT_REACH) continue;
+        if (eye !== null) {
+          const occluder = findRayOccluder(outlineBlockerAt, eye, aimPoint, candidate.neighbor);
+          if (occluder !== null) {
+            firstOccluder ??= occluder;
+            continue;
+          }
+        }
+        return { ok: true, aimPoint, pourCell: position };
+      }
     }
-    return null;
+    return firstOccluder !== null
+      ? { ok: false, reason: "target_occluded", occluder: firstOccluder }
+      : { ok: false, reason: "no_adjacent_support" };
   }
 
   const faceCandidates: Array<{
+    face: MinecraftBlockFace;
     pourCell: MinecraftBlockPosition;
-    aimPoint: MinecraftActionVec3;
+    normal: { readonly x: number; readonly y: number; readonly z: number };
+    aimPoints: readonly MinecraftActionVec3[];
   }> = [
     {
+      face: "up",
       pourCell: { x: position.x, y: position.y + 1, z: position.z },
-      aimPoint: { x: position.x + 0.5, y: position.y + 0.99, z: position.z + 0.5 },
+      normal: { x: 0, y: 1, z: 0 },
+      aimPoints: [{ x: position.x + 0.5, y: position.y + 0.99, z: position.z + 0.5 }],
     },
     {
+      face: "north",
       pourCell: { x: position.x, y: position.y, z: position.z - 1 },
-      aimPoint: { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.01 },
+      normal: { x: 0, y: 0, z: -1 },
+      aimPoints: [
+        { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.01 },
+        { x: position.x + 0.5, y: position.y + 0.78, z: position.z + 0.01 },
+      ],
     },
     {
+      face: "south",
       pourCell: { x: position.x, y: position.y, z: position.z + 1 },
-      aimPoint: { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.99 },
+      normal: { x: 0, y: 0, z: 1 },
+      aimPoints: [
+        { x: position.x + 0.5, y: position.y + 0.5, z: position.z + 0.99 },
+        { x: position.x + 0.5, y: position.y + 0.78, z: position.z + 0.99 },
+      ],
     },
     {
+      face: "west",
       pourCell: { x: position.x - 1, y: position.y, z: position.z },
-      aimPoint: { x: position.x + 0.01, y: position.y + 0.5, z: position.z + 0.5 },
+      normal: { x: -1, y: 0, z: 0 },
+      aimPoints: [
+        { x: position.x + 0.01, y: position.y + 0.5, z: position.z + 0.5 },
+        { x: position.x + 0.01, y: position.y + 0.78, z: position.z + 0.5 },
+      ],
     },
     {
+      face: "east",
       pourCell: { x: position.x + 1, y: position.y, z: position.z },
-      aimPoint: { x: position.x + 0.99, y: position.y + 0.5, z: position.z + 0.5 },
+      normal: { x: 1, y: 0, z: 0 },
+      aimPoints: [
+        { x: position.x + 0.99, y: position.y + 0.5, z: position.z + 0.5 },
+        { x: position.x + 0.99, y: position.y + 0.78, z: position.z + 0.5 },
+      ],
     },
     {
+      face: "down",
       pourCell: { x: position.x, y: position.y - 1, z: position.z },
-      aimPoint: { x: position.x + 0.5, y: position.y + 0.01, z: position.z + 0.5 },
+      normal: { x: 0, y: -1, z: 0 },
+      aimPoints: [{ x: position.x + 0.5, y: position.y + 0.01, z: position.z + 0.5 }],
     },
   ];
-  const openFaces = faceCandidates.filter(
-    (candidate) =>
-      !isSolidFluidSupport(readBlock(bot, candidate.pourCell)) &&
-      (eye === null || distance(eye, candidate.aimPoint) <= INTERACT_REACH)
-  );
-  if (openFaces.length === 0) return null;
-  // Prefer top face when open; otherwise pick the exposed face closest to the eye.
-  if (openFaces[0]!.pourCell.y === position.y + 1) return openFaces[0]!;
-  if (eye !== null) {
-    openFaces.sort((a, b) => distance(eye, a.aimPoint) - distance(eye, b.aimPoint));
+  const eligible = requestedFace === undefined
+    ? faceCandidates
+    : faceCandidates.filter((candidate) => candidate.face === requestedFace);
+  const clearFaces: Array<{ readonly aimPoint: MinecraftActionVec3; readonly pourCell: MinecraftBlockPosition; readonly face: MinecraftBlockFace }> = [];
+  let firstOccluder: RayOccluder | null = null;
+  for (const candidate of eligible) {
+    if (isSolidFluidSupport(readBlock(bot, candidate.pourCell))) continue;
+    for (const aimPoint of candidate.aimPoints) {
+      if (!faceVisibleFromEye(aimPoint, candidate.normal)) continue;
+      if (eye !== null && distance(eye, aimPoint) > INTERACT_REACH) continue;
+      if (eye !== null) {
+        const occluder = findRayOccluder(outlineBlockerAt, eye, aimPoint, position);
+        if (occluder !== null) {
+          firstOccluder ??= occluder;
+          continue;
+        }
+      }
+      clearFaces.push({ aimPoint, pourCell: candidate.pourCell, face: candidate.face });
+      break;
+    }
   }
-  return openFaces[0]!;
+  if (clearFaces.length === 0) {
+    return firstOccluder !== null
+      ? { ok: false, reason: "target_occluded", occluder: firstOccluder }
+      : { ok: false, reason: "no_adjacent_support" };
+  }
+  // Prefer top face when open and no explicit face was requested; otherwise pick closest clear face.
+  if (requestedFace === undefined && clearFaces[0]!.face === "up") {
+    return { ok: true, aimPoint: clearFaces[0]!.aimPoint, pourCell: clearFaces[0]!.pourCell };
+  }
+  if (eye !== null) {
+    clearFaces.sort((a, b) => distance(eye, a.aimPoint) - distance(eye, b.aimPoint));
+  }
+  return { ok: true, aimPoint: clearFaces[0]!.aimPoint, pourCell: clearFaces[0]!.pourCell };
 }
 
 const TILLABLE_BLOCKS: ReadonlySet<string> = new Set([
@@ -8873,8 +9048,20 @@ export async function executeUseItem(
         observeCell: position,
       };
     } else if (pourFluid !== undefined) {
-      const pourTarget = resolveFluidPourTarget(bot, position, read, eye);
-      if (pourTarget === null) {
+      const pourTarget = resolveFluidPourTarget(
+        bot,
+        position,
+        read,
+        eye,
+        target.kind === "block" ? target.face : undefined
+      );
+      if (!pourTarget.ok) {
+        if (pourTarget.reason === "target_occluded") {
+          reject(
+            "target_occluded",
+            `cannot pour ${request.item} at (${cellKey(position)}): line of sight is occluded by ${pourTarget.occluder.name} at (${pourTarget.occluder.x},${pourTarget.occluder.y},${pourTarget.occluder.z}); move to an unobstructed angle or clear the obstruction`
+          );
+        }
         reject(
           "no_adjacent_support",
           `cannot pour ${request.item} at (${cellKey(position)}) without a reachable solid block face and open destination cell`
@@ -9129,6 +9316,26 @@ export async function executeUseItem(
   const entityIdsBefore = throwingEnderEye && isRecord(bot.entities)
     ? new Set(Object.keys(bot.entities).map(Number))
     : null;
+  const pourEyeBefore = fluidInteraction?.kind === "pour" ? selfEyePosition(bot) : null;
+  const pourSearchCenters: MinecraftBlockPosition[] =
+    fluidInteraction?.kind === "pour"
+      ? [
+          fluidInteraction.observeCell,
+          ...(pourEyeBefore === null
+            ? []
+            : [
+                {
+                  x: Math.floor(pourEyeBefore.x),
+                  y: Math.floor(pourEyeBefore.y),
+                  z: Math.floor(pourEyeBefore.z),
+                },
+              ]),
+        ]
+      : [];
+  const nearbyFluidSourcesBefore =
+    fluidInteraction?.kind === "pour"
+      ? collectNearbyFluidSources(bot, pourSearchCenters, fluidInteraction.fluid, 2)
+      : null;
 
   let interrupted: string | null = null;
   let sdkError: unknown = null;
@@ -9234,6 +9441,7 @@ export async function executeUseItem(
   } else if (useTargetPosition !== null) {
     let blockStateChanged = false;
     let itemConsumedAt: number | null = null;
+    let pourSwapObservedAt: number | null = null;
     try {
       await waitForCondition(
         execution,
@@ -9241,7 +9449,7 @@ export async function executeUseItem(
           const read = readBlock(bot, useTargetPosition);
           if (read.status === "observed") {
             if (fluidInteraction?.kind === "pour") {
-              if (blockNameOf(read.block) === fluidInteraction.fluid) {
+              if (isFluidPourConfirmedAt(read.block, fluidInteraction.fluid)) {
                 blockStateChanged = true;
                 return true;
               }
@@ -9261,8 +9469,9 @@ export async function executeUseItem(
             }
           }
           // For fluid bucket actions (e.g., scooping from an infinite 2x2 water
-          // spring or pouring into existing fluid), the container swap in inventory
-          // may be the first or only observable change.
+          // spring), the container swap in inventory may be the first observable
+          // change. For pouring, wait a brief settle window so a misplaced pour
+          // does not prematurely claim success before verifying the target cell.
           if (fluidInteraction !== null && prepared.resourceBefore !== null) {
             const delta = countDelta(prepared.resourceBefore, countSignature(bot));
             const consumed = delta.find((c) => c.item === request.item && (c.delta ?? 0) < 0);
@@ -9270,8 +9479,13 @@ export async function executeUseItem(
               (c) => c.item === fluidInteraction.expectedItem && (c.delta ?? 0) > 0
             );
             if (consumed !== undefined && gained !== undefined) {
-              blockStateChanged = true;
-              return true;
+              if (fluidInteraction.kind === "pour") {
+                pourSwapObservedAt ??= execution.now();
+                if (execution.now() - pourSwapObservedAt >= 180) return true;
+              } else {
+                blockStateChanged = true;
+                return true;
+              }
             }
           }
           if (throwTargetAimPoint !== null && prepared.resourceBefore !== null) {
@@ -9349,9 +9563,23 @@ export async function executeUseItem(
     );
   const consumedOnBlock =
     verifiesBlock && fluidInteraction === null && blockReadbackKnown && itemConsumed;
-  const changed = verifiesBlock
-    ? targetChanged || fluidContainerSwapped || consumedOnBlock
-    : spawnObserved || itemConsumed;
+  const pourTargetConfirmed =
+    fluidInteraction?.kind === "pour" &&
+    finalBlockRead !== null &&
+    finalBlockRead.status === "observed" &&
+    isFluidPourConfirmedAt(finalBlockRead.block, fluidInteraction.fluid);
+  const misplacedFluidPour =
+    fluidInteraction?.kind === "pour" &&
+    fluidContainerSwapped &&
+    finalBlockRead !== null &&
+    finalBlockRead.status === "observed" &&
+    !pourTargetConfirmed;
+  const changed =
+    fluidInteraction?.kind === "pour"
+      ? pourTargetConfirmed || (fluidContainerSwapped && !blockReadbackKnown)
+      : verifiesBlock
+        ? targetChanged || fluidContainerSwapped || consumedOnBlock
+        : spawnObserved || itemConsumed;
   const observedEffects = Object.freeze([
     observedBefore,
     ...(finalBlockRead === null || finalBlockRead.status !== "observed"
@@ -9395,15 +9623,46 @@ export async function executeUseItem(
     : spawnObserved || (prepared.resourceBefore !== null && afterItems !== null);
   const status = changed
     ? "completed"
-    : !targetKnown
-      ? "unknown"
-      : interrupted !== null
-        ? "cancelled"
-        : sdkError !== null
-          ? "failed"
-          : "unknown";
+    : misplacedFluidPour
+      ? "failed"
+      : !targetKnown
+        ? "unknown"
+        : interrupted !== null
+          ? "cancelled"
+          : sdkError !== null
+            ? "failed"
+            : "unknown";
+  const misplacedPourMessage = (() => {
+    if (!misplacedFluidPour || fluidInteraction?.kind !== "pour" || finalBlockRead?.status !== "observed") {
+      return null;
+    }
+    const actualName = blockNameOf(finalBlockRead.block) ?? "unknown";
+    const actualLevel = FLUID_BLOCKS.has(actualName) ? readFluidLevel(finalBlockRead.block) : null;
+    const actualDesc =
+      actualLevel !== null && actualLevel > 0
+        ? `${actualName} (${actualLevel >= 8 ? "falling" : "flowing"}, level ${actualLevel})`
+        : actualName;
+    const observeKey = cellKey(fluidInteraction.observeCell);
+    const afterSources = collectNearbyFluidSources(bot, pourSearchCenters, fluidInteraction.fluid, 2);
+    const newlyPlaced = [...afterSources.entries()]
+      .filter(([key]) => key !== observeKey && !nearbyFluidSourcesBefore?.has(key))
+      .map(([, pos]) => pos)
+      .sort(
+        (a, b) =>
+          distance(blockCenter(a), blockCenter(fluidInteraction.observeCell)) -
+          distance(blockCenter(b), blockCenter(fluidInteraction.observeCell))
+      )
+      .slice(0, 3)
+      .map((pos) => `(${cellKey(pos)})`);
+    const sourceHint =
+      newlyPlaced.length > 0
+        ? `; newly observed ${fluidInteraction.fluid} source at ${newlyPlaced.join(", ")} — scoop it with an empty bucket and retry from an unobstructed angle`
+        : `; verify nearby blocks and retry from an unobstructed angle`;
+    return `${request.item} emptied into bucket, but target (${observeKey}) is ${actualDesc} instead of a ${fluidInteraction.fluid} source (level 0)${sourceHint}`;
+  })();
   const diagnostics = [
     ...(changed ? (afterEffectNote(interrupted, sdkError) ?? []) : []),
+    ...(misplacedPourMessage === null ? [] : [misplacedPourMessage]),
     ...(prepared.resourceBefore !== null && afterItems !== null && !inventoryFresh
       ? [
           "the inventory was readable but had not reflected the item change within the observation window; consumption is unknown",
@@ -9483,6 +9742,8 @@ export async function executeUseItem(
       blockPropertiesOf(finalBlock)
     );
     summary = `use_item ${request.item} consumed ${consumedCount}x ${inventoryItemName} on ${targetKey} (block state unchanged at ${finalBlockLabel})`;
+  } else if (misplacedPourMessage !== null) {
+    summary = `use_item ${misplacedPourMessage}`;
   } else {
     summary = changed ? `use_item ${request.item} had an observed effect on ${targetKey}`
       : `use_item ${request.item} returned without an observed effect on ${targetKey}${noEffectHint === null ? "" : ` (${noEffectHint})`}`;
@@ -9499,10 +9760,12 @@ export async function executeUseItem(
     observedOutcome: changed ? "confirmed" : targetKnown ? "not_observed" : "unknown",
     stopReason: changed
       ? null
-      : !targetKnown
-        ? "readback_unknown"
-        : (interrupted ??
-          (sdkError !== null ? "sdk_error" : "effect_unconfirmed")),
+      : misplacedFluidPour
+        ? "misplaced_fluid_pour"
+        : !targetKnown
+          ? "readback_unknown"
+          : (interrupted ??
+            (sdkError !== null ? "sdk_error" : "effect_unconfirmed")),
     expectedEffects,
     observedEffects,
     effectsKnown,

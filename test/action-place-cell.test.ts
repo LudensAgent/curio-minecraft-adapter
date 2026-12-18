@@ -1178,3 +1178,30 @@ test("place_cell enforces vanilla visible-face physics: rejects hidden underside
     await adapter.shutdown();
   });
 });
+
+test("place_cell rejects fluid pour buckets with not_placeable and directs to item.use", async () => {
+  for (const [item, fluid] of [
+    ["water_bucket", "water"],
+    ["lava_bucket", "lava"],
+  ] as const) {
+    const transport = placeTransport({
+      items: [{ name: item, count: 1, slot: 36 }],
+    });
+    const adapter = createActionAdapter(transport);
+    const bot = await startActionAdapter(adapter, transport);
+    try {
+      const result = await adapter.actions.placeCell({
+        position: TARGET,
+        item,
+        support: SUPPORT,
+        face: "east",
+      });
+      assert.equal(result.status, "rejected", `${item}: ${result.summary}`);
+      assert.equal(result.stopReason, "not_placeable", item);
+      assert.match(result.summary, new RegExp(`${item} places ${fluid} via item\\.use`));
+      assert.equal(methods(bot).includes("placeBlock"), false);
+    } finally {
+      await adapter.shutdown();
+    }
+  }
+});
