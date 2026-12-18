@@ -23,8 +23,8 @@ export const MINECRAFT_SPATIAL_FRAME_REVISION = "voxel-grid/v1";
  */
 export const MINECRAFT_SPATIAL_BACKEND = Object.freeze({
   packageName: "@ludensagent/minecraft-3d-memory",
-  packageVersion: "0.12.0",
-  commit: "c7a206bd4f521083ca13db3be62d8b70b25a0992",
+  packageVersion: "0.12.5",
+  commit: "e1792758a72de2976862303dfe78e20ef191274d",
 });
 
 /** Trusted world identity supplied by composition, never derived from host/port. */

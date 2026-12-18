@@ -263,7 +263,7 @@ export const MAX_ONLINE_PLAYER_NAMES = 12;
 
 const ADAPTER_ID = "minecraft-mineflayer";
 const GAME_ID = "minecraft";
-const EXTENSION_VERSION = "0.1.0";
+const EXTENSION_VERSION = "0.1.1";
 const GAME_VERSION_SCHEME = "minecraft-java";
 const SUPPORTED_GAME_VERSION = "1.20.1";
 const DEFAULT_INITIALIZE_TIMEOUT_MS = 30_000;

@@ -163,7 +163,7 @@ test("the Minecraft adapter passes the conformance suite", async () => {
     `${JSON.stringify(
       {
         name: "@ludensagent/minecraft-adapter",
-        version: "0.1.0",
+        version: "0.1.1",
         type: "module",
         exports: { ".": "./src/index.ts" },
       },

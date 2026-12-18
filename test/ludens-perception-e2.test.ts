@@ -264,7 +264,7 @@ test("the production composition receives fresh Minecraft evidence and P7 voxels
       module,
       manifest: {
         packageId: PACKAGE_ID,
-        packageVersion: "0.1.0",
+        packageVersion: "0.1.1",
         adapter: {
           adapterId: MINECRAFT_ADAPTER_ID,
           runtimeVersion: module.descriptor.runtimeVersion,

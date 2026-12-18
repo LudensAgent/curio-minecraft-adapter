@@ -44,9 +44,9 @@ test("production knowledge package produces a valid install plan", async () => {
         {
           moduleId: "@ludensagent/minecraft-adapter",
           packageId: "ludens.minecraft.java",
-          packageVersion: "0.1.0",
+          packageVersion: "0.1.1",
           adapterId: "minecraft-mineflayer",
-          runtimeVersion: "0.1.0",
+          runtimeVersion: "0.1.1",
           artifactSha256: await digest(runtimePath),
         },
       ],

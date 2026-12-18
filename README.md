@@ -10,7 +10,7 @@
 
 English | [简体中文](README.zh-CN.md) | [npm (`@ludensagent/minecraft-adapter`)](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)
 
-The Minecraft Java Edition **1.20.1** game adapter (L1) for [Ludens](https://github.com/LudensAgent/Ludens), built on Mineflayer `4.39.0` and `@ludensagent/minecraft-3d-memory@0.11.8`.
+The Minecraft Java Edition **1.20.1** game adapter (L1) for [Ludens](https://github.com/LudensAgent/Ludens), built on Mineflayer `4.39.0` and `@ludensagent/minecraft-3d-memory@0.12.5`.
 
 Following Ludens' autonomy principles, this adapter provides bounded, verifiable observations, spatial memory, navigation assistance, body/window primitives, durable operation accounting, and version-scoped vanilla mechanics references — without encoding autonomous survival loops, goals, walkthroughs, or implicit rescue strategies. Every action separates request acceptance, execution start, SDK outcome, and observed world readback.
 
@@ -18,7 +18,7 @@ Following Ludens' autonomy principles, this adapter provides bounded, verifiable
 
 - **Single-Owner Connection & Environment Lifecycle (`src/index.ts`, `src/module.ts`, `src/events/`, `src/time/`)**: single-owner Mineflayer lifecycle (`initialize`, `shutdown`), explicit `respawn: false` (no silent auto-respawn or reconnect), normalized game events with per-instance `sourceEpoch`, real vs. game clock separation (`sampleGameClock`), and `GameAdapterModule` integration (`ludens.minecraft.java`).
 - **Bounded Perception & Observation (`src/perception/`, `src/observations/`)**: read-only snapshots (`captureSnapshot`, `readBlocks`) covering pose, vitals, inventory, nearby entities, cursor/body blocks, fluid/vehicle/elytra state, and explicit `unknown` / `not_loaded` provenance separation without x-ray scans.
-- **3D Spatial Memory & Voxel Navigation (`src/spatial/`, `src/navigation/`)**: persistent SQLite voxel observations and resource/portal anchors backed by `@ludensagent/minecraft-3d-memory@0.11.8`, paired with bounded 3D navigation (`move.travel_to`, `move.explore_toward`, `move.walk_waypoints`) supporting jump/step/drop physics, water/lava hazard guards, and optional caller-authorized edit assistance.
+- **3D Spatial Memory & Voxel Navigation (`src/spatial/`, `src/navigation/`)**: persistent SQLite voxel observations and resource/portal anchors backed by `@ludensagent/minecraft-3d-memory@0.12.5`, paired with bounded 3D navigation (`move.travel_to`, `move.explore_toward`, `move.walk_waypoints`) supporting jump/step/drop physics, water/lava hazard guards, and optional caller-authorized edit assistance.
 - **Bounded Body, Window & Combat Primitives (`src/actions/`, `src/inventory/`, `src/capabilities/`)**: serialized body primitives (`look`, `pressKeys`, `moveStep`, `walkWaypoints`, `mineCell`, `placeCell`, `interact`, `useItem`, `useItemHold`, `hitEntity`, `equip`, `dismount`, `chatSend`), server-confirmed container/craft/furnace/trade/anvil/enchant window transactions, and bounded execution capabilities (excavation, swimming, boating, fishing, ranged combat, shield guard, blueprint placement).
 - **Durable Operation Ledger & Cancellation Fencing (`src/operations/`)**: idempotent file-backed `operationId` ledger, `AsyncLocalStorage` per-action write permits that block late SDK writes after cancellation, effect reservation/settlement accounting, and bounded progress event replay.
 - **Base Skill Catalog & Mechanics Knowledge (`src/base/`, `src/knowledge/`, `assets/`)**: `ludens.game.json` package manifest (`packageId: "ludens.minecraft.java"`, `skillNamespace: "minecraft.java"`), 54 declarative Base Skill manifests with input/output JSON contracts, and 34 vanilla Minecraft Java 1.20.1 factual reference documents.
@@ -31,7 +31,7 @@ Following Ludens' autonomy principles, this adapter provides bounded, verifiable
 | [`src/module.ts`](src/module.ts) | `createMinecraftAdapterModule()` entry point implementing Ludens `GameAdapterModule`. |
 | [`src/index.ts`](src/index.ts) | Single-owner adapter factory (`createMinecraftAdapter`), lifecycle, and `coreView` / `SkillAdapterPort` exports. |
 | [`src/perception`](src/perception) & [`src/observations`](src/observations) | Bounded snapshots, occlusion/raycast sampling, and normalized observation intake. |
-| [`src/spatial`](src/spatial) & [`src/navigation`](src/navigation) | 3D voxel spatial memory integration (`@ludensagent/minecraft-3d-memory@0.11.8`) and bounded navigation coordinator. |
+| [`src/spatial`](src/spatial) & [`src/navigation`](src/navigation) | 3D voxel spatial memory integration (`@ludensagent/minecraft-3d-memory@0.12.5`) and bounded navigation coordinator. |
 | [`src/actions`](src/actions), [`src/inventory`](src/inventory), [`src/capabilities`](src/capabilities) | Serialized body primitives, server-confirmed window transactions, and bounded execution capabilities. |
 | [`src/operations`](src/operations) | Durable `operationId` ledger, effect reservation/settlement, progress replay, and cancellation fencing. |
 | [`src/base`](src/base) & [`src/knowledge`](src/knowledge) | Base Skill catalog registration helpers and package knowledge ingestion/manual seams. |
@@ -45,7 +45,7 @@ Following Ludens' autonomy principles, this adapter provides bounded, verifiable
 
 Requires **Node.js 24+** and **npm 10+**, running inside [Ludens](https://github.com/LudensAgent/Ludens) (`@ludensagent/*`).
 
-> **Note:** [`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter) (v`0.1.0`) is a **Ludens game adapter plugin**, not a standalone CLI or runnable bot. Running `npm install @ludensagent/minecraft-adapter` on its own will not start an agent — install and enable it visually inside **Ludens**, or wire it into a Ludens operator catalog.
+> **Note:** [`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter) (v`0.1.1`) is a **Ludens game adapter plugin**, not a standalone CLI or runnable bot. Running `npm install @ludensagent/minecraft-adapter` on its own will not start an agent — install and enable it visually inside **Ludens**, or wire it into a Ludens operator catalog.
 
 ### Option 1: Visual install in Ludens Web UI (Recommended)
 
@@ -58,7 +58,7 @@ Requires **Node.js 24+** and **npm 10+**, running inside [Ludens](https://github
 If you maintain a custom Ludens catalog instead of using the Setup Wizard, install the package (plus optional 3D spatial memory peers) into your Ludens environment:
 
 ```bash
-npm install @ludensagent/minecraft-adapter @ludensagent/minecraft-3d-memory@0.11.8 better-sqlite3
+npm install @ludensagent/minecraft-adapter @ludensagent/minecraft-3d-memory@0.12.5 better-sqlite3
 ```
 
 Or build a local tarball from source:
@@ -70,7 +70,7 @@ npm install --no-audit --no-fund
 node scripts/build-contract-artifacts.mjs --ludens ../Ludens --sha <ludens-full-sha> --out ../_ludens-contracts-build
 npm run build
 npm pack
-# produces ludensagent-minecraft-adapter-0.1.0.tgz
+# produces ludensagent-minecraft-adapter-0.1.1.tgz
 ```
 
 Then declare the module in a Ludens operator catalog (see `examples/control-plane/adapters.catalog.minecraft.ts` in the Ludens repository):
@@ -136,7 +136,7 @@ npm run test:e4
 ## Known limitations
 
 - Targets **Minecraft Java Edition 1.20.1** (offline-mode / LAN or local servers via Mineflayer `4.39.0`); other Minecraft versions and Bedrock Edition are unsupported.
-- Optional peer dependency `@ludensagent/minecraft-3d-memory@0.11.8` and `better-sqlite3@^12` are required for persistent 3D spatial memory and voxel navigation.
+- Optional peer dependency `@ludensagent/minecraft-3d-memory@0.12.5` and `better-sqlite3@^12` are required for persistent 3D spatial memory and voxel navigation.
 - Offline tests verify adapter contracts, cancellation fencing, operation ledger recovery, window transactions, and navigation logic; real-server physics and modded server behavior require live testing.
 
 ## License

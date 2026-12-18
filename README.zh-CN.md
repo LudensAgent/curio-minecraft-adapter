@@ -10,7 +10,7 @@
 
 [English](README.md) | 简体中文 | [npm (`@ludensagent/minecraft-adapter`)](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)
 
-面向 [Ludens](https://github.com/LudensAgent/Ludens) 的 **Minecraft Java 版 1.20.1** 游戏适配器（L1），基于 Mineflayer `4.39.0` 与 `@ludensagent/minecraft-3d-memory@0.11.8` 实现。
+面向 [Ludens](https://github.com/LudensAgent/Ludens) 的 **Minecraft Java 版 1.20.1** 游戏适配器（L1），基于 Mineflayer `4.39.0` 与 `@ludensagent/minecraft-3d-memory@0.12.5` 实现。
 
 本适配器严格遵循 Ludens 自主权边界：只提供有界、可验证的环境观测、3D 空间记忆、寻路与导航辅助、身体/窗口原语、持久化操作台账以及面向版本的原版机制参考文档；不内置自主生存循环、目标决策、攻略流程或隐式自动救援策略。每次动作均明确区分请求受理、执行开始、SDK 返回结果与真实世界状态回读。
 
@@ -18,7 +18,7 @@
 
 - **单主连接与环境生命周期（`src/index.ts`、`src/module.ts`、`src/events/`、`src/time/`）**：单主 Mineflayer 连接管理（`initialize` / `shutdown`），显式 `respawn: false`（不自动重生、不隐式重连），带实例级 `sourceEpoch` 的标准化事件源、真实时间与游戏时钟分离（`sampleGameClock`），以及完整 `GameAdapterModule` 接入（`ludens.minecraft.java`）。
 - **有界感知与观测快照（`src/perception/`、`src/observations/`）**：只读快照（`captureSnapshot`、`readBlocks`），覆盖姿态、生命/饥饿、物品栏、周边实体、准星与身体周围方块、流体/载具/鞘翅状态，严格区分 `unknown` 与 `not_loaded`，不做透视扫描。
-- **3D 空间记忆与体素导航（`src/spatial/`、`src/navigation/`）**：基于 `@ludensagent/minecraft-3d-memory@0.11.8` 的 SQLite 3D 体素观测与资源/传送门锚点持久化，配套有界 3D 导航（`move.travel_to`、`move.explore_toward`、`move.walk_waypoints`），支持跳跃/台阶/下落物理建模、水/岩浆危险停机与调用方显式授权的通路编辑辅助。
+- **3D 空间记忆与体素导航（`src/spatial/`、`src/navigation/`）**：基于 `@ludensagent/minecraft-3d-memory@0.12.5` 的 SQLite 3D 体素观测与资源/传送门锚点持久化，配套有界 3D 导航（`move.travel_to`、`move.explore_toward`、`move.walk_waypoints`），支持跳跃/台阶/下落物理建模、水/岩浆危险停机与调用方显式授权的通路编辑辅助。
 - **有界身体原语、窗口事务与执行能力（`src/actions/`、`src/inventory/`、`src/capabilities/`）**：串行化身体原语（`look`、`pressKeys`、`moveStep`、`walkWaypoints`、`mineCell`、`placeCell`、`interact`、`useItem`、`useItemHold`、`hitEntity`、`equip`、`dismount`、`chatSend`）、服务端确认的容器/合成/熔炉/交易/铁砧/附魔窗口事务，以及有界执行能力（挖掘、游泳、乘船、钓鱼、远程射击、举盾格挡、蓝图批量放置）。
 - **持久化操作台账与取消围栏（`src/operations/`）**：幂等文件台账（`operationId`）、基于 `AsyncLocalStorage` 的逐动作写包许可（取消后阻断滞后 SDK 写入）、副作用预留/结算核算与有界进度事件回放。
 - **基础技能目录与机制知识资产（`src/base/`、`src/knowledge/`、`assets/`）**：包含 `ludens.game.json` 清单（`packageId: "ludens.minecraft.java"`、`skillNamespace: "minecraft.java"`）、54 个声明式 Base Skill 及输入/输出 JSON 契约，以及 34 份原版 Minecraft Java 1.20.1 客观机制参考文档。
@@ -31,7 +31,7 @@
 | [`src/module.ts`](src/module.ts) | `createMinecraftAdapterModule()` 入口，实现 Ludens `GameAdapterModule` 契约。 |
 | [`src/index.ts`](src/index.ts) | 单主适配器工厂（`createMinecraftAdapter`）、连接生命周期与 `coreView` / `SkillAdapterPort` 导出。 |
 | [`src/perception`](src/perception) 与 [`src/observations`](src/observations) | 有界快照、遮挡/射线采样与标准化观测摄入。 |
-| [`src/spatial`](src/spatial) 与 [`src/navigation`](src/navigation) | 3D 体素空间记忆接入（`@ludensagent/minecraft-3d-memory@0.11.8`）与有界导航协调器。 |
+| [`src/spatial`](src/spatial) 与 [`src/navigation`](src/navigation) | 3D 体素空间记忆接入（`@ludensagent/minecraft-3d-memory@0.12.5`）与有界导航协调器。 |
 | [`src/actions`](src/actions)、[`src/inventory`](src/inventory)、[`src/capabilities`](src/capabilities) | 串行身体原语、服务端确认的窗口事务与有界执行能力。 |
 | [`src/operations`](src/operations) | 持久化 `operationId` 台账、副作用预留/结算、进度回放与取消围栏。 |
 | [`src/base`](src/base) 与 [`src/knowledge`](src/knowledge) | Base Skill 目录注册与包内知识资产加载/操作手册接缝。 |
@@ -45,7 +45,7 @@
 
 需要 **Node.js 24+** 与 **npm 10+**，并运行在 [Ludens](https://github.com/LudensAgent/Ludens)（`@ludensagent/*`）之中。
 
-> **注意**：[`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)（`0.1.0`）是 **Ludens 的游戏适配器插件**，不是独立可运行的机器人程序。单独执行 `npm install @ludensagent/minecraft-adapter` 无法直接启动使用，请在 **Ludens Web 界面中可视化安装并启用**，或将其接入 Ludens 静态目录。
+> **注意**：[`@ludensagent/minecraft-adapter`](https://www.npmjs.com/package/@ludensagent/minecraft-adapter)（`0.1.1`）是 **Ludens 的游戏适配器插件**，不是独立可运行的机器人程序。单独执行 `npm install @ludensagent/minecraft-adapter` 无法直接启动使用，请在 **Ludens Web 界面中可视化安装并启用**，或将其接入 Ludens 静态目录。
 
 ### 方式一：在 Ludens Web 界面可视化安装（推荐）
 
@@ -58,7 +58,7 @@
 如果你通过自定义静态目录而非安装向导管理适配器，可在 Ludens 环境中安装该包及可选的 3D 空间记忆 peer 依赖：
 
 ```bash
-npm install @ludensagent/minecraft-adapter @ludensagent/minecraft-3d-memory@0.11.8 better-sqlite3
+npm install @ludensagent/minecraft-adapter @ludensagent/minecraft-3d-memory@0.12.5 better-sqlite3
 ```
 
 或从源码本地构建打包：
@@ -70,7 +70,7 @@ npm install --no-audit --no-fund
 node scripts/build-contract-artifacts.mjs --ludens ../Ludens --sha <ludens-full-sha> --out ../_ludens-contracts-build
 npm run build
 npm pack
-# 生成 ludensagent-minecraft-adapter-0.1.0.tgz
+# 生成 ludensagent-minecraft-adapter-0.1.1.tgz
 ```
 
 随后在 Ludens 操作者目录文件中声明模块（参考 Ludens 仓库中的 `examples/control-plane/adapters.catalog.minecraft.ts`）：
@@ -136,7 +136,7 @@ npm run test:e4
 ## 已知限制
 
 - 仅面向 **Minecraft Java 版 1.20.1**（基于 Mineflayer `4.39.0` 的离线模式 / 局域网 / 本地服务器），暂不支持其他版本或基岩版。
-- 持久化 3D 空间记忆与体素导航需安装可选 peer 依赖 `@ludensagent/minecraft-3d-memory@0.11.8` 与 `better-sqlite3@^12`。
+- 持久化 3D 空间记忆与体素导航需安装可选 peer 依赖 `@ludensagent/minecraft-3d-memory@0.12.5` 与 `better-sqlite3@^12`。
 - 离线测试覆盖适配器契约、取消围栏、操作台账恢复、窗口事务与导航逻辑；真实服务端物理细节与模组服行为需结合实机测试验证。
 
 ## 许可证

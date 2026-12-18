@@ -108,7 +108,7 @@ test("manifest matches the frozen schema and the Core view", async () => {
   assert.equal(manifest.format, "ludens.game");
   assert.equal(manifest.manifestSchemaVersion, 1);
   assert.equal(manifest.packageId, "ludens.minecraft.java");
-  assert.equal(manifest.packageVersion, "0.1.0");
+  assert.equal(manifest.packageVersion, "0.1.1");
   assert.equal(manifest.game.gameId, "minecraft");
   assert.deepEqual(manifest.game.supportedVersions, {
     type: "exact",
@@ -117,7 +117,7 @@ test("manifest matches the frozen schema and the Core view", async () => {
   });
   assert.equal(manifest.skillNamespace, "minecraft.java");
   assert.equal(manifest.adapter.adapterId, "minecraft-mineflayer");
-  assert.equal(manifest.adapter.runtimeVersion, "0.1.0");
+  assert.equal(manifest.adapter.runtimeVersion, "0.1.1");
   assert.deepEqual(manifest.adapter.runtime, {
     language: "typescript",
     moduleId: "@ludensagent/minecraft-adapter",

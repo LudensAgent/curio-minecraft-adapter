@@ -85,12 +85,12 @@ test("only the locked SDK, its vector type and block-state data are runtime depe
     vec3: "0.1.10",
   });
   assert.deepEqual(packageJson.peerDependencies, {
-    "@ludensagent/capabilities": "0.1.0",
-    "@ludensagent/core": "0.1.0",
-    "@ludensagent/execution": "0.1.0",
-    "@ludensagent/cognitive-resources": "0.1.0",
-    "@ludensagent/composition": "0.1.0",
-    "@ludensagent/minecraft-3d-memory": "0.12.0",
+    "@ludensagent/capabilities": "^0.1.0",
+    "@ludensagent/core": "^0.1.0",
+    "@ludensagent/execution": "^0.1.0",
+    "@ludensagent/cognitive-resources": "^0.1.0",
+    "@ludensagent/composition": "^0.1.0",
+    "@ludensagent/minecraft-3d-memory": "0.12.5",
     "better-sqlite3": "^12.0.0",
   });
   for (const name of [

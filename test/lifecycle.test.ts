@@ -17,7 +17,7 @@ import {
 const EXPECTED_MANIFEST = {
   adapterId: "minecraft-mineflayer",
   gameId: "minecraft",
-  extensionVersion: "0.1.0",
+  extensionVersion: "0.1.1",
   capabilities: [
     "observation.snapshot",
     "observation.event_source",

@@ -46,7 +46,7 @@ test("the production module declares the package identity and connection schema"
   assert.equal(minecraftAdapterModule.descriptor.moduleId, "@ludensagent/minecraft-adapter");
   assert.equal(minecraftAdapterModule.descriptor.adapterId, "minecraft-mineflayer");
   assert.equal(minecraftAdapterModule.descriptor.gameId, "minecraft");
-  assert.equal(minecraftAdapterModule.descriptor.runtimeVersion, "0.1.0");
+  assert.equal(minecraftAdapterModule.descriptor.runtimeVersion, "0.1.1");
   assert.equal(minecraftAdapterModule.packageRoot.href, new URL("../assets/", import.meta.url).href);
   const schema = minecraftAdapterModule.connectionSchema as {
     required: readonly string[];

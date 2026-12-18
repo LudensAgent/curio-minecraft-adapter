@@ -2,7 +2,7 @@
   "format": "ludens.game",
   "manifestSchemaVersion": 1,
   "packageId": "ludens.minecraft.java",
-  "packageVersion": "0.1.0",
+  "packageVersion": "0.1.1",
   "game": {
     "gameId": "minecraft",
     "supportedVersions": {
@@ -14,7 +14,7 @@
   "skillNamespace": "minecraft.java",
   "adapter": {
     "adapterId": "minecraft-mineflayer",
-    "runtimeVersion": "0.1.0",
+    "runtimeVersion": "0.1.1",
     "runtime": {
       "language": "typescript",
       "moduleId": "@ludensagent/minecraft-adapter"
